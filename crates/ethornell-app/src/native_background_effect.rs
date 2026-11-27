@@ -552,6 +552,7 @@ fn native_stretch_background(
     image
 }
 
+#[inline]
 pub(super) fn sample_background_pixel(
     source: &DecodedImage,
     x: i32,
@@ -560,17 +561,29 @@ pub(super) fn sample_background_pixel(
     fy: i32,
     denominator: i32,
 ) -> [u8; 4] {
+    let (width, height) = (source.width as i32, source.height as i32);
     let pixel = |x: i32, y: i32| -> [u8; 4] {
-        if x < 0 || y < 0 || x >= source.width as i32 || y >= source.height as i32 {
+        if x < 0 || y < 0 || x >= width || y >= height {
             return [0; 4];
         }
         let i = (y as usize * source.width as usize + x as usize) * 4;
         source.rgba[i..i + 4].try_into().unwrap()
     };
-    let a = pixel(x, y);
-    let b = pixel(x + 1, y);
-    let c = pixel(x, y + 1);
-    let d = pixel(x + 1, y + 1);
+    // With no fraction both lerps return the top-left tap exactly
+    // (`b + ((a - b) * d >> log2 d) == a`), whatever its neighbours hold.
+    if fx == 0 && fy == 0 {
+        return pixel(x, y);
+    }
+    let (a, b, c, d) = if x >= 0 && y >= 0 && x + 1 < width && y + 1 < height {
+        let i = (y as usize * source.width as usize + x as usize) * 4;
+        let j = i + source.width as usize * 4;
+        let row0: &[u8; 8] = source.rgba[i..i + 8].try_into().unwrap();
+        let row1: &[u8; 8] = source.rgba[j..j + 8].try_into().unwrap();
+        let tap = |row: &[u8; 8], k: usize| -> [u8; 4] { [row[k], row[k + 1], row[k + 2], row[k + 3]] };
+        (tap(row0, 0), tap(row0, 4), tap(row1, 0), tap(row1, 4))
+    } else {
+        (pixel(x, y), pixel(x + 1, y), pixel(x, y + 1), pixel(x + 1, y + 1))
+    };
     let shift = denominator.trailing_zeros();
     std::array::from_fn(|i| {
         let top =

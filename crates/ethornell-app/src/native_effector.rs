@@ -385,6 +385,12 @@ pub(super) fn native_inverse_affine(
         (-reverse.cos() * sx * 65536.) as i64 as i32,
         (reverse.sin() * sy * 65536.) as i64 as i32,
     ];
+    if dx == [65536, 0]
+        && dy == [0, 65536]
+        && translate_rows(source, &mut out, start, bilinear)
+    {
+        return out;
+    }
     for y in 0..out.height {
         for x in 0..out.width {
             let fx = start[0]
@@ -420,9 +426,142 @@ pub(super) fn native_inverse_affine(
     out
 }
 
+/// `native_inverse_affine` for an unrotated, unscaled transform (a pan).
+/// Every destination pixel then shares one 4-bit fraction pair, so a row is
+/// a constant-weight lerp between two source rows. Pixels whose taps leave
+/// the source still go through `sample_background_pixel`; the result is the
+/// same bit for bit. Returns false (leaving `out` untouched) when the 16.16
+/// walk could wrap, which only the general loop reproduces.
+fn translate_rows(
+    source: &DecodedImage,
+    out: &mut DecodedImage,
+    start: [i32; 2],
+    bilinear: bool,
+) -> bool {
+    let last = |s: i32, n: u32| i64::from(s) + 65536 * i64::from(n.saturating_sub(1));
+    if last(start[0], out.width) > i64::from(i32::MAX) || last(start[1], out.height) > i64::from(i32::MAX) {
+        return false;
+    }
+    let fraction = |f: i32| if bilinear { (f as u32 >> 12 & 15) as i32 } else { 0 };
+    let (fx, fy) = (fraction(start[0]), fraction(start[1]));
+    let (wx, wy) = (16 - fx, 16 - fy);
+    let (sw, sh) = (source.width as i64, source.height as i64);
+    let stride = source.width as usize * 4;
+    let base_x = i64::from(start[0] >> 16);
+    // Destination columns whose taps x and x+1 both lie inside the source.
+    let x0 = (-base_x).clamp(0, i64::from(out.width));
+    let x1 = (sw - 1 - base_x).clamp(x0, i64::from(out.width));
+    for y in 0..out.height {
+        let py = start[1].wrapping_add(65536 * y as i32) >> 16;
+        let row = &mut out.rgba[y as usize * out.width as usize * 4..][..out.width as usize * 4];
+        let edge = |x: u32, pixel: &mut [u8]| {
+            let px = (start[0].wrapping_add(65536 * x as i32) >> 16).clamp(-32768, 32767);
+            let color = crate::native_background_effect::sample_background_pixel(
+                source,
+                px,
+                py.clamp(-32768, 32767),
+                fx,
+                fy,
+                16,
+            );
+            pixel.copy_from_slice(&color);
+        };
+        if i64::from(py) < 0 || i64::from(py) + 1 >= sh || x0 >= x1 {
+            for (x, pixel) in (0..).zip(row.chunks_exact_mut(4)) {
+                edge(x, pixel);
+            }
+            continue;
+        }
+        let (x0, x1) = (x0 as usize, x1 as usize);
+        let top = py as usize * stride + (base_x + x0 as i64) as usize * 4;
+        let len = (x1 - x0) * 4;
+        let (r0, r1) = (&source.rgba[top..top + len + 4], &source.rgba[top + stride..top + stride + len + 4]);
+        let interior = &mut row[x0 * 4..x1 * 4];
+        if fx == 0 && fy == 0 {
+            interior.copy_from_slice(&r0[..len]);
+        } else {
+            for (i, value) in interior.iter_mut().enumerate() {
+                let (a, b) = (i32::from(r0[i]), i32::from(r0[i + 4]));
+                let (c, d) = (i32::from(r1[i]), i32::from(r1[i + 4]));
+                let upper = b + ((a - b) * wx >> 4);
+                let lower = d + ((c - d) * wx >> 4);
+                *value = (lower + ((upper - lower) * wy >> 4)).clamp(0, 255) as u8;
+            }
+        }
+        for x in (0..x0).chain(x1..out.width as usize) {
+            edge(x as u32, &mut row[x * 4..x * 4 + 4]);
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translation_fast_path_matches_the_per_pixel_walk() {
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let source = DecodedImage {
+            width: 37,
+            height: 23,
+            rgba: (0..37 * 23 * 4).map(|_| next() as u8).collect(),
+        };
+        for bilinear in [false, true] {
+            for anchor in [
+                [0, 0],
+                [5 << 16, 3 << 16],
+                [0x2_9000, -0x1_3000],
+                [-(7 << 16) + 0x4321, 0x7_ffff],
+                [40 << 16, 30 << 16],
+                [-(50 << 16), 12 << 16],
+            ] {
+                let destination = [0x3_8000, 0x1_c000];
+                let size = [29, 19];
+                let fast = native_inverse_affine(
+                    &source,
+                    size,
+                    destination,
+                    [anchor[0], anchor[1], 0, 65536, 65536],
+                    bilinear,
+                );
+                // The general loop's walk for this transform.
+                let cx = destination[0] as f64 / 65536.;
+                let cy = destination[1] as f64 / 65536.;
+                let start = [
+                    ((-cx + anchor[0] as f64 / 65536.) * 65536.) as i64 as i32,
+                    ((anchor[1] as f64 / 65536. - cy) * 65536.) as i64 as i32,
+                ];
+                for y in 0..size[1] {
+                    for x in 0..size[0] {
+                        let fx = start[0].wrapping_add(65536 * x as i32);
+                        let fy = start[1].wrapping_add(65536 * y as i32);
+                        let fraction = |f: i32| if bilinear { (f as u32 >> 12 & 15) as i32 } else { 0 };
+                        let expected = crate::native_background_effect::sample_background_pixel(
+                            &source,
+                            (fx >> 16).clamp(-32768, 32767),
+                            (fy >> 16).clamp(-32768, 32767),
+                            fraction(fx),
+                            fraction(fy),
+                            16,
+                        );
+                        let i = ((y * size[0] + x) * 4) as usize;
+                        assert_eq!(
+                            &fast.rgba[i..i + 4],
+                            &expected,
+                            "bilinear={bilinear} anchor={anchor:?} at ({x},{y})"
+                        );
+                    }
+                }
+            }
+        }
+    }
     use ethornell_vm::{NativeCallFrame, NativeOpcode, Value};
     #[test]
     fn modern_gradient_modes_follow_axis_edge_and_sse_rounding() {

@@ -69,7 +69,7 @@ impl RuntimeTraceApi {
                 continue;
             };
             let _ = resource;
-            let Some(source) = self.graph_bitmap_image(record.bitmap) else {
+            let Some(source) = self.graph_bitmap_image_cow(record.bitmap) else {
                 continue;
             };
             let sf = self
