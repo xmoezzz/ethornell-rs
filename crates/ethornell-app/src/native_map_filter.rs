@@ -370,6 +370,9 @@ impl RuntimeTraceApi {
     /// Rebuild each filter from precisely the prefix preceding it. Later
     /// filters see earlier filters' results, never their own previous raster.
     pub(super) fn refresh_native_filters(&mut self) {
+        // Every frame and capture path refreshes filters before reading the
+        // display list, so this is where a stale BackML composite lands.
+        self.flush_native_backml();
         if self.native_filters.is_empty()
             && self.native_effector_rasters.is_empty()
             && self.native_landscapes.is_empty()
