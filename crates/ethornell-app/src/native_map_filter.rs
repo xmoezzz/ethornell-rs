@@ -30,6 +30,16 @@ pub(crate) struct FilterCacheSignature {
     filters: Vec<(i32, NativeFilter, i32, Option<(String, u64, Option<RuntimeClipRect>)>)>,
 }
 
+/// The composited display prefix below the first destination-reading effect.
+/// A fade animates only the filter's own parameter; the scene under it is
+/// unchanged, so it need not be composited again on every frame.
+pub(crate) struct FilterBaseFrame {
+    size: (u32, u32),
+    items: Vec<RuntimeGraphDrawItem>,
+    revisions: Vec<u64>,
+    frame: DecodedImage,
+}
+
 pub(super) fn blank(w: u32, h: u32) -> DecodedImage {
     DecodedImage {
         width: w,
@@ -380,12 +390,14 @@ impl RuntimeTraceApi {
         // Only the prefix up to the last visible destination-reading effect
         // contributes to any result. Registered but hidden filters need no
         // CPU frame, and ordinary sprites after the last filter are GPU work.
-        let Some(last_effect) = items.iter().rposition(|item| {
+        let is_effect = |item: &RuntimeGraphDrawItem| {
             item.owner_object.is_some_and(|object| {
                 self.native_filters.contains_key(&object)
                     || self.native_effector_rasters.contains_key(&object)
             }) || item.key.starts_with("runtime:landscape:")
-        }) else { return; };
+        };
+        let Some(last_effect) = items.iter().rposition(is_effect) else { return; };
+        let first_effect = items.iter().position(is_effect).unwrap_or(last_effect);
         items.truncate(last_effect + 1);
         let (w, h) = snapshot::runtime_frame_size(self);
         // Feedback effectors and landscapes must keep ticking even with
@@ -417,11 +429,47 @@ impl RuntimeTraceApi {
             return;
         }
         self.native_filter_cache = None;
-        let mut frame = blank(w, h);
-        for px in frame.rgba.as_chunks_mut::<4>().0 {
-            px[3] = 255;
-        }
-        for item in items {
+        let base_items = &items[..first_effect];
+        let base_revisions = base_items
+            .iter()
+            .map(|item| self.graph_image_revision(&item.key))
+            .collect::<Vec<_>>();
+        let mut frame = match self.native_filter_base.as_ref() {
+            Some(base)
+                if base.size == (w, h)
+                    && base.items == base_items
+                    && base.revisions == base_revisions =>
+            {
+                base.frame.clone()
+            }
+            _ => {
+                let mut frame = blank(w, h);
+                for px in frame.rgba.as_chunks_mut::<4>().0 {
+                    px[3] = 255;
+                }
+                for item in base_items {
+                    if let Some(image) = self.graph_images.get(&item.key) {
+                        snapshot::composite_runtime_item(&mut frame, image, item);
+                    }
+                }
+                self.native_filter_base = Some(FilterBaseFrame {
+                    size: (w, h),
+                    items: base_items.to_vec(),
+                    revisions: base_revisions,
+                    frame: frame.clone(),
+                });
+                frame
+            }
+        };
+        let last = items.len() - 1;
+        for (index, item) in items.into_iter().enumerate().skip(first_effect) {
+            // Nothing reads the frame after the last effect, so its output
+            // only needs storing, not blending into this scratch frame.
+            let composite = |frame: &mut DecodedImage, image: &DecodedImage| {
+                if index != last {
+                    snapshot::composite_runtime_item(frame, image, &item);
+                }
+            };
             if let Some(object) = item
                 .owner_object
                 .filter(|o| self.native_filters.contains_key(o))
@@ -438,20 +486,25 @@ impl RuntimeTraceApi {
                     .graph_object_properties
                     .get(&object)
                     .map_or(0, |p| p.transparency_parameter());
+                // A filter whose mask has gone away only copies the frame.
+                let filtering = state.mask.is_none() || mask.is_some();
+                let (left, top) = (item.x as i64, item.y as i64);
+                let x0 = (-left).clamp(0, i64::from(image.width)) as u32;
+                let x1 = (i64::from(w) - left).clamp(0, i64::from(image.width)) as u32;
                 for y in 0..image.height {
-                    for x in 0..image.width {
-                        let dx = item.x as i64 + x as i64;
-                        let dy = item.y as i64 + y as i64;
-                        if dx < 0 || dy < 0 || dx >= w as i64 || dy >= h as i64 {
-                            continue;
-                        }
-                        let from = ((dy * w as i64 + dx) * 4) as usize;
-                        let to = ((y * image.width + x) * 4) as usize;
-                        let pixel = &mut image.rgba[to..to + 4];
-                        pixel.copy_from_slice(&frame.rgba[from..from + 4]);
-                        if state.mask.is_some() && mask.is_none() {
-                            continue;
-                        }
+                    let dy = top + i64::from(y);
+                    if dy < 0 || dy >= i64::from(h) || x0 >= x1 {
+                        continue;
+                    }
+                    let from = ((dy * i64::from(w) + left + i64::from(x0)) * 4) as usize;
+                    let to = ((y * image.width + x0) * 4) as usize;
+                    let len = ((x1 - x0) * 4) as usize;
+                    let row = &mut image.rgba[to..to + len];
+                    row.copy_from_slice(&frame.rgba[from..from + len]);
+                    if !filtering {
+                        continue;
+                    }
+                    for (x, pixel) in (x0..).zip(row.chunks_exact_mut(4)) {
                         let mask_value = mask
                             .as_ref()
                             .and_then(|m| m.rgba.get(((y * m.width + x) * 4) as usize))
@@ -466,14 +519,14 @@ impl RuntimeTraceApi {
                         );
                     }
                 }
-                snapshot::composite_runtime_item(&mut frame, &image, &item);
+                composite(&mut frame, &image);
                 self.store_graph_image(item.key.clone(), image);
             } else if let Some(object) = item
                 .owner_object
                 .filter(|o| self.native_effector_rasters.contains_key(o))
             {
                 if let Some(image) = self.render_native_effector(object, &frame) {
-                    snapshot::composite_runtime_item(&mut frame, &image, &item);
+                    composite(&mut frame, &image);
                     self.store_graph_image(item.key.clone(), image);
                 }
             } else if item.key.starts_with("runtime:landscape:") {
@@ -485,12 +538,12 @@ impl RuntimeTraceApi {
                         .and_then(|s| s.parse::<u32>().ok()),
                 ) {
                     if let Some(image) = self.render_native_landscape_stage(object, depth, &frame) {
-                        snapshot::composite_runtime_item(&mut frame, &image, &item);
+                        composite(&mut frame, &image);
                         self.store_graph_image(item.key.clone(), image);
                     }
                 }
             } else if let Some(image) = self.graph_images.get(&item.key) {
-                snapshot::composite_runtime_item(&mut frame, image, &item);
+                composite(&mut frame, image);
             }
         }
         if let Some(signature) = signature.as_mut() {
@@ -505,6 +558,7 @@ impl RuntimeTraceApi {
 }
 /// Scalar equivalents of 4116F0/4118E0/411A00/4111E0/410D80/411B50.
 /// A mask overrides the filter mode and performs only a color blend.
+#[inline]
 fn filter_pixel(pixel: &mut [u8], mode: i32, color: i32, p: i32, shift: i32, mask: Option<u8>) {
     let color = [
         ((color as u32 >> 16) & 255) as i32,
