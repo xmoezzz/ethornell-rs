@@ -8938,6 +8938,12 @@ impl RuntimeTraceApi {
         // CDspObj priority is numerically lower (the standing portrait path is
         // mode 5 at priority 267).  Restrict the reorder to that class instead
         // of treating every low-priority object as equivalent.
+        //
+        // Mode 3 (90:5A masked bitmap) belongs to the same class: the
+        // "Another View" card reveals the character name as a mode-3 sprite at
+        // priority 258 between its mode-5 frame (257) and quill (259), and
+        // mtnmngrsf reconfigures it as mode 5 once the threshold motion ends.
+        // Leaving mode 3 behind BackF hid the whole reveal.
         let Some(backf_index) = raw.iter().rposition(|item| {
             item.owner_object.is_some_and(|owner| {
                 self.display_tree.kind(owner) == Some(NativeDisplayKind::BackF)
@@ -8958,7 +8964,7 @@ impl RuntimeTraceApi {
                         .and_then(|properties| {
                             properties.named_properties.get("target-object-mode")
                         })
-                        .is_some_and(|mode| matches!(*mode, 5 | 6))
+                        .is_some_and(|mode| matches!(*mode, 3 | 5 | 6))
                 });
             if projected_sprite_before_backf {
                 foreground_projected.push(item);
