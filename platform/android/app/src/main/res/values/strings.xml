@@ -1,9 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Ethornell</string>
-    <string name="import_folder">Import game folder</string>
-    <string name="games_folder_hint">Games are kept in %1$s. You can also copy a game folder there over USB.</string>
+    <string name="import_folder">Copy game into app</string>
+    <string name="games_folder_hint">Copied games are stored in %1$s. Games added in place are read from their original folders.</string>
     <string name="no_games">No games yet. Import the folder that holds the game\'s .arc files.</string>
+    <string name="import_checking">Checking folder…</string>
+    <string name="import_game_found">Game folder found</string>
+    <string name="import_nested_folder">Import “%1$s” from inside the selected folder?</string>
+    <string name="import_nested_unnamed">Import the game folder inside the selected folder?</string>
+    <string name="import_action">Import</string>
+    <string name="import_invalid_folder">The selected folder could not be opened.</string>
+    <string name="import_multiple_folders">Several subfolders contain .arc files. Select the folder of the game you want to import.</string>
+    <string name="import_no_archives">No .arc files found. Select the folder that directly contains the game’s .arc files.</string>
     <string name="importing">Importing…</string>
     <string name="import_failed">Import failed</string>
     <string name="encoding_sjis">Text: Shift-JIS (Japanese)</string>
@@ -14,4 +22,17 @@
     <string name="dialog_field">Field %1$d</string>
     <string name="dialog_month">Month (1-12)</string>
     <string name="dialog_day">Day</string>
+    <string name="link_folder">Add game in place</string>
+    <string name="link_action">Add in place</string>
+    <string name="link_nested_folder">Play “%1$s” from its current folder?</string>
+    <string name="link_nested_unnamed">Play the game from its current subfolder?</string>
+    <string name="link_permission_title">Read games in place</string>
+    <string name="link_permission_message">Enable all files access in Android settings to run local games from the folders you select. You can turn it off in the same settings.</string>
+    <string name="link_legacy_permission_message">Allow storage access to run local games from the folders you select.</string>
+    <string name="link_permission_action">Continue</string>
+    <string name="link_folder_unavailable">The original game folder could not be read. Check its location and storage access.</string>
+    <string name="link_local_only">Select a local folder from the phone’s storage. For other providers, choose Copy game into app.</string>
+    <string name="link_save_failed">Could not save the game folder in the library.</string>
+    <string name="link_remove">Remove link</string>
+    <string name="link_remove_confirm">Remove %1$s from the list? The original folder and saves will be kept.</string>
 </resources>
