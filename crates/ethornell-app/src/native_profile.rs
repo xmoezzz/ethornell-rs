@@ -81,12 +81,18 @@ impl NativeVersion {
     }
 
     fn fused(self, width: usize, complete: bool, compact: bool) -> Result<bool> {
-        // NSM 1.686.4 omits D4..DF, unlike Triple Pairing 1.687. Both have
-        // the x64 E2/E8..EA/F0..F2/F4/F5/F7..FB fused family and the same
-        // audited native contracts. No import name or game-name whitelist.
-        let audited = matches!(self.engine, Some([1, 686, 4, 0] | [1, 687, 0, 0]));
+        // 1.685.3 and NSM 1.686.4 omit D4..DF, unlike Triple Pairing 1.687.
+        // All three have the x64 E2/E8..EA/F0..F2/F4/F5/F7..FB fused family
+        // and the same audited native contracts. No import name or game-name
+        // whitelist.
+        let audited = matches!(
+            self.engine,
+            Some([1, 685, 3, 0] | [1, 686, 4, 0] | [1, 687, 0, 0])
+        );
         if audited && (width != 8 || !compact || self.compatibility.is_some_and(|c| c != [1, 72])) {
-            return Err(unsupported("declared 1.686.4/1.687 conflicts with native dispatch layout"));
+            return Err(unsupported(
+                "declared 1.685.3/1.686.4/1.687 conflicts with native dispatch layout",
+            ));
         }
         if width == 8 && compact && !complete && !audited {
             return Err(unsupported("unreviewed compact native ABI build"));
@@ -595,10 +601,15 @@ mod tests {
         let pure = NativeVersion::read(Some([1,610,1,0]), Some("Version : 1.610.1\r\nCompatibility : 1.72")).unwrap();
         assert_eq!(pure.compatibility, Some([1,72]));
         let older = NativeVersion::read(Some([1,653,3,0]), Some("Version : 1.653.3 - Compatibility : 1.72")).unwrap();
+        let b1685 = NativeVersion::read(Some([1,685,3,0]), Some("Version : 1.685.3 - Compatibility : 1.72")).unwrap();
         let nsm = NativeVersion::read(Some([1,686,4,0]), Some("Version : 1.686.4 - Compatibility : 1.72")).unwrap();
         let triple = NativeVersion::read(Some([1,687,0,0]), Some("Version : 1.687 - Compatibility : 1.72")).unwrap();
         assert_eq!(older.compatibility, nsm.compatibility);
+        assert_eq!(b1685.compatibility, nsm.compatibility);
         assert!(!older.fused(4, false, false).unwrap());
+        assert!(b1685.fused(8, false, true).unwrap());
+        assert!(b1685.fused(4, false, true).is_err());
+        assert!(b1685.fused(8, false, false).is_err());
         assert!(nsm.fused(8, false, true).unwrap());
         assert!(triple.fused(8, true, true).unwrap());
         assert!(nsm.fused(4, false, true).is_err());
@@ -622,7 +633,7 @@ mod tests {
         let caps = inspect(&bytes).unwrap().expect("native runtime configuration");
         eprintln!("{caps:?}");
         match caps.version.engine {
-            Some([1,686,4,0] | [1,687,0,0]) => assert!(caps.fused_bp),
+            Some([1,685,3,0] | [1,686,4,0] | [1,687,0,0]) => assert!(caps.fused_bp),
             Some([1,653,3,0] | [1,69,0,0]) => assert!(!caps.fused_bp),
             _ => (),
         }
