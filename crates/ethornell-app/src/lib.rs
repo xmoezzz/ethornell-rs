@@ -1210,6 +1210,8 @@ struct RuntimeTraceApi {
     graph91_object_transforms: BTreeMap<i32, native_graph_sys91::Graph91ObjectTransformState>,
     /// Target System91:40-4A singleton CDspObjBackML state with eight 84-byte layer records.
     graph91_multilayer_background: native_graph_sys91::Graph91MultiLayerBackgroundState,
+    /// BackML inputs changed since its composite was last rebuilt.
+    native_backml_dirty: bool,
     /// Target System91:55 Sprite-to-Sprite relation registry.
     graph91_sprite_relations: BTreeMap<i32, i32>,
     /// Sprite+0x154 raised by a 91:55 link (sub_4290F0) rather than by a
@@ -1662,6 +1664,7 @@ impl RuntimeTraceApi {
             graph91_object_transforms: BTreeMap::new(),
             graph91_multilayer_background:
                 native_graph_sys91::Graph91MultiLayerBackgroundState::default(),
+            native_backml_dirty: false,
             graph91_sprite_relations: BTreeMap::new(),
             graph91_sprite_link_masks: BTreeSet::new(),
             linked_sprite_draws: BTreeMap::new(),
@@ -6786,7 +6789,7 @@ impl RuntimeTraceApi {
 
     fn tick_timelines(&mut self, elapsed_ms: u64) {
         self.tick_mode6_rasters();
-        self.refresh_native_backml();
+        self.flush_native_backml();
         if self.native_vm_effect_revision != self.effects.vector_revision {
             self.native_vm_effect_revision = self.effects.vector_revision;
             let objects = self
@@ -7449,6 +7452,7 @@ impl RuntimeTraceApi {
 
     fn render_graph_object_to_bitmap(&mut self, object_id: i32, bitmap_id: i32) -> bool {
         let target_size = self.bitmap_dimensions.get(&bitmap_id).copied();
+        self.flush_native_backml();
         self.refresh_linked_sprite_masks();
         self.refresh_native_sprite_filters();
         let Some(image) = snapshot::compose_graph_object(self, object_id, target_size) else {
@@ -16534,6 +16538,7 @@ mod input_tests {
             (0x1_8000, -0x0_8000)
         );
         let render_id = 0;
+        api.flush_native_backml();
         assert_eq!(
             (
                 api.graph_layers[&render_id].x,
