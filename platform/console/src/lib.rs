@@ -1,11 +1,15 @@
 //! Native-console host shared by libnx and VitaSDK. The engine's VM, native
 //! display tree, resource decoder, text rasterizer and Kira mixer stay shared.
-use ethornell_app::host_runtime::{HostConfig, HostRuntime};
+use ethornell_app::{
+    TextEncoding,
+    host_runtime::{HostConfig, HostRuntime},
+};
 use ethornell_render::{NativeDraw, NativeGpu, Renderer};
 use std::{
     cell::RefCell,
     ffi::{CStr, c_char, c_void},
-    path::PathBuf,
+    io,
+    path::{Path, PathBuf},
 };
 #[cfg(any(target_os = "horizon", target_os = "vita"))]
 mod files;
@@ -44,6 +48,22 @@ unsafe extern "C" {
 struct Session {
     host: HostRuntime,
 }
+fn load_text_encoding(dir: Option<&Path>) -> Result<TextEncoding, String> {
+    let Some(dir) = dir else {
+        return Ok(TextEncoding::Auto);
+    };
+    let text = match std::fs::read_to_string(dir.join("encoding.txt")) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(TextEncoding::Auto),
+        Err(error) => return Err(format!("failed to read encoding.txt: {error}")),
+    };
+    let label = text.trim_start_matches('\u{feff}').trim();
+    if label.is_empty() {
+        Ok(TextEncoding::Auto)
+    } else {
+        label.parse()
+    }
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ethornell_console_create(
     game: *const c_char,
@@ -61,6 +81,9 @@ pub unsafe extern "C" fn ethornell_console_create(
         let script = game
             .parent()
             .and_then(|dir| std::fs::read_to_string(dir.join("input.txt")).ok());
+        // Optional display encoding beside the game directory (`auto`, `cp932`,
+        // `gbk`, or `utf8`). Absent or blank defaults to automatic detection.
+        let text_encoding = load_text_encoding(game.parent())?;
         #[cfg(any(target_os = "horizon", target_os = "vita"))]
         files::install(&game, &user).map_err(|e| e.to_string())?;
         let mut host = HostRuntime::create(HostConfig {
@@ -70,6 +93,7 @@ pub unsafe extern "C" fn ethornell_console_create(
             font_data: None,
             font_face_index: 0,
             gbk: false,
+            text_encoding: Some(text_encoding),
             backend: 0,
             strict: true,
             trace: false,
@@ -278,7 +302,10 @@ pub unsafe extern "C" fn ethornell_console_last_error(text: *mut c_char, size: u
 }
 #[cfg(test)]
 mod tests {
-    use super::stick_motion;
+    use super::{load_text_encoding, stick_motion};
+    use ethornell_app::TextEncoding;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     #[test]
     fn stick_motion_starts_at_zero_past_the_dead_zone_and_curves() {
         assert_eq!(stick_motion(0.14, 0., 1. / 60., 960.), [0., 0.]);
@@ -290,5 +317,36 @@ mod tests {
         let [dx, dy] = stick_motion(-0.7, 0.7, 1. / 60., 960.);
         assert!(dx < 0. && (dx + dy).abs() < 1e-4);
         assert_eq!(stick_motion(f32::NAN, 0., 1. / 60., 960.), [0., 0.]);
+    }
+
+    #[test]
+    fn load_text_encoding_defaults_to_auto_and_parses_override_file() {
+        static N: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "ethornell-console-encoding-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(load_text_encoding(None).unwrap(), TextEncoding::Auto);
+        assert_eq!(load_text_encoding(Some(&dir)).unwrap(), TextEncoding::Auto);
+
+        std::fs::write(dir.join("encoding.txt"), "  \r\n").unwrap();
+        assert_eq!(load_text_encoding(Some(&dir)).unwrap(), TextEncoding::Auto);
+
+        std::fs::write(dir.join("encoding.txt"), "\u{feff}utf8\r\n").unwrap();
+        assert_eq!(load_text_encoding(Some(&dir)).unwrap(), TextEncoding::Utf8);
+
+        std::fs::write(dir.join("encoding.txt"), "gbk\n").unwrap();
+        assert_eq!(load_text_encoding(Some(&dir)).unwrap(), TextEncoding::Gbk);
+
+        std::fs::write(dir.join("encoding.txt"), "cp932").unwrap();
+        assert_eq!(load_text_encoding(Some(&dir)).unwrap(), TextEncoding::ShiftJis);
+
+        std::fs::write(dir.join("encoding.txt"), "utf-16").unwrap();
+        assert!(load_text_encoding(Some(&dir)).is_err());
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

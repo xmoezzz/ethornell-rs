@@ -94,9 +94,7 @@ mod runtime_frontend;
 mod scenario;
 mod scene;
 mod snapshot;
-#[cfg(desktop_host)]
 mod text_encoding;
-#[cfg(desktop_host)]
 pub use text_encoding::TextEncoding;
 mod surface_controls;
 mod target_checks;
@@ -369,7 +367,6 @@ const CONFIRMED_TITLE_LEN: usize = 26272;
 
 pub struct AppConfig {
     /// None uses ETHORNELL_TEXT_ENCODING, then Auto. An explicit choice wins.
-    #[cfg(desktop_host)]
     pub text_encoding: Option<TextEncoding>,
     pub game_root: GameRoot,
     pub trace: bool,
@@ -421,7 +418,6 @@ pub fn run(config: AppConfig) -> Result<()> {
         "archive-backed resource manager ready"
     );
 
-    #[cfg(desktop_host)]
     let encoding = match config.text_encoding {
         Some(choice) => choice.resolve(&manager),
         None => text_encoding::select(
@@ -429,8 +425,6 @@ pub fn run(config: AppConfig) -> Result<()> {
             std::env::var("ETHORNELL_TEXT_ENCODING").ok().as_deref(),
         ),
     };
-    #[cfg(not(desktop_host))]
-    let encoding = encoding_rs::SHIFT_JIS;
     let font = snapshot::load_game_font(config.game_root.path(), encoding == encoding_rs::GBK)?;
     let _font_session = snapshot::enter_font_session(&font);
     let bgm = load_runtime_bgm(&manager);

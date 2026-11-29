@@ -215,6 +215,7 @@ impl WebEngine {
             font_data: Some(font),
             font_face_index: 0,
             gbk,
+            text_encoding: None,
             backend: 0,
             strict: false,
             trace: false,

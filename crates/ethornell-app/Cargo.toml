@@ -31,6 +31,7 @@ rff-core = { version = "0.4.7" }
 rff-format = { version = "0.4.7" }
 rff-format-mp4 = { version = "0.4.7" }
 ab_glyph.workspace = true
+chardetng = "0.1.17"
 encoding_rs.workspace = true
 serde_json.workspace = true
 pollster.workspace = true
@@ -39,10 +40,6 @@ winit = { workspace = true, optional = true }
 image = { workspace = true, features = ["ico"] }
 pelite = { version = "0.10", default-features = false, features = ["std"] }
 libc = "0.2"
-
-# Startup text detection is a PC-only capability.
-[target.'cfg(any(target_os="windows",target_os="macos",target_os="linux",target_os="freebsd",target_os="openbsd",target_os="netbsd",target_os="dragonfly",target_os="illumos",target_os="solaris",target_os="haiku"))'.dependencies]
-chardetng = "0.1.17"
 
 [target.'cfg(not(any(target_arch="wasm32",target_os="vita",target_os="horizon")))'.dependencies.wgpu]
 workspace = true

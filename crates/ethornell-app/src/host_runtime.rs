@@ -94,6 +94,9 @@ pub struct HostConfig {
     pub font_data: Option<Vec<u8>>,
     pub font_face_index: u32,
     pub gbk: bool,
+    /// Optional display text encoding (`Auto`, `ShiftJis`, `Gbk`, `Utf8`).
+    /// When `Some`, takes precedence over `gbk`.
+    pub text_encoding: Option<crate::TextEncoding>,
     pub backend: u32,
     pub strict: bool,
     pub trace: bool,
@@ -236,6 +239,12 @@ impl HostRuntime {
         policy.validate_resource_tree().map_err(|e| {
             EthornellError::Other(format!("host_policy:301:{}", e.raw_os_error().unwrap_or(0)))
         })?;
+        let manager = policy.open_manager()?.for_native_bootstrap(None)?;
+        let encoding = match config.text_encoding {
+            Some(choice) => choice.resolve(&manager),
+            None if config.gbk => encoding_rs::GBK,
+            None => encoding_rs::SHIFT_JIS,
+        };
         let font = match (config.font_data, config.font_path.as_deref()) {
             (Some(bytes), _) => {
                 ethornell_render::FontProvider::load_bytes(bytes, config.font_face_index)?
@@ -244,7 +253,11 @@ impl HostRuntime {
                 ethornell_render::FontProvider::load_file(path, config.font_face_index)?
             }
             (None, None) => {
-                let required = if config.gbk { "A日本語中文简体繁體" } else { "A日本語中文" };
+                let required = if encoding != encoding_rs::SHIFT_JIS {
+                    "A日本語中文简体繁體"
+                } else {
+                    "A日本語中文"
+                };
                 match file_policy::scope(&policy, || game_font::load(&policy.resource, required)) {
                     Some(font) => font,
                     None => ethornell_render::FontProvider::load_system_for_text_preferring(
@@ -254,7 +267,6 @@ impl HostRuntime {
                 }
             }
         };
-        let manager = policy.open_manager()?.for_native_bootstrap(None)?;
         let bytes = manager.read_decoded_from_archive("system.arc", "ipl._bp")?;
         let mut runtime = file_policy::scope(&policy, || {
             snapshot::with_font(&font, || {
@@ -265,11 +277,7 @@ impl HostRuntime {
                     policy.resource.clone(),
                     false,
                     config.strict,
-                    if config.gbk {
-                        encoding_rs::GBK
-                    } else {
-                        encoding_rs::SHIFT_JIS
-                    },
+                    encoding,
                 )?;
                 if let Some(error) = snapshot::take_raster_error() {
                     return Err(EthornellError::Other(error));
@@ -1148,6 +1156,7 @@ mod tests {
                 font_data: None,
                 font_face_index: 0,
                 gbk: false,
+                text_encoding: None,
                 backend: 0,
                 strict: false,
                 trace: false,
@@ -1246,6 +1255,7 @@ mod tests {
                 font_data: None,
                 font_face_index: 0,
                 gbk: true,
+                text_encoding: None,
                 backend: 0,
                 strict: false,
                 trace: false,
@@ -1459,7 +1469,12 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(unix)]
-    fn minimal_host(label: &str) -> (PathBuf, HostRuntime) {
+    fn minimal_host_with(
+        label: &str,
+        gbk: bool,
+        text_encoding: Option<crate::TextEncoding>,
+        extra_archive: Option<(&str, &str, &[u8])>,
+    ) -> (PathBuf, HostRuntime) {
         static N: AtomicU64 = AtomicU64::new(1);
         let root = std::env::temp_dir().join(format!(
             "ethornell-host-{}-{label}-{}",
@@ -1480,13 +1495,24 @@ mod tests {
         arc.extend_from_slice(&[0; 24]);
         arc.push(0x17);
         std::fs::write(resource.join("system.arc"), arc).unwrap();
+        if let Some((archive_name, entry_name, payload)) = extra_archive {
+            let mut pack = b"PackFile    ".to_vec();
+            pack.extend_from_slice(&1u32.to_le_bytes());
+            let mut record = [0u8; 32];
+            record[..entry_name.len()].copy_from_slice(entry_name.as_bytes());
+            record[20..24].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            pack.extend_from_slice(&record);
+            pack.extend_from_slice(payload);
+            std::fs::write(resource.join(archive_name), pack).unwrap();
+        }
         let runtime = HostRuntime::create(HostConfig {
             resource_root: resource,
             user_root: user,
             font_path: None,
             font_data: None,
             font_face_index: 0,
-            gbk: true,
+            gbk,
+            text_encoding,
             backend: 0,
             strict: false,
             trace: false,
@@ -1494,6 +1520,61 @@ mod tests {
         })
         .unwrap();
         (root, runtime)
+    }
+    #[cfg(unix)]
+    fn minimal_host(label: &str) -> (PathBuf, HostRuntime) {
+        minimal_host_with(label, true, None, None)
+    }
+    #[test]
+    #[cfg(unix)]
+    fn host_config_text_encoding_supports_explicit_and_auto() {
+        let mut bcs = b"BurikoCompiledScriptVer1.00\0".to_vec();
+        bcs.extend_from_slice(&12u32.to_le_bytes());
+        bcs.extend_from_slice(&0u32.to_le_bytes());
+        bcs.extend_from_slice(&0u32.to_le_bytes());
+        for word in [3u32, 16, 0x140, 0x1b] {
+            bcs.extend_from_slice(&word.to_le_bytes());
+        }
+        bcs.extend_from_slice("向日葵在陽光下綻放。".as_bytes());
+        bcs.push(0);
+
+        let (root_auto, host_auto) = minimal_host_with(
+            "encoding-auto-utf8",
+            false,
+            Some(crate::TextEncoding::Auto),
+            Some(("data01000.arc", "scene01", &bcs)),
+        );
+        assert_eq!(host_auto.runtime.vm.graph_text_encoding(), encoding_rs::UTF_8);
+        drop(host_auto);
+        std::fs::remove_dir_all(root_auto).unwrap();
+
+        let (root_explicit, mut host_explicit) = minimal_host_with(
+            "encoding-explicit-utf8",
+            false,
+            Some(crate::TextEncoding::Utf8),
+            None,
+        );
+        assert_eq!(host_explicit.runtime.vm.graph_text_encoding(), encoding_rs::UTF_8);
+        host_explicit.runtime.api.native_system.bootstrap_request = Some((
+            None,
+            "system.arc".into(),
+            "ipl._bp".into(),
+        ));
+        let restarted = host_explicit.runtime.take_restart().unwrap();
+        assert_eq!(restarted.vm.graph_text_encoding(), encoding_rs::UTF_8);
+        drop(restarted);
+        drop(host_explicit);
+        std::fs::remove_dir_all(root_explicit).unwrap();
+
+        let (root_override, host_override) = minimal_host_with(
+            "encoding-overrides-gbk",
+            true,
+            Some(crate::TextEncoding::ShiftJis),
+            None,
+        );
+        assert_eq!(host_override.runtime.vm.graph_text_encoding(), encoding_rs::SHIFT_JIS);
+        drop(host_override);
+        std::fs::remove_dir_all(root_override).unwrap();
     }
     #[test]
     #[cfg(unix)]

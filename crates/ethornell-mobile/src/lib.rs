@@ -363,6 +363,7 @@ pub unsafe extern "C" fn ethornell_android_create(config: *const ConfigV1, out: 
             font_data: None,
             font_face_index: config.font_face_index,
             gbk: config.text_encoding == 1,
+            text_encoding: None,
             backend: config.backend,
             strict: config.flags & 1 != 0,
             trace: config.flags & 2 != 0,
