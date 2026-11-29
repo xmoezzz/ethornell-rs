@@ -23,6 +23,8 @@ use crate::MovieBytes;
 use crate::audio_runtime::StreamBytes;
 
 mod codecs;
+#[cfg(target_os = "vita")]
+mod vita_hw;
 
 const MAX_PENDING_FRAMES: usize = 32;
 const MAX_AUDIO_BYTES: usize = 32 * 1024 * 1024;
@@ -30,7 +32,7 @@ const MAX_FRAME_PIXELS: usize = 4096 * 4096;
 #[cfg(not(target_arch = "wasm32"))]
 const PREFETCH_QUEUE_CAPACITY: usize = 3;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Color {
     matrix: u8,
     full_range: bool,
@@ -43,6 +45,16 @@ impl Default for Color {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpsInfo {
+    color: Color,
+    profile_idc: u8,
+    chroma_format_idc: u8,
+    bit_depth_luma: u8,
+    bit_depth_chroma: u8,
+    max_num_ref_frames: u32,
+    frame_mbs_only: bool,
+}
 #[derive(Clone, Copy, Debug)]
 struct Timing {
     pts: i64,
@@ -50,6 +62,8 @@ struct Timing {
 }
 enum Picture {
     H264(Frame),
+    #[cfg(target_os = "vita")]
+    Decoded(DecodedImage),
     Extra(codecs::Picture),
 }
 struct TimedFrame {
@@ -58,8 +72,10 @@ struct TimedFrame {
 }
 impl TimedFrame {
     fn into_image(self) -> Option<DecodedImage> {
-        match &self.frame {
-            Picture::H264(frame) => h264_to_image(frame, self.timing.color),
+        match self.frame {
+            Picture::H264(frame) => h264_to_image(&frame, self.timing.color),
+            #[cfg(target_os = "vita")]
+            Picture::Decoded(image) => Some(image),
             Picture::Extra(frame) => frame.to_image(),
         }
     }
@@ -69,7 +85,17 @@ struct DecoderCore {
     source: MovieBytes,
     demuxer: Box<dyn Demuxer>,
     video_index: usize,
-    decoder: H264Decoder,
+    decoder: Option<H264Decoder>,
+    #[cfg(target_os = "vita")]
+    vita_hw: Option<vita_hw::VitaH264Decoder>,
+    #[cfg(target_os = "vita")]
+    vita_hw_spec: Option<((u32, u32), u32)>,
+    #[cfg(target_os = "vita")]
+    vita_hw_emitted: bool,
+    #[cfg(target_os = "vita")]
+    vita_hw_next_tag: u32,
+    #[cfg(target_os = "vita")]
+    vita_hw_timings: Vec<(u32, Timing)>,
     extra: Option<codecs::Decoder>,
     reorder_depth: usize,
     pending: VecDeque<TimedFrame>,
@@ -84,9 +110,36 @@ impl DecoderCore {
         self.pending.clear();
         self.pending_timings.clear();
         self.color = Color::default();
-        self.decoder = h264_decoder(self.reorder_depth);
         self.eof = false;
         self.failed = false;
+        #[cfg(target_os = "vita")]
+        {
+            self.vita_hw_timings.clear();
+            self.vita_hw_next_tag = 1;
+            if let Some(hw) = self.vita_hw.as_mut() {
+                if !hw.reset() {
+                    self.vita_hw = None;
+                    if let Some(((w, h), refs)) = self.vita_hw_spec {
+                        match vita_hw::VitaH264Decoder::new(w, h, refs) {
+                            Ok(recreated) => self.vita_hw = Some(recreated),
+                            Err(err) => {
+                                tracing::warn!(%err, "Vita hardware H.264 reset fallback to software");
+                                self.vita_hw_spec = None;
+                                self.decoder = Some(h264_decoder(self.reorder_depth));
+                            }
+                        }
+                    } else {
+                        self.decoder = Some(h264_decoder(self.reorder_depth));
+                    }
+                }
+            } else if self.decoder.is_some() {
+                self.decoder = Some(h264_decoder(self.reorder_depth));
+            }
+        }
+        #[cfg(not(target_os = "vita"))]
+        if self.decoder.is_some() {
+            self.decoder = Some(h264_decoder(self.reorder_depth));
+        }
         if let Some(extra) = self.extra.as_mut() {
             if extra.reset().is_none() {
                 self.failed = true;
@@ -95,6 +148,54 @@ impl DecoderCore {
         match open(&self.source) {
             Some((demuxer, _)) => self.demuxer = demuxer,
             None => self.failed = true,
+        }
+    }
+
+    #[cfg(target_os = "vita")]
+    fn next_hw_tag(&mut self) -> u32 {
+        let tag = self.vita_hw_next_tag;
+        self.vita_hw_next_tag = if tag >= u32::MAX - 1 { 1 } else { tag + 1 };
+        tag
+    }
+
+    #[cfg(target_os = "vita")]
+    fn take_hw_timing(&mut self, tag: Option<u32>) -> Option<Timing> {
+        if let Some(tag) = tag
+            && let Some(index) = self.vita_hw_timings.iter().position(|(t, _)| *t == tag)
+        {
+            return Some(self.vita_hw_timings.swap_remove(index).1);
+        }
+        let index = self
+            .vita_hw_timings
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (_, timing))| timing.pts)
+            .map(|(index, _)| index)?;
+        Some(self.vita_hw_timings.swap_remove(index).1)
+    }
+
+    #[cfg(target_os = "vita")]
+    fn fallback_to_software(&mut self, reason: &str) -> bool {
+        tracing::warn!(%reason, "PS Vita SceVideodec fallback to software H.264 decoder");
+        self.vita_hw = None;
+        self.vita_hw_spec = None;
+        self.vita_hw_emitted = false;
+        self.vita_hw_timings.clear();
+        self.vita_hw_next_tag = 1;
+        self.pending.clear();
+        self.pending_timings.clear();
+        self.color = Color::default();
+        self.eof = false;
+        self.decoder = Some(h264_decoder(self.reorder_depth));
+        match open(&self.source) {
+            Some((demuxer, _)) => {
+                self.demuxer = demuxer;
+                true
+            }
+            None => {
+                self.failed = true;
+                false
+            }
         }
     }
 
@@ -117,7 +218,40 @@ impl DecoderCore {
                         }
                         continue;
                     }
-                    let frames = self.decoder.flush();
+                    #[cfg(target_os = "vita")]
+                    if self.vita_hw.is_some() {
+                        let csc = self
+                            .vita_hw_spec
+                            .and_then(|(size, _)| vita_hw_csc_coefficient(self.color, size))
+                            .unwrap_or(1);
+                        let outputs = self.vita_hw.as_mut().unwrap().drain(csc);
+                        for out in outputs {
+                            if self.pending.len() >= MAX_PENDING_FRAMES {
+                                self.failed = true;
+                                return None;
+                            }
+                            let Some(timing) = self.take_hw_timing(out.tag) else {
+                                self.failed = true;
+                                return None;
+                            };
+                            self.vita_hw_emitted = true;
+                            self.pending.push_back(TimedFrame {
+                                frame: Picture::Decoded(out.image),
+                                timing,
+                            });
+                        }
+                        if !self.vita_hw_emitted && self.pending.is_empty() {
+                            if !self.fallback_to_software("hardware decoder produced no frames") {
+                                return None;
+                            }
+                        }
+                        continue;
+                    }
+                    let Some(decoder) = self.decoder.as_mut() else {
+                        self.failed = true;
+                        return None;
+                    };
+                    let frames = decoder.flush();
                     if !self.queue(frames) {
                         return None;
                     }
@@ -148,6 +282,96 @@ impl DecoderCore {
                 self.failed = true;
                 return None;
             }
+            #[cfg(target_os = "vita")]
+            if self.vita_hw.is_some() {
+                let mut has_slice = false;
+                let mut hw_supported = true;
+                let hw_size = self.vita_hw_spec.map(|(size, _)| size).unwrap_or((0, 0));
+                for nal in &nals {
+                    if nal.nal_unit_type == NalUnitType::Sps {
+                        if let Some(info) = sps_info(&nal.rbsp) {
+                            self.color = info.color;
+                            if vita_hw_csc_coefficient(self.color, hw_size).is_none()
+                                || vita_hw_avc_ref_frames(hw_size, &info, self.reorder_depth)
+                                    .is_none()
+                            {
+                                hw_supported = false;
+                            }
+                        } else {
+                            self.failed = true;
+                            return None;
+                        }
+                    }
+                    if matches!(
+                        nal.nal_unit_type,
+                        NalUnitType::Slice | NalUnitType::SliceIdr
+                    ) {
+                        has_slice = true;
+                    }
+                }
+                if !hw_supported {
+                    if !self.vita_hw_emitted {
+                        if self.fallback_to_software("stream SPS parameters require software decoder") {
+                            continue;
+                        }
+                        return None;
+                    }
+                    self.failed = true;
+                    return None;
+                }
+                let tag = if has_slice {
+                    if self.vita_hw_timings.len() >= MAX_PENDING_FRAMES {
+                        self.failed = true;
+                        tracing::warn!("MP4 picture timing queue exceeded its bound");
+                        return None;
+                    }
+                    let tag = self.next_hw_tag();
+                    self.vita_hw_timings.push((
+                        tag,
+                        Timing {
+                            pts,
+                            color: self.color,
+                        },
+                    ));
+                    tag
+                } else {
+                    u32::MAX
+                };
+                let csc = vita_hw_csc_coefficient(self.color, hw_size).unwrap_or(1);
+                let result = self.vita_hw.as_mut().unwrap().decode_au(&packet.data, tag, csc);
+                match result {
+                    Ok(Some(out)) => {
+                        if self.pending.len() >= MAX_PENDING_FRAMES {
+                            self.failed = true;
+                            tracing::warn!("MP4 picture queue exceeded its bound");
+                            return None;
+                        }
+                        let Some(timing) = self.take_hw_timing(out.tag) else {
+                            self.failed = true;
+                            tracing::warn!("MP4 Vita hardware decoder produced a frame without timing");
+                            return None;
+                        };
+                        self.vita_hw_emitted = true;
+                        self.pending.push_back(TimedFrame {
+                            frame: Picture::Decoded(out.image),
+                            timing,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        if !self.vita_hw_emitted {
+                            if self.fallback_to_software(&err) {
+                                continue;
+                            }
+                            return None;
+                        }
+                        self.failed = true;
+                        tracing::warn!(%err, "MP4 Vita hardware H.264 decode failed");
+                        return None;
+                    }
+                }
+                continue;
+            }
             let mut timing_added = false;
             for nal in nals {
                 if nal.nal_unit_type == NalUnitType::Sps {
@@ -175,7 +399,11 @@ impl DecoderCore {
                     });
                     timing_added = true;
                 }
-                match self.decoder.decode_nal(&nal) {
+                let Some(decoder) = self.decoder.as_mut() else {
+                    self.failed = true;
+                    return None;
+                };
+                match decoder.decode_nal(&nal) {
                     Ok(frames) => {
                         if !self.queue(frames) {
                             return None;
@@ -276,6 +504,8 @@ impl PrefetchWorker {
         codec_id: CodecId,
         size: (u32, u32),
         reorder_depth: usize,
+        #[cfg_attr(not(target_os = "vita"), allow(unused_variables))]
+        initial_sps: Option<SpsInfo>,
     ) -> Option<Self> {
         let shared = Arc::new((
             Mutex::new(PrefetchState {
@@ -318,11 +548,56 @@ impl PrefetchWorker {
                     cvar.notify_all();
                     return;
                 };
+                #[cfg(target_os = "vita")]
+                let (vita_hw, vita_hw_spec) = if codec_id == CodecId::H264 {
+                    let spec = initial_sps.and_then(|sps| {
+                        vita_hw_csc_coefficient(sps.color, size)?;
+                        vita_hw_avc_ref_frames(size, &sps, reorder_depth).map(|refs| (size, refs))
+                    });
+                    match spec {
+                        Some(((w, h), refs)) => match vita_hw::VitaH264Decoder::new(w, h, refs) {
+                            Ok(hw) => {
+                                tracing::info!(
+                                    width = w,
+                                    height = h,
+                                    ref_frames = refs,
+                                    "MP4 using PS Vita SceVideodec hardware H.264 decoder"
+                                );
+                                (Some(hw), Some(((w, h), refs)))
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    %err,
+                                    "PS Vita SceVideodec unavailable; falling back to software H.264 decoder"
+                                );
+                                (None, None)
+                            }
+                        },
+                        None => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
+                #[cfg(target_os = "vita")]
+                let decoder = (codec_id == CodecId::H264 && vita_hw.is_none())
+                    .then(|| h264_decoder(reorder_depth));
+                #[cfg(not(target_os = "vita"))]
+                let decoder = (codec_id == CodecId::H264).then(|| h264_decoder(reorder_depth));
                 let mut core = DecoderCore {
                     source,
                     demuxer,
                     video_index,
-                    decoder: h264_decoder(reorder_depth),
+                    decoder,
+                    #[cfg(target_os = "vita")]
+                    vita_hw,
+                    #[cfg(target_os = "vita")]
+                    vita_hw_spec,
+                    #[cfg(target_os = "vita")]
+                    vita_hw_emitted: false,
+                    #[cfg(target_os = "vita")]
+                    vita_hw_next_tag: 1,
+                    #[cfg(target_os = "vita")]
+                    vita_hw_timings: Vec::new(),
                     extra,
                     reorder_depth,
                     pending: VecDeque::new(),
@@ -590,6 +865,7 @@ impl Mp4MovieDecoder {
         let mut reorder_depth = 1usize;
         let mut has_reordered_pts = false;
         let mut prev_video_pts: Option<i64> = None;
+        let mut initial_sps: Option<SpsInfo> = None;
         loop {
             let packet = match scan.read_packet() {
                 Ok(packet) => packet,
@@ -601,6 +877,14 @@ impl Mp4MovieDecoder {
             };
             if packet.stream_index == video_index {
                 let pts = packet.pts.or(packet.dts)?;
+                if video_codec_id == CodecId::H264 && initial_sps.is_none() {
+                    for nal in parse_annex_b(&packet.data) {
+                        if nal.nal_unit_type == NalUnitType::Sps {
+                            initial_sps = sps_info(&nal.rbsp);
+                            break;
+                        }
+                    }
+                }
                 duration_ms = duration_ms.max(end_ms(
                     pts.saturating_add(packet.duration.max(0)),
                     time_base,
@@ -649,6 +933,7 @@ impl Mp4MovieDecoder {
                 video_codec_id,
                 size,
                 reorder_depth,
+                initial_sps,
             )?;
             // Fail configuration if no picture can be decoded, rather than
             // acknowledging a movie that will only play its soundtrack.
@@ -688,11 +973,12 @@ impl Mp4MovieDecoder {
                 None
             };
             let (demuxer, _) = open(&source)?;
+            let _ = initial_sps;
             let mut core = DecoderCore {
                 source,
                 demuxer,
                 video_index,
-                decoder: h264_decoder(reorder_depth),
+                decoder: (video_codec_id == CodecId::H264).then(|| h264_decoder(reorder_depth)),
                 extra,
                 reorder_depth,
                 pending: VecDeque::new(),
@@ -1236,13 +1522,20 @@ impl Bits<'_> {
     }
 }
 fn sps_color(rbsp: &[u8]) -> Option<Color> {
+    sps_info(rbsp).map(|info| info.color)
+}
+
+fn sps_info(rbsp: &[u8]) -> Option<SpsInfo> {
     let mut r = Bits {
         bytes: rbsp,
         position: 0,
     };
-    let profile = r.take(8)?;
+    let profile = r.take(8)? as u8;
     r.take(16)?;
     r.ue()?;
+    let mut chroma_format_idc = 1u8;
+    let mut bit_depth_luma = 8u8;
+    let mut bit_depth_chroma = 8u8;
     if matches!(
         profile,
         100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
@@ -1251,11 +1544,17 @@ fn sps_color(rbsp: &[u8]) -> Option<Color> {
         if chroma > 3 {
             return None;
         }
+        chroma_format_idc = chroma as u8;
         if chroma == 3 {
             r.take(1)?;
         }
-        r.ue()?;
-        r.ue()?;
+        let luma_minus8 = r.ue()?;
+        let chroma_minus8 = r.ue()?;
+        if luma_minus8 > 6 || chroma_minus8 > 6 {
+            return None;
+        }
+        bit_depth_luma = 8 + luma_minus8 as u8;
+        bit_depth_chroma = 8 + chroma_minus8 as u8;
         r.take(1)?;
         if r.take(1)? != 0 {
             for i in 0..if chroma == 3 { 12 } else { 8 } {
@@ -1298,7 +1597,8 @@ fn sps_color(rbsp: &[u8]) -> Option<Color> {
         2 => {}
         _ => return None,
     }
-    if r.ue()? > 16 {
+    let max_num_ref_frames = r.ue()?;
+    if max_num_ref_frames > 16 {
         return None;
     } // DPB reference-picture bound
     r.take(1)?;
@@ -1321,26 +1621,73 @@ fn sps_color(rbsp: &[u8]) -> Option<Color> {
         }
     }
     let mut color = Color::default();
-    if r.take(1)? == 0 {
-        return Some(color);
-    }
-    if r.take(1)? != 0 && r.take(8)? == 255 {
-        r.take(16)?;
-        r.take(16)?;
-    }
     if r.take(1)? != 0 {
-        r.take(1)?;
-    }
-    if r.take(1)? != 0 {
-        r.take(3)?;
-        color.full_range = r.take(1)? != 0;
+        if r.take(1)? != 0 && r.take(8)? == 255 {
+            r.take(16)?;
+            r.take(16)?;
+        }
         if r.take(1)? != 0 {
-            r.take(8)?;
-            r.take(8)?;
-            color.matrix = r.take(8)? as u8;
+            r.take(1)?;
+        }
+        if r.take(1)? != 0 {
+            r.take(3)?;
+            color.full_range = r.take(1)? != 0;
+            if r.take(1)? != 0 {
+                r.take(8)?;
+                r.take(8)?;
+                color.matrix = r.take(8)? as u8;
+            }
         }
     }
-    Some(color)
+    Some(SpsInfo {
+        color,
+        profile_idc: profile,
+        chroma_format_idc,
+        bit_depth_luma,
+        bit_depth_chroma,
+        max_num_ref_frames,
+        frame_mbs_only: frame_only,
+    })
+}
+
+/// Hardware decode constraints for PS Vita's SceVideodec AVC engine:
+/// 8-bit 4:2:0 progressive Baseline/Main/Extended/High profile streams from
+/// 64x64 up to 1920x1088. Returns the required DPB reference count (`1..=16`).
+#[cfg_attr(not(target_os = "vita"), allow(dead_code))]
+fn vita_hw_avc_ref_frames(size: (u32, u32), sps: &SpsInfo, reorder_depth: usize) -> Option<u32> {
+    let aligned_w = size.0.checked_add(15)? & !15;
+    let aligned_h = size.1.checked_add(15)? & !15;
+    if !(64..=1920).contains(&aligned_w) || !(64..=1088).contains(&aligned_h) {
+        return None;
+    }
+    if !matches!(sps.profile_idc, 66 | 77 | 88 | 100)
+        || sps.chroma_format_idc != 1
+        || sps.bit_depth_luma != 8
+        || sps.bit_depth_chroma != 8
+        || !sps.frame_mbs_only
+    {
+        return None;
+    }
+    Some(sps.max_num_ref_frames.max(reorder_depth as u32).clamp(1, 16))
+}
+
+/// Map H.264 VUI matrix/range to SceAvcdecFrameOptionRGBA::cscCoefficient:
+/// 1 = BT.601 limited, 2 = BT.709 limited, 3 = BT.601 full, 4 = BT.709 full.
+/// Matrices outside BT.601/BT.709 return `None` so software conversion handles them.
+#[cfg_attr(not(target_os = "vita"), allow(dead_code))]
+fn vita_hw_csc_coefficient(color: Color, size: (u32, u32)) -> Option<u8> {
+    let is_bt709 = match color.matrix {
+        1 => true,
+        2 => size.0 >= 1280 || size.1 > 576,
+        5 | 6 => false,
+        _ => return None,
+    };
+    Some(match (is_bt709, color.full_range) {
+        (false, false) => 1,
+        (true, false) => 2,
+        (false, true) => 3,
+        (true, true) => 4,
+    })
 }
 
 #[cfg(test)]
@@ -1847,5 +2194,134 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn vita_hw_avc_eligibility_and_csc_mapping_enforce_hardware_bounds() {
+        let base = SpsInfo {
+            color: Color {
+                matrix: 1,
+                full_range: false,
+            },
+            profile_idc: 100,
+            chroma_format_idc: 1,
+            bit_depth_luma: 8,
+            bit_depth_chroma: 8,
+            max_num_ref_frames: 4,
+            frame_mbs_only: true,
+        };
+        assert_eq!(vita_hw_avc_ref_frames((1280, 720), &base, 2), Some(4));
+        assert_eq!(vita_hw_avc_ref_frames((640, 480), &base, 6), Some(6));
+        assert_eq!(
+            vita_hw_avc_ref_frames(
+                (640, 480),
+                &SpsInfo {
+                    max_num_ref_frames: 0,
+                    ..base
+                },
+                0
+            ),
+            Some(1)
+        );
+        // Reject below 64x64, above 1920x1088, 10-bit, 4:2:2, High10 profile, and interlaced.
+        assert_eq!(vita_hw_avc_ref_frames((32, 32), &base, 1), None);
+        assert_eq!(vita_hw_avc_ref_frames((1936, 1080), &base, 1), None);
+        assert_eq!(vita_hw_avc_ref_frames((1920, 1090), &base, 1), None);
+        assert_eq!(
+            vita_hw_avc_ref_frames(
+                (1280, 720),
+                &SpsInfo {
+                    profile_idc: 110,
+                    bit_depth_luma: 10,
+                    bit_depth_chroma: 10,
+                    ..base
+                },
+                1
+            ),
+            None
+        );
+        assert_eq!(
+            vita_hw_avc_ref_frames(
+                (1280, 720),
+                &SpsInfo {
+                    chroma_format_idc: 2,
+                    ..base
+                },
+                1
+            ),
+            None
+        );
+        assert_eq!(
+            vita_hw_avc_ref_frames(
+                (1280, 720),
+                &SpsInfo {
+                    frame_mbs_only: false,
+                    ..base
+                },
+                1
+            ),
+            None
+        );
+
+        assert_eq!(
+            vita_hw_csc_coefficient(
+                Color {
+                    matrix: 6,
+                    full_range: false
+                },
+                (720, 480)
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            vita_hw_csc_coefficient(
+                Color {
+                    matrix: 1,
+                    full_range: false
+                },
+                (1280, 720)
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            vita_hw_csc_coefficient(
+                Color {
+                    matrix: 5,
+                    full_range: true
+                },
+                (720, 576)
+            ),
+            Some(3)
+        );
+        assert_eq!(
+            vita_hw_csc_coefficient(
+                Color {
+                    matrix: 1,
+                    full_range: true
+                },
+                (1280, 720)
+            ),
+            Some(4)
+        );
+        // Unspecified matrix follows SD/HD convention (same as planar_to_image).
+        assert_eq!(
+            vita_hw_csc_coefficient(Color::default(), (720, 576)),
+            Some(1)
+        );
+        assert_eq!(
+            vita_hw_csc_coefficient(Color::default(), (1280, 720)),
+            Some(2)
+        );
+        // Unsupported matrices fall back to software conversion.
+        assert_eq!(
+            vita_hw_csc_coefficient(
+                Color {
+                    matrix: 9,
+                    full_range: false
+                },
+                (1280, 720)
+            ),
+            None
+        );
     }
 }

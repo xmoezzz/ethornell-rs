@@ -38,7 +38,11 @@ at most 64 KiB. If the primary heap is fragmented, a separate CDRAM allocator
 provides up to eight reusable pools of at most 16 MiB each, subject to the
 memory GXM has left available. Movie soundtracks remain enabled. MPEG video
 uses software decoding; these memory changes do not guarantee real-time
-720p playback on Vita.
+720p playback on Vita. MP4 H.264/AVC streams use Vita's hardware `SceVideodec`
+decoder (8-bit 4:2:0 progressive Baseline/Main/High streams within hardware
+limits, using physically contiguous memory with CDRAM fallback) and fall back
+automatically to software `rust_h264` decoding when a stream or decoder state
+is unsupported.
 Thread handover stages only nonzero prefixes and clears only the outgoing
 used tails. Indexed VM memory writes track conservative prefix bounds, so a
 handover scans only possibly used bytes; unrestricted mutable Vec access falls

@@ -2065,6 +2065,22 @@ impl RuntimeTraceApi {
         Some(result)
     }
 
+    #[cfg(feature = "console")]
+    fn load_console_movie(&mut self, archive: &str, resource: &str) -> Option<MovieBytes> {
+        let entry = find_runtime_resource(&self.manager, archive, resource)?;
+        // Stream uncompressed MP4 containers directly from their archive slice
+        // instead of copying them into the 12 MiB MPEG read buffer.
+        if let Ok(Some(slice)) = self.manager.open_raw_slice_by_entry(&entry) {
+            let movie = MovieBytes::ArchiveSlice(slice);
+            if movie.probe_mp4() {
+                return Some(movie);
+            }
+        }
+        self.movie_read_buffer
+            .load_decoded(&self.manager, &entry)
+            .ok()
+    }
+
     fn open_movie_process(
         &mut self,
         archive: &str,
@@ -2075,8 +2091,7 @@ impl RuntimeTraceApi {
         #[cfg(feature = "console")]
         let bytes = {
             self.sweep_unreferenced_archive_images();
-            let entry = find_runtime_resource(&self.manager, archive, resource)?;
-            self.movie_read_buffer.load_decoded(&self.manager, &entry).ok()?
+            self.load_console_movie(archive, resource)?
         };
         #[cfg(not(feature = "console"))]
         let bytes = read_runtime_movie_bytes(&self.manager, archive, resource)?;
@@ -29358,23 +29373,16 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                             let _ = self.graph_effects.close_movie_slot(bitmap);
                             self.graph_process_handles.remove(&bitmap);
                         }
-                        let result = match find_runtime_resource(&self.manager, &archive, &resource)
-                        {
-                            Some(entry) => self
-                                .movie_read_buffer
-                                .load_decoded(&self.manager, &entry)
-                                .map(|bytes| {
-                                    self.graph_effects.configure_media(
-                                        bitmap,
-                                        archive.clone(),
-                                        resource.clone(),
-                                        bytes,
-                                    )
-                                })
-                                .unwrap_or(2),
-                            None => 2,
-                        };
-                        result
+                        self.load_console_movie(&archive, &resource)
+                            .map(|bytes| {
+                                self.graph_effects.configure_media(
+                                    bitmap,
+                                    archive.clone(),
+                                    resource.clone(),
+                                    bytes,
+                                )
+                            })
+                            .unwrap_or(2)
                     }
                     #[cfg(not(feature = "console"))]
                     {
