@@ -28,8 +28,9 @@ pub enum NativeAbiProfile {
     Anipani,
     HoukagoFd,
     Modern,
-    /// Audited 1.686.4/1.687 fused BP / native ABI generation. The version
-    /// resource's Compatibility 1.72 alone does not select this profile.
+    /// Audited 1.685.3/1.686.4/1.687 fused BP / native ABI generation. The
+    /// version resource's Compatibility 1.72 alone does not select this
+    /// profile.
     ModernFused,
 }
 
