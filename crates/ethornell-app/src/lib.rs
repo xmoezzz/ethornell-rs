@@ -2283,6 +2283,21 @@ impl RuntimeTraceApi {
             .is_some_and(|dimensions| *dimensions == screen_dimensions)
     }
 
+    /// Like `graph_bitmap_image`, but borrows a resource that covers its
+    /// whole stored image instead of copying it.
+    fn graph_bitmap_image_cow(&self, bitmap: i32) -> Option<std::borrow::Cow<'_, DecodedImage>> {
+        if let Some((key, region)) = self.resource_image_region(bitmap)
+            && let Some(image) = self.graph_images.get(key)
+            && region.x == 0.0
+            && region.y == 0.0
+            && region.width == image.width as f32
+            && region.height == image.height as f32
+        {
+            return Some(std::borrow::Cow::Borrowed(image));
+        }
+        self.graph_bitmap_image(bitmap).map(std::borrow::Cow::Owned)
+    }
+
     fn graph_bitmap_image(&self, bitmap: i32) -> Option<DecodedImage> {
         self.resource_image_region(bitmap)
             .and_then(|(key, region)| {
