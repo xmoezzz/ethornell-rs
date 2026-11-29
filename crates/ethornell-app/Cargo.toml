@@ -53,7 +53,7 @@ workspace = true
 features = ["webgl"]
 
 [target.'cfg(target_os = "vita")'.dependencies]
-vitasdk-sys = { version = "=0.3.3", default-features = false, features = ["SceSysmem_stub"] }
+vitasdk-sys = { version = "=0.3.3", default-features = false, features = ["SceSysmem_stub", "SceSysmodule_stub", "SceVideodec_stub"] }
 
 [target.'cfg(not(any(target_os="vita",target_os="horizon")))'.dependencies]
 getrandom = "0.3"

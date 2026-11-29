@@ -36,6 +36,7 @@ fn main() {
         "SceAppUtil_stub",
         "SceAppMgr_stub",
         "SceSysmem_stub",
+        "SceVideodec_stub",
         "m",
     ] {
         println!("cargo:rustc-link-lib=static={lib}");

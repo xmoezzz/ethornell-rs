@@ -132,8 +132,8 @@ mod vita {
         };
         let rc = unsafe { sceKernelGetFreeMemorySize(&mut info) };
         log(&format!(
-            "{stage}: heap arena={} used={} free={} kernel-user={} cdram={} rc={rc:#x}",
-            h.arena, h.used, h.free, info.size_user, info.size_cdram
+            "{stage}: heap arena={} used={} free={} kernel-user={} cdram={} phycont={} rc={rc:#x}",
+            h.arena, h.used, h.free, info.size_user, info.size_cdram, info.size_phycont
         ));
     }
     pub fn run() {
