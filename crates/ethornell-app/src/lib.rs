@@ -2897,7 +2897,7 @@ impl RuntimeTraceApi {
         // header. sub_401EF0 accepts embedded-point flags 0/1 and, for flag 1,
         // copies +0x1C/+0x1E into bitmap-registry DWORDs +0x28/+0x2C.
         let (native_bitmap_format, auxiliary_pair, cbg_format_trace) =
-            if bytes.starts_with(b"CompressedBG___") {
+            if ethornell_image::is_cbg_header(&bytes) {
                 let Ok(metadata) = parse_cbg_metadata(&bytes) else {
                     return false;
                 };
@@ -7400,12 +7400,14 @@ impl RuntimeTraceApi {
 
     fn clone_graph_bitmap(&mut self, source: i32, destination: i32) -> bool {
         if source == destination {
-            return self.graph_bitmap_image(source).is_some();
+            return self.resource_image_region(source).is_some();
         }
         let Some(mut image) = self.graph_bitmap_image(source) else {
             return false;
         };
-        if let Some((width, height)) = self.bitmap_dimensions.get(&source).copied() {
+        if let Some((width, height)) = self.bitmap_dimensions.get(&source).copied()
+            && (image.width, image.height) != (width, height)
+        {
             image = fit_decoded_image_canvas(&image, width, height);
         }
         let dimensions = (image.width, image.height);
@@ -7807,16 +7809,32 @@ impl RuntimeTraceApi {
         let (source_key, source_region) = self
             .resource_image_region(source)
             .map(|(key, region)| (key.to_string(), region))?;
-        let source_image = crop_decoded_image(self.graph_images.get(&source_key)?, source_region);
+        let source_full = self.graph_images.get(&source_key)?;
+        let source_is_whole = source_region.x == 0.0
+            && source_region.y == 0.0
+            && source_region.width == source_full.width as f32
+            && source_region.height == source_full.height as f32;
         let composite_key = format!("runtime:bitmap:{destination}");
 
         // A load or region rebind can replace this slot while its previous
         // runtime image is still cached. Only the slot's current backing is
         // authoritative; otherwise old expression pixels survive a reload.
-        let mut destination_image = if let Some((key, region)) = self
+        let dest_binding = self
             .resource_image_region(destination)
-            .map(|(key, region)| (key.to_string(), region))
-        {
+            .map(|(key, region)| (key.to_string(), region));
+        let dest_in_place = dest_binding.as_ref().is_some_and(|(key, region)| {
+            *key == composite_key
+                && *key != source_key
+                && self.graph_images.get(key).is_some_and(|img| {
+                    region.x == 0.0
+                        && region.y == 0.0
+                        && region.width == img.width as f32
+                        && region.height == img.height as f32
+                })
+        });
+        let mut destination_image = if dest_in_place {
+            self.graph_images.remove(&composite_key)?
+        } else if let Some((key, region)) = dest_binding {
             crop_decoded_image(self.graph_images.get(&key)?, region)
         } else if let Some(surface) = self.graph_surfaces.get(&destination) {
             let width = surface.width.max(1.0) as u32;
@@ -7827,13 +7845,25 @@ impl RuntimeTraceApi {
                 rgba: vec![0; width as usize * height as usize * 4],
             }
         } else {
-            let width = (x.max(0) as u32).saturating_add(source_image.width).max(1);
-            let height = (y.max(0) as u32).saturating_add(source_image.height).max(1);
+            let width = (x.max(0) as u32)
+                .saturating_add(source_region.width.max(0.0) as u32)
+                .max(1);
+            let height = (y.max(0) as u32)
+                .saturating_add(source_region.height.max(0.0) as u32)
+                .max(1);
             DecodedImage {
                 width,
                 height,
                 rgba: vec![0; width as usize * height as usize * 4],
             }
+        };
+        let source_image: std::borrow::Cow<'_, DecodedImage> = if source_is_whole {
+            std::borrow::Cow::Borrowed(self.graph_images.get(&source_key)?)
+        } else {
+            std::borrow::Cow::Owned(crop_decoded_image(
+                self.graph_images.get(&source_key)?,
+                source_region,
+            ))
         };
 
         // sub_40A9E0: integer kernels of the target bitmap library. The
@@ -8210,11 +8240,7 @@ impl RuntimeTraceApi {
                 // 90:58 configures a real CDspObjSprite. Visibility belongs
                 // to CDspObj enabled/draw-enabled state, not the compatibility
                 // graph-node table used by generic transition nodes.
-                enabled: self
-                    .graph_object_enabled
-                    .get(&node)
-                    .copied()
-                    .unwrap_or(true),
+                enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -8982,11 +9008,47 @@ impl RuntimeTraceApi {
         // Leaving mode 3 behind BackF hid the whole reveal.
         let Some(backf_index) = raw.iter().rposition(|item| {
             item.owner_object.is_some_and(|owner| {
-                self.display_tree.kind(owner) == Some(NativeDisplayKind::BackF)
+                matches!(
+                    self.display_tree.kind(owner),
+                    Some(NativeDisplayKind::BackF | NativeDisplayKind::BackMl)
+                )
             })
         }) else {
             return raw;
         };
+        // While BackF is actively crossfading from a captured secondary bitmap
+        // (or presenting a priority-captured scene snapshot), BackF itself is
+        // the z=1152 transition overlay for everything below it. Promoting
+        // lower-priority sprites in front of an active BackF transition would
+        // reveal the new scene before overlays/letterbox bars finish loading
+        // and bypass the fade.
+        let backf_is_active_transition = raw[backf_index].owner_object.is_some_and(|owner| {
+            self.display_tree.kind(owner) == Some(NativeDisplayKind::BackF)
+                && self
+                    .graph_object_properties
+                    .get(&owner)
+                    .is_some_and(|properties| {
+                        let has_bitmap_secondary = properties.background.is_some_and(|bg| {
+                            matches!(
+                                bg.secondary_resource_binding,
+                                Some(NativeBackgroundSecondaryResource::Bitmap { .. })
+                            )
+                        });
+                        if !has_bitmap_secondary {
+                            return false;
+                        }
+                        let transitioning = properties.transparency_parameter() > 0;
+                        let priority_primary = properties
+                            .background
+                            .and_then(|bg| bg.resource_binding)
+                            .and_then(|(handle, _)| self.graph_resources.get(&handle))
+                            .is_some_and(|r| r.key.starts_with("runtime:priority-bitmap:"));
+                        transitioning || priority_primary
+                    })
+        });
+        if backf_is_active_transition {
+            return raw;
+        }
         let backf_z = raw[backf_index].z;
         let mut foreground_projected = Vec::new();
         let mut output = Vec::with_capacity(raw.len());
@@ -9001,6 +9063,10 @@ impl RuntimeTraceApi {
                             properties.named_properties.get("target-object-mode")
                         })
                         .is_some_and(|mode| matches!(*mode, 3 | 5 | 6))
+                        || matches!(
+                            self.display_tree.kind(owner),
+                            Some(NativeDisplayKind::Effector | NativeDisplayKind::Filter)
+                        )
                 });
             if projected_sprite_before_backf {
                 foreground_projected.push(item);
@@ -9911,6 +9977,8 @@ const MAX_EXTRA_SCHEDULER_PASSES_PER_FRAME: usize = 15;
 struct CachedGraphTexture {
     handle: TextureHandle,
     revision: u64,
+    last_used_frame: u64,
+    bytes: usize,
 }
 
 impl RuntimeEngine {
@@ -14899,7 +14967,68 @@ mod input_tests {
             .into_iter()
             .map(|item| item.key)
             .collect::<Vec<_>>();
-        assert_eq!(output, vec![backf_key, key]);
+        assert_eq!(output, vec![backf_key.clone(), key.clone()]);
+
+        // An active BackF crossfade with a captured secondary bitmap stays in
+        // front of lower-priority sprites until the fade completes.
+        let secondary_bitmap = 1141;
+        let secondary_key = "test:backf-secondary".to_string();
+        api.store_graph_image(
+            secondary_key.clone(),
+            DecodedImage {
+                width: 1280,
+                height: 720,
+                rgba: vec![128; 1280 * 720 * 4],
+            },
+        );
+        api.graph_resources.insert(
+            secondary_bitmap,
+            RuntimeGraphResource::whole(secondary_key.clone()),
+        );
+        api.bitmap_formats.insert(backf_bitmap, 1);
+        api.bitmap_formats.insert(secondary_bitmap, 1);
+        let mut fading_backf = vec![
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(backf_bitmap),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(secondary_bitmap),
+            Value::Int(-1),
+            Value::Int(0),
+            Value::Int(128),
+        ];
+        call_graph(&mut api, 0x90, 0x43, &mut fading_backf).unwrap();
+        let fading_output = api
+            .graph_output_draw_items()
+            .into_iter()
+            .map(|item| item.key)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            fading_output,
+            vec![
+                key.clone(),
+                "runtime:backf:0:secondary".to_string(),
+                backf_key.clone()
+            ],
+            "active BackF crossfade must not promote lower-priority sprites ahead of itself"
+        );
+        // Once the crossfade finishes (alpha=0) on a normal primary, projected
+        // sprites resume drawing in front of BackF.
+        api.set_graph_object_alpha_recursive_raw(0, 0);
+        let settled_output = api
+            .graph_output_draw_items()
+            .into_iter()
+            .map(|item| item.key)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            settled_output,
+            vec![
+                "runtime:backf:0:secondary".to_string(),
+                backf_key,
+                key
+            ]
+        );
     }
 
     #[test]
@@ -27603,30 +27732,37 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                     let source_key = self.resolve_resource_key(source).map(str::to_owned);
                     let source_format = self.bitmap_formats.get(&source).copied();
                     let destination_format = self.bitmap_formats.get(&destination).copied();
-                    let source_stats = self.graph_bitmap_pixel_stats(source);
-                    let destination_before_stats = self.graph_bitmap_pixel_stats(destination);
+                    let log_info = tracing::enabled!(tracing::Level::INFO);
+                    let source_stats = log_info
+                        .then(|| self.graph_bitmap_pixel_stats(source))
+                        .flatten();
+                    let destination_before_stats = log_info
+                        .then(|| self.graph_bitmap_pixel_stats(destination))
+                        .flatten();
                     let copied_vector = self.effects.copy_vector_map(destination, source, x, y);
                     self.composite_bitmap_text(destination, source, x, y, mode);
                     if let Some(key) =
                         self.composite_graph_bitmap(destination, source, x, y, mode, parameter)
                     {
-                        let output_stats = self.graph_bitmap_pixel_stats(destination);
-                        tracing::info!(
-                            destination,
-                            source,
-                            x,
-                            y,
-                            mode,
-                            parameter,
-                            source_key = ?source_key,
-                            source_format = ?source_format,
-                            destination_format = ?destination_format,
-                            source_stats = ?source_stats,
-                            destination_before_stats = ?destination_before_stats,
-                            output_stats = ?output_stats,
-                            output_key = %key,
-                            "GraphCompositeBitmap"
-                        );
+                        if log_info {
+                            let output_stats = self.graph_bitmap_pixel_stats(destination);
+                            tracing::info!(
+                                destination,
+                                source,
+                                x,
+                                y,
+                                mode,
+                                parameter,
+                                source_key = ?source_key,
+                                source_format = ?source_format,
+                                destination_format = ?destination_format,
+                                source_stats = ?source_stats,
+                                destination_before_stats = ?destination_before_stats,
+                                output_stats = ?output_stats,
+                                output_key = %key,
+                                "GraphCompositeBitmap"
+                            );
+                        }
                         trace_graph!(
                             self,
                             "bitmap apply source=#{source} source_key={source_key:?} source_format={source_format:?} destination=#{destination} destination_format={destination_format:?} key={key} x={x} y={y} mode={mode} parameter={parameter} values={values:?}"
@@ -30164,6 +30300,9 @@ fn image_buffer_format(bytes: &[u8]) -> i32 {
     if let Ok(metadata) = ethornell_image::parse_cbg_metadata(bytes) {
         return metadata.native_bitmap_format().unwrap_or(2);
     }
+    if let Some(format) = ethornell_image::raw_bgi_native_bitmap_format(bytes) {
+        return format;
+    }
     match bytes
         .get(4..6)
         .map(|bpp| u16::from_le_bytes([bpp[0], bpp[1]]))
@@ -30818,6 +30957,7 @@ fn run_headless(
     let mut runtime_failure = None;
     for frame in 0..max_frames {
         if let Some(runtime) = runtime.as_mut() {
+            let drive_started = Instant::now();
             let frame_report = runtime_frontend::drive_runtime_frame(
                 runtime,
                 &mut pending_input_events,
@@ -30828,6 +30968,7 @@ fn run_headless(
                 audio.as_mut(),
                 "headless",
             );
+            let drive_ms = drive_started.elapsed().as_secs_f64() * 1000.0;
             let last_report = frame_report.last_report;
             if std::mem::take(&mut runtime.api.pending_window_close_request)
                 && runtime.api.handle_host_window_close("Sys80:69/headless")
@@ -30844,7 +30985,9 @@ fn run_headless(
             previous_native_calls = runtime.api.total_native_calls;
             // Use the same scene/sample scheduling as GPU frontends; a global
             // movie never causes a traversal of the suspended display tree.
+            let present_started = Instant::now();
             let frame_composition = presenter.frame(&mut runtime.api).clone();
+            let present_ms = present_started.elapsed().as_secs_f64() * 1000.0;
             if snapshot_frames.contains(&frame)
                 && let Some(base_path) = snapshot_path.as_ref()
             {
@@ -30874,6 +31017,8 @@ fn run_headless(
                 let report = last_report.as_ref();
                 tracing::info!(
                     frame,
+                    drive_ms = format_args!("{drive_ms:.2}"),
+                    present_ms = format_args!("{present_ms:.2}"),
                     steps = frame_report.total_steps,
                     program = report.map(|report| report.program.as_str()),
                     pc = report.map(|report| report.pc),

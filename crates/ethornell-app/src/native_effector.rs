@@ -9,6 +9,21 @@ pub(crate) struct EffectorRaster {
     waves: Vec<i16>,
     feedback: DecodedImage,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EffectorCacheKey {
+    object: i32,
+    mode: i32,
+    vector_maps: [i32; 2],
+    parameters: [i32; 9],
+    alpha: i32,
+    filter: Option<i32>,
+    modern_gradient_blur: bool,
+    screen_format: i32,
+    bindings: Vec<(i32, u64, Option<u64>)>,
+    transform: [i32; 5],
+    waves: Vec<i16>,
+}
 impl RuntimeTraceApi {
     pub(super) fn configure_native_effector(
         &mut self,
@@ -103,6 +118,15 @@ impl RuntimeTraceApi {
         state.vector_maps = maps;
         state.parameters = parameters;
         state.priority = priority;
+        tracing::debug!(
+            object,
+            id,
+            mode,
+            priority,
+            alpha,
+            ?parameters,
+            "GraphConfigureNativeEffector"
+        );
         self.native_effector_rasters.insert(
             object,
             EffectorRaster {
@@ -222,6 +246,42 @@ impl RuntimeTraceApi {
             _ => None,
         }
     }
+    /// Pure effectors (modes 0..=3) depend only on the display prefix and
+    /// their parameters/bindings, so they can be cached across frames. Mode 4
+    /// (feedback) mutates its private trail buffer on every tick and returns None.
+    pub(super) fn effector_cache_key(&self, object: i32) -> Option<EffectorCacheKey> {
+        let state = self.graph91_effectors.get(&object)?;
+        if state.mode == 4 {
+            return None;
+        }
+        let raster = self.native_effector_rasters.get(&object)?;
+        let properties = self.graph_object_properties.get(&object)?;
+        let bindings = raster
+            .bindings
+            .iter()
+            .map(|&(bitmap, expected_generation)| {
+                let current_generation = self.graph_resources.get(&bitmap).map(|r| r.generation);
+                (bitmap, expected_generation, current_generation)
+            })
+            .collect();
+        Some(EffectorCacheKey {
+            object,
+            mode: state.mode,
+            vector_maps: state.vector_maps,
+            parameters: state.parameters,
+            alpha: properties.transparency_parameter(),
+            filter: properties.properties.get(&255).map(|v| v.0),
+            modern_gradient_blur: self.modern_gradient_blur,
+            screen_format: self
+                .bitmap_formats
+                .get(&NATIVE_SCREEN_BITMAP)
+                .copied()
+                .unwrap_or(1),
+            bindings,
+            transform: raster.transform,
+            waves: raster.waves.clone(),
+        })
+    }
     pub(super) fn render_native_effector(
         &mut self,
         object: i32,
@@ -312,26 +372,174 @@ fn modern_gradient_blur(source: &DecodedImage, alpha: i32, mode: i32) -> Decoded
     }
 }
 
+fn modern_blur_horizontal_rows(
+    src_rgba: &[u8],
+    out_rgba: &mut [u8],
+    w: usize,
+    y_start: usize,
+    radius: i32,
+    reciprocal: u32,
+    clamp: bool,
+) {
+    let row_bytes = w * 4;
+    let length = w as i32;
+    for (local_line, out_row) in out_rgba.chunks_exact_mut(row_bytes).enumerate() {
+        let line = y_start + local_line;
+        let src_row = &src_rgba[line * row_bytes..(line + 1) * row_bytes];
+        let sample = |position: i32, channel: usize| -> u32 {
+            let position = if clamp {
+                position.clamp(0, length - 1)
+            } else if position < 0 || position >= length {
+                return 0;
+            } else {
+                position
+            };
+            u32::from(src_row[position as usize * 4 + channel] >> 1)
+        };
+        let mut sums = [0u32; 4];
+        for position in -radius..=radius {
+            for c in 0..4 {
+                sums[c] += sample(position, c);
+            }
+        }
+        for position in 0..length {
+            let base = position as usize * 4;
+            for c in 0..4 {
+                out_row[base + c] = ((sums[c] * reciprocal) >> 16).min(255) as u8;
+                sums[c] = sums[c] - sample(position - radius, c) + sample(position + radius + 1, c);
+            }
+        }
+    }
+}
+
+fn modern_blur_vertical_band(
+    src_rgba: &[u8],
+    out_band: &mut [u8],
+    w: usize,
+    h: usize,
+    x_start: usize,
+    band_w: usize,
+    radius: i32,
+    reciprocal: u32,
+    clamp: bool,
+) {
+    let row_bytes = w * 4;
+    let band_bytes = band_w * 4;
+    let x_byte_start = x_start * 4;
+    let length = h as i32;
+    let row_slice = |y: i32| -> Option<&[u8]> {
+        let ry = if clamp {
+            y.clamp(0, length - 1) as usize
+        } else if y < 0 || y >= length {
+            return None;
+        } else {
+            y as usize
+        };
+        let base = ry * row_bytes + x_byte_start;
+        Some(&src_rgba[base..base + band_bytes])
+    };
+    let mut sums = vec![[0u32; 4]; band_w];
+    for y in -radius..=radius {
+        if let Some(row) = row_slice(y) {
+            for (sum, px) in sums.iter_mut().zip(row.chunks_exact(4)) {
+                for c in 0..4 {
+                    sum[c] += u32::from(px[c] >> 1);
+                }
+            }
+        }
+    }
+    for y in 0..length {
+        let out_row = &mut out_band[y as usize * band_bytes..(y as usize + 1) * band_bytes];
+        for (sum, out_px) in sums.iter().zip(out_row.chunks_exact_mut(4)) {
+            for c in 0..4 {
+                out_px[c] = ((sum[c] * reciprocal) >> 16).min(255) as u8;
+            }
+        }
+        if y + 1 < length {
+            if let Some(sub_row) = row_slice(y - radius) {
+                for (sum, px) in sums.iter_mut().zip(sub_row.chunks_exact(4)) {
+                    for c in 0..4 {
+                        sum[c] -= u32::from(px[c] >> 1);
+                    }
+                }
+            }
+            if let Some(add_row) = row_slice(y + radius + 1) {
+                for (sum, px) in sums.iter_mut().zip(add_row.chunks_exact(4)) {
+                    for c in 0..4 {
+                        sum[c] += u32::from(px[c] >> 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn modern_blur_pass(source: &DecodedImage, alpha: i32, vertical: bool, clamp: bool) -> DecodedImage {
     let radius = (alpha as u32).min(255) as i32;
     let count = 2 * radius + 1;
     let reciprocal = ((0x20000 + 2 * count) / count) as u32;
-    let (length, lines) = if vertical { (source.height, source.width) } else { (source.width, source.height) };
-    let mut output = source.clone();
-    for line in 0..lines as usize {
-        let index = |position: usize| if vertical { (position * source.width as usize + line) * 4 } else { (line * source.width as usize + position) * 4 };
-        let sample = |position: i32, channel: usize| -> u32 {
-            let position = if clamp { position.clamp(0, length as i32 - 1) }
-                else if position < 0 || position >= length as i32 { return 0; }
-                else { position };
-            u32::from(source.rgba[index(position as usize) + channel] >> 1)
-        };
-        let mut sums = [0u32; 4];
-        for position in -radius..=radius { for c in 0..4 { sums[c] += sample(position, c); } }
-        for position in 0..length as i32 {
-            for c in 0..4 {
-                output.rgba[index(position as usize) + c] = ((sums[c] * reciprocal) >> 16).min(255) as u8;
-                sums[c] = sums[c] - sample(position - radius, c) + sample(position + radius + 1, c);
+    let w = source.width as usize;
+    let h = source.height as usize;
+    let row_bytes = w * 4;
+    let mut output = crate::native_map_filter::blank(source.width, source.height);
+    let threads = if w * h >= 65_536 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    } else {
+        1
+    };
+    if !vertical {
+        let threads = threads.min(h).max(1);
+        if threads <= 1 {
+            modern_blur_horizontal_rows(&source.rgba, &mut output.rgba, w, 0, radius, reciprocal, clamp);
+        } else {
+            let rows_per_chunk = h.div_ceil(threads);
+            let chunk_bytes = rows_per_chunk * row_bytes;
+            std::thread::scope(|scope| {
+                for (idx, chunk) in output.rgba.chunks_mut(chunk_bytes).enumerate() {
+                    let y_start = idx * rows_per_chunk;
+                    let src_rgba = &source.rgba;
+                    scope.spawn(move || {
+                        modern_blur_horizontal_rows(
+                            src_rgba, chunk, w, y_start, radius, reciprocal, clamp,
+                        );
+                    });
+                }
+            });
+        }
+    } else {
+        let threads = threads.min(w).max(1);
+        if threads <= 1 {
+            modern_blur_vertical_band(&source.rgba, &mut output.rgba, w, h, 0, w, radius, reciprocal, clamp);
+        } else {
+            let cols_per_band = w.div_ceil(threads);
+            let mut bands: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(threads);
+            let mut x = 0;
+            while x < w {
+                let bw = cols_per_band.min(w - x);
+                bands.push((x, bw, vec![0u8; h * bw * 4]));
+                x += bw;
+            }
+            std::thread::scope(|scope| {
+                let src_rgba = &source.rgba;
+                for (x_start, bw, band_buf) in &mut bands {
+                    let (x_start, bw) = (*x_start, *bw);
+                    scope.spawn(move || {
+                        modern_blur_vertical_band(
+                            src_rgba, band_buf, w, h, x_start, bw, radius, reciprocal, clamp,
+                        );
+                    });
+                }
+            });
+            for (x_start, bw, band_buf) in &bands {
+                let bw_bytes = bw * 4;
+                let x_byte = x_start * 4;
+                for y in 0..h {
+                    let src = &band_buf[y * bw_bytes..(y + 1) * bw_bytes];
+                    let dst = &mut output.rgba[y * row_bytes + x_byte..y * row_bytes + x_byte + bw_bytes];
+                    dst.copy_from_slice(src);
+                }
             }
         }
     }
@@ -391,37 +599,61 @@ pub(super) fn native_inverse_affine(
     {
         return out;
     }
-    for y in 0..out.height {
-        for x in 0..out.width {
-            let fx = start[0]
-                .wrapping_add(dx[0].wrapping_mul(x as i32))
-                .wrapping_add(dy[0].wrapping_mul(y as i32));
-            let fy = start[1]
-                .wrapping_add(dx[1].wrapping_mul(x as i32))
-                .wrapping_add(dy[1].wrapping_mul(y as i32));
-            let (px, py) = (
-                (fx >> 16).clamp(-32768, 32767),
-                (fy >> 16).clamp(-32768, 32767),
-            );
-            let color = crate::native_background_effect::sample_background_pixel(
-                source,
-                px,
-                py,
-                if bilinear {
-                    (fx as u32 >> 12 & 15) as i32
-                } else {
-                    0
-                },
-                if bilinear {
-                    (fy as u32 >> 12 & 15) as i32
-                } else {
-                    0
-                },
-                16,
-            );
-            let index = ((y * out.width + x) * 4) as usize;
-            out.rgba[index..index + 4].copy_from_slice(&color);
+    let out_w = out.width as usize;
+    let out_h = out.height as usize;
+    let row_bytes = out_w * 4;
+    let render_rows = |y_start: usize, chunk: &mut [u8]| {
+        for (local_y, out_row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
+            let y = (y_start + local_y) as i32;
+            let row_fx = start[0].wrapping_add(dy[0].wrapping_mul(y));
+            let row_fy = start[1].wrapping_add(dy[1].wrapping_mul(y));
+            for x in 0..out_w {
+                let fx = row_fx.wrapping_add(dx[0].wrapping_mul(x as i32));
+                let fy = row_fy.wrapping_add(dx[1].wrapping_mul(x as i32));
+                let (px, py) = (
+                    (fx >> 16).clamp(-32768, 32767),
+                    (fy >> 16).clamp(-32768, 32767),
+                );
+                let color = crate::native_background_effect::sample_background_pixel(
+                    source,
+                    px,
+                    py,
+                    if bilinear {
+                        (fx as u32 >> 12 & 15) as i32
+                    } else {
+                        0
+                    },
+                    if bilinear {
+                        (fy as u32 >> 12 & 15) as i32
+                    } else {
+                        0
+                    },
+                    16,
+                );
+                let index = x * 4;
+                out_row[index..index + 4].copy_from_slice(&color);
+            }
         }
+    };
+    let threads = if out_w * out_h >= 65_536 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(out_h)
+    } else {
+        1
+    };
+    if threads <= 1 {
+        render_rows(0, &mut out.rgba);
+    } else {
+        let rows_per_chunk = out_h.div_ceil(threads);
+        let chunk_bytes = rows_per_chunk * row_bytes;
+        std::thread::scope(|scope| {
+            for (idx, chunk) in out.rgba.chunks_mut(chunk_bytes).enumerate() {
+                let y_start = idx * rows_per_chunk;
+                scope.spawn(move || render_rows(y_start, chunk));
+            }
+        });
     }
     out
 }

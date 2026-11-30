@@ -14,11 +14,16 @@ pub use cbg::decode_native_buffer as decode_cbg_native_buffer;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ImageFormat {
     CompressedBg,
+    CompressedBgMt,
     RawBgiImage,
     Png,
     Jpeg,
     Bmp,
     Unknown,
+}
+
+pub fn is_cbg_header(buf: &[u8]) -> bool {
+    buf.starts_with(b"CompressedBG___") || buf.starts_with(b"CompressedBG_MT\0")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -94,6 +99,8 @@ pub struct DecodedImage {
 pub fn detect_image_format(buf: &[u8]) -> ImageFormat {
     if buf.starts_with(b"CompressedBG___") {
         ImageFormat::CompressedBg
+    } else if buf.starts_with(b"CompressedBG_MT\0") {
+        ImageFormat::CompressedBgMt
     } else if buf.starts_with(b"\x89PNG\r\n\x1a\n") {
         ImageFormat::Png
     } else if buf.starts_with(b"\xff\xd8\xff") {
@@ -141,7 +148,7 @@ pub fn raw_bgi_embedded_point(buf: &[u8]) -> Option<[i32; 2]> {
 
 pub fn decode_image(data: &[u8]) -> Result<DecodedImage> {
     match detect_image_format(data) {
-        ImageFormat::CompressedBg => decode_cbg(data),
+        ImageFormat::CompressedBg | ImageFormat::CompressedBgMt => decode_cbg(data),
         ImageFormat::RawBgiImage => decode_raw_bgi_image(data),
         ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Bmp => decode_standard_image(data),
         format => Err(EthornellError::UnsupportedFormat(format!(
@@ -346,12 +353,18 @@ fn decode_raw_bgi_image(data: &[u8]) -> Result<DecodedImage> {
         encoded
     };
 
+    let image_subtype = u16::from_le_bytes([data[8], data[9]]);
     let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
     for pixel in pixels.chunks_exact(pixel_bytes) {
         match bpp {
             8 => rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], 0xff]),
             24 => rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 0xff]),
-            32 => rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]),
+            32 => rgba.extend_from_slice(&[
+                pixel[2],
+                pixel[1],
+                pixel[0],
+                if image_subtype == 7 { 0xff } else { pixel[3] },
+            ]),
             _ => unreachable!("validated above"),
         }
     }
@@ -402,7 +415,10 @@ fn decode_scrambled_bgi_pixels(
 
 pub fn probe_image(buf: &[u8]) -> Result<ImageInfo> {
     let format = detect_image_format(buf);
-    if format == ImageFormat::CompressedBg {
+    if matches!(
+        format,
+        ImageFormat::CompressedBg | ImageFormat::CompressedBgMt
+    ) {
         let cbg = parse_cbg_metadata(buf)?;
         Ok(ImageInfo {
             width: Some(cbg.width),
@@ -432,6 +448,33 @@ pub fn probe_image(buf: &[u8]) -> Result<ImageInfo> {
 }
 
 pub fn parse_cbg_metadata(buf: &[u8]) -> Result<CbgMetadata> {
+    if buf.starts_with(b"CompressedBG_MT\0") {
+        if buf.len() < 0x30 {
+            return Err(EthornellError::Parse(
+                "truncated CompressedBG_MT header".into(),
+            ));
+        }
+        let mut cursor = Cursor::new(&buf[0x10..0x20]);
+        let width = cursor.read_u32::<LittleEndian>()?;
+        let height = cursor.read_u32::<LittleEndian>()?;
+        let _stripe_height = cursor.read_u32::<LittleEndian>()?;
+        let bpp = cursor.read_u32::<LittleEndian>()?;
+        return Ok(CbgMetadata {
+            width,
+            height,
+            bpp,
+            image_subtype: 0,
+            embedded_point_flag: 0,
+            embedded_x: 0,
+            embedded_y: 0,
+            version: None,
+            intermediate_length: None,
+            encoded_length: None,
+            key: None,
+            checksum: None,
+            xor_check: None,
+        });
+    }
     if !buf.starts_with(b"CompressedBG___") {
         return Err(EthornellError::UnsupportedFormat(
             "missing CompressedBG___ header".into(),

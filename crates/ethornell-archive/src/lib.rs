@@ -15,6 +15,7 @@ pub const MAGIC_PACK_FILE: &[u8] = b"PackFile";
 pub const MAGIC_PACK_FILE_FULL: &[u8] = b"PackFile    ";
 pub const MAGIC_BURIKO_ARC20: &[u8] = b"BURIKO ARC20";
 pub const MAGIC_COMPRESSED_BG: &[u8] = b"CompressedBG___";
+pub const MAGIC_COMPRESSED_BG_MT: &[u8] = b"CompressedBG_MT\0";
 pub const MAGIC_DSC_FORMAT: &[u8] = b"DSC FORMAT 1.00";
 pub const MAGIC_COMPILED_SCRIPT: &[u8] = b"BurikoCompiledScriptVer1.00";
 
@@ -1088,7 +1089,7 @@ pub fn detect_magic(buf: &[u8]) -> MagicKind {
         MagicKind::BurikoArc20
     } else if buf.starts_with(MAGIC_PACK_FILE) {
         MagicKind::PackFile
-    } else if buf.starts_with(MAGIC_COMPRESSED_BG) {
+    } else if buf.starts_with(MAGIC_COMPRESSED_BG) || buf.starts_with(MAGIC_COMPRESSED_BG_MT) {
         MagicKind::CompressedBg
     } else if buf.starts_with(MAGIC_DSC_FORMAT) {
         MagicKind::DscFormat

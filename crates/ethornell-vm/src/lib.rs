@@ -10936,7 +10936,7 @@ impl Vm {
                         if input.get(20..24).is_some_and(|v| u32::from_le_bytes(v.try_into().unwrap()) <= 0x400_0000) {
                             ethornell_archive::dsc_decode(input).unwrap_or_default()
                         } else { Vec::new() }
-                    } else if input.starts_with(b"CompressedBG___") {
+                    } else if ethornell_image::is_cbg_header(input) {
                         ethornell_image::decode_cbg_native_buffer(input).unwrap_or_default()
                     } else { input.to_vec() };
                     let count = decoded.len();

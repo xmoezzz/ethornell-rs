@@ -4214,7 +4214,7 @@ impl RuntimeTraceApi {
                     ))));
                 };
                 let is_bg = self.manager.read_by_entry_raw(&entry).is_ok_and(|bytes| {
-                    bytes.starts_with(b"CompressedBG___") || bytes.starts_with(b"BM")
+                    ethornell_image::is_cbg_header(&bytes) || bytes.starts_with(b"BM")
                 });
                 if !is_bg || !self.load_graph_image_resource(target, &archive, &file) {
                     return Some(Err(ethornell_vm::VmError::Runtime(format!(

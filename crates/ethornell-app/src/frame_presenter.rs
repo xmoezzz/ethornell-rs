@@ -5,12 +5,14 @@ use ethornell_render::TextGlow;
 const MAX_FRAME_ITEMS: usize = 65_536;
 const MAX_FRAME_TEXTURE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_FRAME_TEXT_BYTES: usize = 8 * 1024 * 1024;
+const TEXTURE_CACHE_GRACE_FRAMES: u64 = 120;
 
 #[derive(Default)]
 pub(crate) struct GpuPresenter {
     schedule: presentation::FrameSchedule,
     scene: Vec<RenderCommand>,
     movie_texture: Option<(String, CachedGraphTexture)>,
+    frame_counter: u64,
 }
 
 fn clear_frame() -> Vec<RenderCommand> {
@@ -29,8 +31,9 @@ pub(crate) fn prepare_frame(
     if !plan.present {
         return Ok(None);
     }
+    presenter.frame_counter = presenter.frame_counter.saturating_add(1);
     if plan.refresh_scene {
-        presenter.scene = prepare_scene_frame(renderer, api, textures)?;
+        presenter.scene = prepare_scene_frame(renderer, api, textures, presenter.frame_counter)?;
     }
     let commands = if plan.movie_active {
         let mut commands = clear_frame();
@@ -51,7 +54,10 @@ pub(crate) fn prepare_frame(
                 Some(_) => {}
                 None => {
                     presenter.movie_texture = Some((item.key.clone(), CachedGraphTexture {
-                        handle: renderer.insert_opaque_rgba(image)?, revision,
+                        handle: renderer.insert_opaque_rgba(image)?,
+                        revision,
+                        last_used_frame: presenter.frame_counter,
+                        bytes: image.rgba.len(),
                     }));
                 }
             }
@@ -111,6 +117,7 @@ fn prepare_scene_frame(
     renderer: &mut Renderer<'_>,
     api: &RuntimeTraceApi,
     textures: &mut BTreeMap<String, CachedGraphTexture>,
+    frame_counter: u64,
 ) -> Result<Vec<RenderCommand>> {
     // Validate source budgets before changing caches or submitting any work.
     // Renderer owns backend/device-specific texture-size checks.
@@ -158,35 +165,68 @@ fn prepare_scene_frame(
         }
     }
     check_frame_budget(command_count, texture_bytes, text_bytes.saturating_mul(2))?;
+    // Immediately evict textures whose backing graph image was deleted or that
+    // have been unused past the grace window; retain recently used textures
+    // within the texture budget so flashing/cycling sprites avoid GPU thrashing.
     let obsolete = textures
-        .keys()
-        .filter(|k| !used.contains(k.as_str()))
-        .cloned()
+        .iter()
+        .filter(|(k, cached)| {
+            !used.contains(k.as_str())
+                && (!api.graph_images.contains_key(k.as_str())
+                    || frame_counter.saturating_sub(cached.last_used_frame)
+                        > TEXTURE_CACHE_GRACE_FRAMES)
+        })
+        .map(|(k, _)| k.clone())
         .collect::<Vec<_>>();
     for key in obsolete {
         if let Some(cached) = textures.remove(&key) {
             renderer.remove_texture(cached.handle.id);
         }
     }
-    for key in used {
-        let Some(image) = api.graph_images.get(key) else {
+    for key in &used {
+        let Some(image) = api.graph_images.get(*key) else {
             continue;
         };
         let revision = api.graph_image_revision(key);
-        match textures.get_mut(key) {
+        let bytes = image.rgba.len();
+        match textures.get_mut(*key) {
             Some(cached) if cached.revision != revision => {
                 cached.handle = renderer.update_rgba(&cached.handle, image)?;
                 cached.revision = revision;
+                cached.last_used_frame = frame_counter;
+                cached.bytes = bytes;
             }
-            Some(_) => {}
+            Some(cached) => {
+                cached.last_used_frame = frame_counter;
+            }
             None => {
                 textures.insert(
-                    key.to_owned(),
+                    (*key).to_owned(),
                     CachedGraphTexture {
                         handle: renderer.insert_rgba(image)?,
                         revision,
+                        last_used_frame: frame_counter,
+                        bytes,
                     },
                 );
+            }
+        }
+    }
+    let mut cached_bytes: usize = textures.values().map(|c| c.bytes).sum();
+    if cached_bytes > MAX_FRAME_TEXTURE_BYTES {
+        let mut unused_lru = textures
+            .iter()
+            .filter(|(k, _)| !used.contains(k.as_str()))
+            .map(|(k, c)| (c.last_used_frame, k.clone()))
+            .collect::<Vec<_>>();
+        unused_lru.sort_unstable_by_key(|(frame, _)| *frame);
+        for (_, key) in unused_lru {
+            if cached_bytes <= MAX_FRAME_TEXTURE_BYTES {
+                break;
+            }
+            if let Some(cached) = textures.remove(&key) {
+                cached_bytes = cached_bytes.saturating_sub(cached.bytes);
+                renderer.remove_texture(cached.handle.id);
             }
         }
     }
@@ -506,6 +546,8 @@ mod tests {
                     height: 30,
                 },
                 revision: 1,
+                last_used_frame: 0,
+                bytes: 20 * 30 * 4,
             },
         )]);
         let commands =

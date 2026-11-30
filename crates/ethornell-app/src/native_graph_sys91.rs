@@ -600,7 +600,7 @@ impl RuntimeTraceApi {
                 if let [destination, source] = args.as_slice() {
                     // sub_4823D0 -> sub_403450: a missing source (2), a
                     // destination that cannot be created (1) are fatal.
-                    if self.graph_bitmap_image(*source).is_none() {
+                    if self.resource_image_region(*source).is_none() {
                         return Some(Err(ethornell_vm::VmError::Runtime(format!(
                             "指定された複写元ビットマップ [ {source} ] は無効です"
                         ))));
