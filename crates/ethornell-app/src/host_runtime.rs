@@ -785,7 +785,12 @@ impl HostRuntime {
         if let Some(error) = snapshot::take_raster_error() {
             return Err(EthornellError::Other(error));
         }
-        if snapshot::take_missing_glyphs() {
+        // Font selection already rejects unusable faces. On Android an
+        // individual unmapped character uses the current face's .notdef
+        // glyph in normal playback. Strict runs still detect missing coverage.
+        if snapshot::take_missing_glyphs()
+            && (!cfg!(target_os = "android") || self.runtime.options.fail_on_stub)
+        {
             return Err(EthornellError::Other(
                 "font lacks required CPU bitmap/text glyphs".into(),
             ));
