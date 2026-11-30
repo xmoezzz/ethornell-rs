@@ -4547,14 +4547,14 @@ impl Vm {
                     let name = self.pop_string_lossy()?;
                     api.set_named_font_tracking(&name, tracking)?;
                     Value::None
-                } else if (code, id) == (0x92, 0x95) && matches!(self.native_abi_profile, NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern | NativeAbiProfile::ModernFused) {
+                } else if (code, id) == (0x92, 0x95) && self.native_abi_profile.supports_window_text_extent() {
                     let window = self.pop_int()?;
                     let value = api.window_last_text_extent(window).ok_or_else(|| VmError::Runtime("無効なウィンドウハンドルが指定されました".into()))?;
                     Value::Int(value)
-                } else if self.native_abi_profile != NativeAbiProfile::Tayutama
+                } else if self.native_abi_profile.supports_graph91_resource_mode()
                     && (code, id) == (0x91, 0x09)
                 {
-                    // amachoco.exe sub_48AB80 -> sub_464380.
+                    // amachoco.exe 48AB80 -> 464380; Harem Kingdom 48BCE0 -> 4652B0.
                     let mode = self.pop_int()?;
                     let valid = (0..=1).contains(&mode);
                     if valid {
@@ -7026,18 +7026,26 @@ impl Vm {
         if matches!((opcode.group,opcode.id),(0x90,0xc1 | 0xcf) | (0x92,0x31 | 0x3d)) { return true; }
 
         if self.native_abi_profile == NativeAbiProfile::ModernFused && opcode.group==0x91 && matches!(opcode.id,0x04 | 0xbc | 0xbd | 0xf8..=0xfb) { return true; }
-        if self.native_abi_profile == NativeAbiProfile::ModernFused && (opcode.group,opcode.id)==(0x92,0x94) { return true; }
+        if self.native_abi_profile.supports_text_line_height_record() && (opcode.group,opcode.id)==(0x92,0x94) { return true; }
+        if self.native_abi_profile == NativeAbiProfile::HaremKingdom && (opcode.group, opcode.id) == (0x81, 0xb8) { return true; }
 
         if self.native_abi_profile != NativeAbiProfile::Tayutama && (opcode.group,opcode.id)==(0x91,0) { return true; }
+        if self.native_abi_profile.supports_graph91_resource_mode() && (opcode.group, opcode.id) == (0x91, 0x09) { return true; }
         if self.native_abi_profile == NativeAbiProfile::Anipani && (opcode.group,opcode.id)==(0x92,0x99) { return true; }
 
         if self.native_abi_profile == NativeAbiProfile::Amachoco
-            && matches!((opcode.group, opcode.id), (0x81, 0x00) | (0x91, 0x09) | (0x92, 0x99))
+            && matches!((opcode.group, opcode.id), (0x81, 0x00) | (0x92, 0x99))
         { return true; }
         if self.native_abi_profile==NativeAbiProfile::Amachoco && opcode.group==0x81 && matches!(opcode.id,0x21|0xD8|0xDA) {return true;}
-        if self.native_abi_profile == NativeAbiProfile::Anipani && opcode.group == 0x91 && matches!(opcode.id, 0x09 | 0x0a) { return true; }
+        if matches!(self.native_abi_profile, NativeAbiProfile::Anipani | NativeAbiProfile::HaremKingdom)
+            && (opcode.group, opcode.id) == (0x91, 0x0a) { return true; }
+        if (opcode.group, opcode.id) == (0x92, 0x95)
+            && self.native_abi_profile.supports_window_text_extent()
+        {
+            return true;
+        }
         if matches!(self.native_abi_profile, NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern | NativeAbiProfile::ModernFused)
-            && matches!((opcode.group, opcode.id), (0x81, 0x00..=0x03) | (0x91, 0x05 | 0x09..=0x0a) | (0x92, 0x0e | 0x95 | 0x99))
+            && matches!((opcode.group, opcode.id), (0x81, 0x00..=0x03) | (0x91, 0x05 | 0x0a) | (0x92, 0x0e | 0x99))
         { return true; }
         if matches!(self.native_abi_profile, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused) && (opcode.group, opcode.id) == (0x92, 0x0f) { return true; }
         if matches!(self.native_abi_profile, NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern) && (opcode.group, opcode.id) == (0x81, 0x21) { return true; }
@@ -17872,6 +17880,32 @@ mod tests {
         .unwrap();
 
         assert_eq!(vm.read_c_string(destination).unwrap(), "シナリオの台詞");
+    }
+
+    #[test]
+    fn harem_kingdom_graph_resource_mode_preserves_stack_and_rejects_invalid_values() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(super::NativeAbiProfile::HaremKingdom);
+        for (group, id, argc, outputs) in [
+            (0x91, 0x00, 1, 0),
+            (0x91, 0x09, 1, 1),
+            (0x91, 0x0a, 2, 1),
+            (0x92, 0x94, 2, 1),
+            (0x92, 0x95, 1, 1),
+            (0x81, 0xb8, 6, 1),
+        ] {
+            assert_eq!(vm.effective_arg_count(group, id), Some(argc));
+            assert_eq!(vm.effective_output_count(group, id), outputs);
+            assert!(vm.effective_strict_support(super::NativeOpcode { group, id }));
+        }
+
+        let graph = test_instruction(0, 0x91, "grp2", vec![0x91, 0x09], Vec::new());
+        for (mode, accepted, active) in [(1, 1, 1), (2, 0, 1), (-1, 0, 1), (0, 1, 0)] {
+            vm.stack = vec![Value::Int(123), Value::Int(mode)];
+            vm.dispatch(&graph, &mut TraceApi).unwrap();
+            assert_eq!(vm.stack, [Value::Int(123), Value::Int(accepted)]);
+            assert_eq!(vm.system81_shared.lock().unwrap().graph91_resource_mode, active);
+        }
     }
 
     #[test]

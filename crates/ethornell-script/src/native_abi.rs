@@ -27,11 +27,26 @@ pub enum NativeAbiProfile {
     Amachoco,
     Anipani,
     HoukagoFd,
+    HaremKingdom,
     Modern,
     /// Audited 1.685.3/1.686.4/1.687 fused BP / native ABI generation. The
     /// version resource's Compatibility 1.72 alone does not select this
     /// profile.
     ModernFused,
+}
+
+impl NativeAbiProfile {
+    pub fn supports_window_text_extent(self) -> bool {
+        matches!(self, Self::HaremKingdom | Self::HoukagoFd | Self::Modern | Self::ModernFused)
+    }
+
+    pub fn supports_text_line_height_record(self) -> bool {
+        matches!(self, Self::HaremKingdom | Self::ModernFused)
+    }
+
+    pub fn supports_graph91_resource_mode(self) -> bool {
+        self != Self::Tayutama
+    }
 }
 
 pub fn lookup_profile(profile: NativeAbiProfile, group:u8, id:u16)->Option<NativeCallAbi> {
@@ -64,12 +79,18 @@ pub fn lookup_profile(profile: NativeAbiProfile, group:u8, id:u16)->Option<Nativ
         (0x90,0xc1) => Some((3,1)),
         (0x90,0xcf) => Some((4,0)),
         (0x92,0x31) | (0x92,0x3d) => Some((1,1)),
+        (0x92,0x94) if profile.supports_text_line_height_record() => Some((2,1)),
+        (0x81,0xb8) if profile == NativeAbiProfile::HaremKingdom => Some((6,1)),
+        (0x92,0x95) if profile.supports_window_text_extent() => Some((1,1)),
+        // BGI 1.656.3 48BCE0 pops the resource mode and pushes success.
+        (0x91,0x09) if profile.supports_graph91_resource_mode() => Some((1,1)),
+        (0x91,0x0a) if profile == NativeAbiProfile::HaremKingdom => Some((2,1)),
         _ => None,
     };
     if let Some((argc,stack_outputs)) = common {
         return Some(NativeCallAbi { argc,stack_outputs,installs_procedure:false,raw_descriptor_bit8:stack_outputs!=0 });
     }
-    // 1.653 48A560 / 1.687 1400E3200 set the forced-present flag.
+    // 1.653 48A560 / 1.656.3 48BC40 / 1.687 1400E3200 set the forced-present flag.
     if profile != NativeAbiProfile::Tayutama && (group,id) == (0x91,0x00) {
         return Some(NativeCallAbi { argc:1, stack_outputs:0, installs_procedure:false, raw_descriptor_bit8:false });
     }
@@ -112,7 +133,6 @@ pub fn lookup_profile(profile: NativeAbiProfile, group:u8, id:u16)->Option<Nativ
             (0x91,0xf8) => (3,0,true),
             (0x91,0xf9) | (0x91,0xfa) => (0,1,false),
             (0x91,0xfb) => (1,1,false),
-            (0x92,0x94) => (2,1,false),
             _ => (0,0,false),
         };
         if argc != 0 || outputs != 0 || procedure {
@@ -120,16 +140,16 @@ pub fn lookup_profile(profile: NativeAbiProfile, group:u8, id:u16)->Option<Nativ
         }
     }
 
-    if profile == NativeAbiProfile::Anipani && group == 0x91 && matches!(id, 0x09 | 0x0a) {
+    if profile == NativeAbiProfile::Anipani && (group, id) == (0x91, 0x0a) {
         // Legacy extended table: 48A600 pops value then key, calls
         // 401EC0 -> 408840, and pushes success. Both raster option keys are
         // shared with the later FD/Modern tables; this is not a zero-arg slot.
-        return Some(NativeCallAbi { argc: if id == 0x09 { 1 } else { 2 }, stack_outputs: 1, installs_procedure: false, raw_descriptor_bit8: true });
+        return Some(NativeCallAbi { argc: 2, stack_outputs: 1, installs_procedure: false, raw_descriptor_bit8: true });
     }
     if matches!(profile, NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern | NativeAbiProfile::ModernFused) {
         let (argc, stack_outputs) = match (group, id) {
             // FD native 49F1E0 / 4956F0 and the matching later tables.
-            (0x81, 0x00) | (0x81, 0x02) | (0x91, 0x09) => (1, 1),
+            (0x81, 0x00) | (0x81, 0x02) => (1, 1),
             (0x81, 0x01) | (0x81, 0x03) => (0, 1),
             // The CP932 -> UTF-8 conversion retains two pops and no result
             // across ESchoolLife's pre-fused and later native tables.
@@ -138,7 +158,6 @@ pub fn lookup_profile(profile: NativeAbiProfile, group:u8, id:u16)->Option<Nativ
             (0x91, 0x0a) => (2, 1),
             (0x92, 0x0e) => (3, 0),
             (0x92, 0x0f) if matches!(profile, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused) => (2, 0),
-            (0x92, 0x95) => (1, 1),
             (0x92, 0x99) => (7, 1),
             _ => return lookup(group, id),
         };
@@ -150,7 +169,6 @@ pub fn lookup_profile(profile: NativeAbiProfile, group:u8, id:u16)->Option<Nativ
             (0x81,0x21)=>(2,0),
             (0x81,0xD8)=>(2,1),
             (0x81,0xDA)=>(3,1),
-            (0x91,0x09)=>(1,1),
             (0x92,0x99)=>(7,1),
             _=>return lookup(group,id),
         };
