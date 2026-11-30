@@ -330,7 +330,7 @@ pub unsafe extern "C" fn ethornell_android_create(config: *const ConfigV1, out: 
         }
         if config.reserved != [0; 4]
             || config.flags & !7 != 0
-            || config.text_encoding > 1
+            || config.text_encoding > 2
             || config.backend > 2
         {
             return fail(ARG, "invalid config fields");
@@ -352,6 +352,7 @@ pub unsafe extern "C" fn ethornell_android_create(config: *const ConfigV1, out: 
         if root.is_empty() || user.is_empty() {
             return fail(ARG, "resource/user root required");
         }
+        let utf8 = config.text_encoding == 2;
         let config = HostConfig {
             resource_root: root.into(),
             user_root: user.into(),
@@ -368,7 +369,12 @@ pub unsafe extern "C" fn ethornell_android_create(config: *const ConfigV1, out: 
             trace: config.flags & 2 != 0,
             silent: config.flags & 4 != 0,
         };
-        match HostRuntime::create(config) {
+        let runtime = if utf8 {
+            HostRuntime::create_utf8(config)
+        } else {
+            HostRuntime::create(config)
+        };
+        match runtime {
             Ok(runtime) => {
                 // Monotonically unique generation (never reused, even across
                 // threads) prevents stale-token aliasing after destruction.

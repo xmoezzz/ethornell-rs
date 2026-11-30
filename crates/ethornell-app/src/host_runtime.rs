@@ -216,22 +216,47 @@ pub struct HostRuntime {
     audio_suspended: bool,
     vm_budget: ethornell_vm::VmResourceBudget,
 }
+fn legacy_display_encoding(config: &HostConfig) -> &'static encoding_rs::Encoding {
+    if config.gbk {
+        encoding_rs::GBK
+    } else {
+        encoding_rs::SHIFT_JIS
+    }
+}
+
 impl HostRuntime {
     pub fn create(config: HostConfig) -> Result<Self> {
+        let encoding = legacy_display_encoding(&config);
+        Self::create_with_display_encoding(config, encoding)
+    }
+
+    pub fn create_utf8(config: HostConfig) -> Result<Self> {
+        Self::create_with_display_encoding(config, encoding_rs::UTF_8)
+    }
+
+    fn create_with_display_encoding(
+        config: HostConfig,
+        encoding: &'static encoding_rs::Encoding,
+    ) -> Result<Self> {
         if config.backend > 2 {
             return Err(EthornellError::Other("invalid GPU backend".into()));
         }
         let policy = file_policy::FilePolicy::new(&config.resource_root, &config.user_root)?;
-        Self::create_with_policy(config,policy)
+        Self::create_with_policy(config, policy, encoding)
     }
     /// Existing network capability; saves and locking stay on the local host.
     #[cfg(all(fd_policy,any(feature="nfs",feature="smb")))]
     pub fn create_with_resources(config:HostConfig,directory:game_network::Directory)->Result<Self> {
         if config.backend>2 {return Err(EthornellError::Other("invalid GPU backend".into()));}
         let policy=file_policy::FilePolicy::from_network_directory(directory,&config.user_root)?;
-        Self::create_with_policy(config,policy)
+        let encoding = legacy_display_encoding(&config);
+        Self::create_with_policy(config, policy, encoding)
     }
-    fn create_with_policy(config:HostConfig,policy:file_policy::FilePolicy)->Result<Self> {
+    fn create_with_policy(
+        config: HostConfig,
+        policy: file_policy::FilePolicy,
+        encoding: &'static encoding_rs::Encoding,
+    ) -> Result<Self> {
         let writer_lock = policy.lock_writer()?;
         policy.validate_resource_tree().map_err(|e| {
             EthornellError::Other(format!("host_policy:301:{}", e.raw_os_error().unwrap_or(0)))
@@ -244,7 +269,7 @@ impl HostRuntime {
                 ethornell_render::FontProvider::load_file(path, config.font_face_index)?
             }
             (None, None) => {
-                let required = if config.gbk { "A日本語中文简体繁體" } else { "A日本語中文" };
+                let required = if encoding != encoding_rs::SHIFT_JIS { "A日本語中文简体繁體" } else { "A日本語中文" };
                 match file_policy::scope(&policy, || game_font::load(&policy.resource, required)) {
                     Some(font) => font,
                     None => ethornell_render::FontProvider::load_system_for_text_preferring(
@@ -265,11 +290,7 @@ impl HostRuntime {
                     policy.resource.clone(),
                     false,
                     config.strict,
-                    if config.gbk {
-                        encoding_rs::GBK
-                    } else {
-                        encoding_rs::SHIFT_JIS
-                    },
+                    encoding,
                 )?;
                 if let Some(error) = snapshot::take_raster_error() {
                     return Err(EthornellError::Other(error));

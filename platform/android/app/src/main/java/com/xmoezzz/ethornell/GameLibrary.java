@@ -25,6 +25,7 @@ import java.util.Locale;
 final class GameLibrary {
     static final int ENCODING_SHIFT_JIS = 0;
     static final int ENCODING_GBK = 1;
+    static final int ENCODING_UTF8 = 2;
 
     private final Context context;
     private final SharedPreferences prefs;
