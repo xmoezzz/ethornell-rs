@@ -1,4 +1,4 @@
-use byteorder::{LittleEndian, ReadBytesExt};
+use byteorder::{ByteOrder, LittleEndian, ReadBytesExt};
 use ethornell_core::{EthornellError, Result};
 use serde::Serialize;
 use std::io::Cursor;
@@ -190,6 +190,9 @@ pub fn write_rgba_png(image: &DecodedImage, output: &Path) -> Result<()> {
 }
 
 fn decode_standard_image(data: &[u8]) -> Result<DecodedImage> {
+    if let Some(mask) = BmpMask::parse(data)? {
+        return mask.decode();
+    }
     if let Some(image) = decode_bmp_32bpp_rgb_with_alpha(data) {
         return Ok(image);
     }
@@ -204,9 +207,12 @@ fn decode_standard_image(data: &[u8]) -> Result<DecodedImage> {
     })
 }
 
-/// Map standard BMP storage to the runtime's opaque RGB / alpha RGBA formats.
+/// Map BMP storage to the runtime's RGB, RGBA or grayscale bitmap format.
 pub fn bmp_native_bitmap_format(data: &[u8]) -> Result<i32> {
     use image::ImageDecoder;
+    if BmpMask::parse(data)?.is_some() {
+        return Ok(3);
+    }
     let decoder = image::codecs::bmp::BmpDecoder::new(Cursor::new(data))
         .map_err(|err| EthornellError::UnsupportedFormat(format!("BMP header: {err}")))?;
     Ok(
@@ -216,6 +222,81 @@ pub fn bmp_native_bitmap_format(data: &[u8]) -> Result<i32> {
             1
         },
     )
+}
+
+struct BmpMask<'a> {
+    pixels: &'a [u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    bottom_up: bool,
+}
+
+impl<'a> BmpMask<'a> {
+    // BGI 1.520 (sub_4019A0) uses the index bytes of an 8-bit BI_RGB
+    // bitmap as mask intensities, even when it has a color palette.
+    fn parse(data: &'a [u8]) -> Result<Option<Self>> {
+        let Some(header) = data.get(..54) else {
+            return Ok(None);
+        };
+        if !header.starts_with(b"BM")
+            || LittleEndian::read_u32(&header[14..]) != 40
+            || LittleEndian::read_u16(&header[26..]) != 1
+            || LittleEndian::read_u16(&header[28..]) != 8
+            || LittleEndian::read_u32(&header[30..]) != 0
+        {
+            return Ok(None);
+        }
+        let offset = LittleEndian::read_u32(&header[10..]) as usize;
+        let width = LittleEndian::read_i32(&header[18..]);
+        let height = LittleEndian::read_i32(&header[22..]);
+        if offset < header.len() || width <= 0 || height == 0 {
+            return Err(EthornellError::Parse("invalid BMP mask header".into()));
+        }
+        let bottom_up = height > 0;
+        let width = width as usize;
+        let height = height.unsigned_abs() as usize;
+        let stride = width.next_multiple_of(4);
+        // Only the rows followed by another row need their alignment padding.
+        let size = (height - 1)
+            .checked_mul(stride)
+            .and_then(|n| n.checked_add(width));
+        let pixels = size
+            .and_then(|n| data.get(offset..)?.get(..n))
+            .ok_or_else(|| EthornellError::Parse("truncated BMP mask".into()))?;
+        Ok(Some(Self {
+            pixels,
+            width,
+            height,
+            stride,
+            bottom_up,
+        }))
+    }
+
+    fn decode(&self) -> Result<DecodedImage> {
+        let (width, height) = (self.width as u32, self.height as u32);
+        image::Limits::default()
+            .reserve_buffer(width, height, image::ColorType::Rgba8)
+            .map_err(|err| EthornellError::Parse(format!("BMP mask dimensions: {err}")))?;
+        let mut rgba = vec![0; self.width * self.height * 4];
+        for (row, source) in self.pixels.chunks(self.stride).enumerate() {
+            let y = if self.bottom_up {
+                self.height - 1 - row
+            } else {
+                row
+            };
+            let start = y * self.width * 4;
+            let output = &mut rgba[start..start + self.width * 4];
+            for (pixel, &level) in output.chunks_exact_mut(4).zip(source) {
+                pixel.copy_from_slice(&[level, level, level, 255]);
+            }
+        }
+        Ok(DecodedImage {
+            width,
+            height,
+            rgba,
+        })
+    }
 }
 
 /// BGI system graphics are 32-bpp `BI_RGB` BMPs whose fourth byte is a real
@@ -529,6 +610,53 @@ mod tests {
         assert_eq!(
             decode_image(data.get_ref()).unwrap().rgba,
             vec![10, 20, 30, 40]
+        );
+    }
+
+    fn indexed_bmp(height: i32, pixels: &[u8]) -> Vec<u8> {
+        let mut data = vec![0u8; 54];
+        data[..2].copy_from_slice(b"BM");
+        data[10..14].copy_from_slice(&1078u32.to_le_bytes());
+        data[14..18].copy_from_slice(&40u32.to_le_bytes());
+        data[18..22].copy_from_slice(&3i32.to_le_bytes());
+        data[22..26].copy_from_slice(&height.to_le_bytes());
+        data[26..28].copy_from_slice(&1u16.to_le_bytes());
+        data[28..30].copy_from_slice(&8u16.to_le_bytes());
+        data.extend([0, 0, 255, 0].repeat(256)); // Every palette entry is red.
+        data.extend_from_slice(pixels);
+        let size = data.len() as u32;
+        data[2..6].copy_from_slice(&size.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn bmp_mask_uses_palette_indices_as_gray_levels() {
+        let expected = [0, 64, 255, 32, 128, 192].map(|v| [v, v, v, 255]);
+        for data in [
+            indexed_bmp(2, &[32, 128, 192, 99, 0, 64, 255, 99]),
+            indexed_bmp(-2, &[0, 64, 255, 99, 32, 128, 192]),
+        ] {
+            assert_eq!(bmp_native_bitmap_format(&data).unwrap(), 3);
+            let image = decode_image(&data).unwrap();
+            assert_eq!((image.width, image.height), (3, 2));
+            assert_eq!(image.rgba, expected.concat());
+        }
+    }
+
+    #[test]
+    fn bmp_mask_requires_every_pixel_of_the_last_row() {
+        let data = indexed_bmp(2, &[32, 128, 192, 99, 0, 64]);
+        assert!(decode_image(&data).is_err());
+    }
+
+    #[test]
+    fn rle8_bmp_uses_its_color_palette() {
+        let mut data = indexed_bmp(1, &[3, 64, 0, 1]);
+        data[30..34].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(bmp_native_bitmap_format(&data).unwrap(), 1);
+        assert_eq!(
+            decode_image(&data).unwrap().rgba,
+            [255, 0, 0, 255].repeat(3)
         );
     }
 
