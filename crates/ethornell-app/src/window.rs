@@ -187,6 +187,9 @@ impl ApplicationHandler for WindowApp {
                 }
             }
             WindowEvent::Focused(focused) => {
+                // Alt+Tab away delivers the Alt release to the other window,
+                // so a stale flag would turn the next Enter into Alt+Enter.
+                *alt_held = false;
                 if let Some(runtime) = runtime.as_mut() {
                     runtime
                         .api
