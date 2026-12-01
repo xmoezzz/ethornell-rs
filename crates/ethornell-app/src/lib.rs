@@ -78,6 +78,7 @@ mod native_particle;
 mod native_projected_source;
 mod native_selection;
 mod native_sound;
+mod native_sprite_aux_mode5;
 mod native_sprite_filters;
 mod native_sprite_mask;
 mod native_sprite_link;
@@ -1096,6 +1097,9 @@ struct RuntimeTraceApi {
     graph_active_input_handle: i32,
     background_effects: BTreeMap<i32, native_background_effect::BackgroundEffect>,
     native_sprite_filtered_draws: BTreeMap<i32, native_sprite_filters::FilteredSpriteDraw>,
+    /// Mode-5 sprites drawn through their Graph90:55 aux mask, rasterized
+    /// in game coordinates.
+    aux_masked_mode5_draws: BTreeMap<i32, native_sprite_aux_mode5::AuxMaskedMode5Draw>,
     native_landscapes: BTreeMap<i32, native_landscape::LandscapeRaster>,
     native_landscape_next_layer: i32,
     native_effector_rasters: BTreeMap<i32, native_effector::EffectorRaster>,
@@ -1594,6 +1598,7 @@ impl RuntimeTraceApi {
             graph_active_input_handle: 0,
             background_effects: BTreeMap::new(),
             native_sprite_filtered_draws: BTreeMap::new(),
+            aux_masked_mode5_draws: BTreeMap::new(),
             native_landscapes: BTreeMap::new(),
             native_landscape_next_layer: -0x31000000,
             native_effector_rasters: BTreeMap::new(),
@@ -2180,6 +2185,7 @@ impl RuntimeTraceApi {
         // sub_442EE0 (CreateWorkBitmap) copies the whole current back buffer
         // into the new bitmap; sub_442F80 (CreatePrioritizedWorkBitmap)
         // renders the display tree up to the given priority into it.
+        self.refresh_aux_masked_mode5_sprites();
         self.refresh_linked_sprite_masks();
         self.refresh_native_sprite_filters();
         self.refresh_native_filters();
@@ -4229,6 +4235,7 @@ impl RuntimeTraceApi {
         removed |= self.native_projection_mips.remove(&object).is_some();
         removed |= self.native_mode6_rasters.remove(&object).is_some();
         removed |= self.native_sprite_filtered_draws.remove(&object).is_some();
+        self.discard_aux_masked_mode5_draw(object);
         removed |= self.native_maps.remove(&object).is_some();
         removed |= self.native_filters.remove(&object).is_some();
         removed |= self.native_effector_rasters.remove(&object).is_some();
@@ -6467,6 +6474,7 @@ impl RuntimeTraceApi {
             return false;
         }
         self.graph_layers.remove(&target);
+        self.refresh_aux_masked_mode5_sprites();
         self.refresh_linked_sprite_masks();
         self.refresh_native_sprite_filters();
         self.refresh_native_filters();
@@ -7485,6 +7493,7 @@ impl RuntimeTraceApi {
     fn render_graph_object_to_bitmap(&mut self, object_id: i32, bitmap_id: i32) -> bool {
         let target_size = self.bitmap_dimensions.get(&bitmap_id).copied();
         self.flush_native_backml();
+        self.refresh_aux_masked_mode5_sprites();
         self.refresh_linked_sprite_masks();
         self.refresh_native_sprite_filters();
         let Some(image) = snapshot::compose_graph_object(self, object_id, target_size) else {
@@ -8882,6 +8891,7 @@ impl RuntimeTraceApi {
         items.retain_mut(|item| include_masks || self.apply_linked_sprite_draw(item));
         for item in &mut items {
             if !include_masks {
+                self.apply_aux_masked_mode5_draw(item);
                 self.apply_filtered_sprite_draw(item);
             }
             if let Some(object) = item.owner_object {
@@ -10171,6 +10181,7 @@ impl RuntimeEngine {
         }
         self.api.sync_display_tree_from_runtime();
         self.api.refresh_aux_masked_sprites();
+        self.api.refresh_aux_masked_mode5_sprites();
         self.api.refresh_linked_sprite_masks();
         self.api.refresh_native_sprite_filters();
         self.api.refresh_native_filters();
