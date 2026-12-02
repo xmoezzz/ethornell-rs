@@ -74,21 +74,19 @@ dispatch layout. For example, the early 1.69 reference has a usable engine
 version without declaring a compatibility level. Do not reject it solely for
 that omission or assign a later compatibility level to make it pass.
 
-If no runtime can be identified from executable metadata and layout, the
-current implementation retains its existing resource-based selection or
-legacy default and emits a warning. That warning must distinguish this path
-from a confirmed versioned selection. This fallback preserves existing old
-game behavior; it does not establish compatibility for an unidentified new
-engine. New onboarding must resolve the missing evidence instead of treating
-the fallback as a new supported version.
+If no runtime layout can be confirmed, the engine can use established
+resource fingerprints or analyze BP scripts against known API sets. See
+[ADR 0010](0010-bp-api-set-detection-cache.md) for the ordering, cache, and
+error behavior. Script-based selection identifies a supported API set for
+the observed scripts and does not establish a new native engine version.
 
 Keep an available original runtime executable alongside the game resources
 for static identification. Reading its metadata does not load or execute its
 native code.
 
-Malformed declarations, contradictory version information and unsupported
-layouts remain errors. They must not be reclassified as absent metadata to
-reach the legacy fallback.
+Malformed declarations, contradictory version information and known
+unsupported layouts remain errors. An unreadable dispatch layout is eligible
+for the script analysis described in ADR 0010.
 
 ## Implementation and confirmation
 

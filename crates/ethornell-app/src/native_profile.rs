@@ -359,12 +359,12 @@ impl<'a> Executable<'a> {
 enum InspectOutcome {
     Ignored,
     Detected(Capabilities),
-    /// Executable carries Ethornell's version resource, but no unpacked BP
-    /// dispatch table was found (e.g. a packed companion wrapper or launcher
-    /// alongside the unpacked BGI runtime).
+    /// Executable carries Ethornell's version resource, but its BP dispatch
+    /// layout cannot be confirmed from the on-disk image.
     MissingDispatchLayout {
         version: NativeVersion,
         error: EthornellError,
+        display_modes: Option<[(i32, i32); 16]>,
     },
 }
 
@@ -436,12 +436,6 @@ fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Insp
     // Later compatibility-declaring builds still require that dispatcher.
     let tables: Vec<_> = tables.into_iter().filter(|t|
         version.compatibility.is_none() || exe.code(t[0x81]).is_some()).collect();
-    if tables.is_empty() {
-        return Ok(InspectOutcome::MissingDispatchLayout {
-            version,
-            error: unsupported("unrecognized BP pointer layout"),
-        });
-    }
     let mut tags = tables.iter().filter_map(|table| {
         let code = exe.code(table[4])?;
         let code = &code[..code.len().min(40)];
@@ -457,7 +451,13 @@ fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Insp
             || code.windows(4).any(|s| s == [0x0f, 0xba, 0xe8, 29]);
         (old != modern).then_some(modern)
     });
-    let modern_tags = tags.next().ok_or_else(|| unsupported("unrecognized BP pointer layout"))?;
+    let Some(modern_tags) = tags.next() else {
+        return Ok(InspectOutcome::MissingDispatchLayout {
+            version,
+            error: unsupported("unrecognized BP pointer layout"),
+            display_modes: exe.display_modes(),
+        });
+    };
     if tags.any(|other| other != modern_tags) {
         return Err(unsupported("conflicting BP pointer layouts"));
     }
@@ -503,9 +503,7 @@ fn inspect_outcome(bytes: &[u8]) -> Result<InspectOutcome> {
     let (mut detected, outer_missing, outer_error) = match inspect_image(bytes) {
         Ok(InspectOutcome::Ignored) => (None, None, None),
         Ok(InspectOutcome::Detected(caps)) => (Some(caps), None, None),
-        Ok(InspectOutcome::MissingDispatchLayout { version, error }) => {
-            (None, Some((version, error)), None)
-        }
+        Ok(missing @ InspectOutcome::MissingDispatchLayout { .. }) => (None, Some(missing), None),
         Err(error) => (None, None, Some(error)),
     };
     let mut candidates = 0;
@@ -530,8 +528,8 @@ fn inspect_outcome(bytes: &[u8]) -> Result<InspectOutcome> {
     if let Some(error) = outer_error {
         return Err(error);
     }
-    if let Some((version, error)) = outer_missing {
-        return Ok(InspectOutcome::MissingDispatchLayout { version, error });
+    if let Some(missing) = outer_missing {
+        return Ok(missing);
     }
     Ok(InspectOutcome::Ignored)
 }
@@ -545,13 +543,21 @@ fn inspect(bytes: &[u8]) -> Result<Option<Capabilities>> {
     }
 }
 
-fn resolve_capabilities<I, F>(names: I, mut inspect_name: F) -> Result<Option<Capabilities>>
+enum ExecutableCapabilities {
+    Confirmed(Capabilities),
+    Unavailable {
+        error: Option<EthornellError>,
+        display_modes: Option<[(i32, i32); 16]>,
+    },
+}
+
+fn resolve_capabilities<I, F>(names: I, mut inspect_name: F) -> Result<ExecutableCapabilities>
 where
     I: IntoIterator<Item = String>,
     F: FnMut(&str) -> Result<InspectOutcome>,
 {
     let mut detected = None;
-    let mut deferred_missing: Vec<(String, NativeVersion, EthornellError)> = Vec::new();
+    let mut deferred_missing = Vec::new();
     for name in names {
         match inspect_name(&name)? {
             InspectOutcome::Ignored => continue,
@@ -561,13 +567,13 @@ where
                 }
                 detected = Some(caps);
             }
-            InspectOutcome::MissingDispatchLayout { version, error } => {
-                deferred_missing.push((name, version, error));
+            InspectOutcome::MissingDispatchLayout { version, error, display_modes } => {
+                deferred_missing.push((name, version, error, display_modes));
             }
         }
     }
     if let Some(caps) = detected {
-        for (name, version, error) in deferred_missing {
+        for (name, version, error, _) in deferred_missing {
             if !versions_compatible(caps.version, version) {
                 return Err(unsupported("conflicting native executable configurations"));
             }
@@ -575,18 +581,40 @@ where
                 executable = %name,
                 ?version,
                 %error,
-                "Ethornell executable has no unpacked BP dispatch table (packed wrapper or launcher); deferring to sibling runtime executable"
+                "could not confirm Ethornell BP layout; using sibling runtime executable"
             );
         }
-        return Ok(Some(caps));
+        return Ok(ExecutableCapabilities::Confirmed(caps));
     }
-    if let Some((_, _, error)) = deferred_missing.into_iter().next() {
-        return Err(error);
+    let mut identity = NativeVersion::default();
+    let mut error = None;
+    let mut display_modes = None;
+    for (_, version, missing, sizes) in deferred_missing {
+        if !versions_compatible(identity, version) {
+            return Err(unsupported("conflicting native executable configurations"));
+        }
+        identity.engine = identity.engine.or(version.engine);
+        identity.compatibility = identity.compatibility.or(version.compatibility);
+        if let Some(sizes) = sizes {
+            if display_modes.is_some_and(|old| old != sizes) {
+                return Err(unsupported("conflicting native display mode tables"));
+            }
+            display_modes = Some(sizes);
+        }
+        error.get_or_insert(missing);
     }
-    Ok(None)
+    Ok(ExecutableCapabilities::Unavailable { error, display_modes })
 }
 
-pub(super) fn apply(manager: &ResourceManager, profile: &mut NativeRuntimeProfile) -> Result<()> {
+pub(super) enum ProfileInspection {
+    Confirmed,
+    Unavailable(Option<EthornellError>),
+}
+
+pub(super) fn apply(
+    manager: &ResourceManager,
+    profile: &mut NativeRuntimeProfile,
+) -> Result<ProfileInspection> {
     let policy = file_policy::active();
     let mut names = if let Some(policy) = &policy {
         policy
@@ -638,12 +666,12 @@ pub(super) fn apply(manager: &ResourceManager, profile: &mut NativeRuntimeProfil
         remaining = remaining.saturating_sub(bytes.len() as u64);
         inspect_outcome(&bytes)
     })?;
-    let Some(caps) = detected else {
-        tracing::warn!(
-            abi = ?profile.abi,
-            "BGI runtime metadata unavailable; retaining legacy resource/default profile; Compatibility remains unknown"
-        );
-        return Ok(());
+    let caps = match detected {
+        ExecutableCapabilities::Confirmed(caps) => caps,
+        ExecutableCapabilities::Unavailable { error, display_modes } => {
+            profile.display_modes = display_modes;
+            return Ok(ProfileInspection::Unavailable(error));
+        }
     };
     if caps.version.compatibility.is_none() {
         tracing::info!(
@@ -671,7 +699,7 @@ pub(super) fn apply(manager: &ResourceManager, profile: &mut NativeRuntimeProfil
         profile.modern_gradient_blur = true;
     }
     tracing::info!(?caps, "read native runtime configuration");
-    Ok(())
+    Ok(ProfileInspection::Confirmed)
 }
 
 #[cfg(test)]
@@ -719,12 +747,13 @@ mod tests {
                 "KIRA.exe" => Ok(InspectOutcome::MissingDispatchLayout {
                     version: v169,
                     error: unsupported("unrecognized BP pointer layout"),
+                    display_modes: None,
                 }),
                 _ => Ok(InspectOutcome::Ignored),
             },
         )
         .unwrap();
-        assert_eq!(resolved, Some(caps_169));
+        assert!(matches!(resolved, ExecutableCapabilities::Confirmed(caps) if caps == caps_169));
 
         // Packed companion (or versionless launcher) before unpacked runtime
         let resolved = resolve_capabilities(
@@ -737,28 +766,34 @@ mod tests {
                 "A_Packed.exe" => Ok(InspectOutcome::MissingDispatchLayout {
                     version: v169,
                     error: unsupported("unrecognized BP pointer layout"),
+                    display_modes: None,
                 }),
                 "Launcher.exe" => Ok(InspectOutcome::MissingDispatchLayout {
                     version: NativeVersion::default(),
                     error: unsupported("unrecognized BP pointer layout"),
+                    display_modes: None,
                 }),
                 "BGI.exe" => Ok(InspectOutcome::Detected(caps_169)),
                 _ => Ok(InspectOutcome::Ignored),
             },
         )
         .unwrap();
-        assert_eq!(resolved, Some(caps_169));
+        assert!(matches!(resolved, ExecutableCapabilities::Confirmed(caps) if caps == caps_169));
 
-        // Packed/no-dispatch executable alone must still error (no legacy fallback)
-        assert!(
+        // Independently identified display modes remain available to BP fallback.
+        let display_modes = [(960, 540); 16];
+        assert!(matches!(
             resolve_capabilities(["KIRA.exe".to_string()], |_| {
                 Ok(InspectOutcome::MissingDispatchLayout {
                     version: v169,
                     error: unsupported("unrecognized BP pointer layout"),
+                    display_modes: Some(display_modes),
                 })
             })
-            .is_err()
-        );
+            .unwrap(),
+            ExecutableCapabilities::Unavailable { error: Some(error), display_modes: Some(sizes) }
+                if sizes == display_modes && error.to_string().contains("unrecognized BP pointer layout")
+        ));
 
         // A companion without a dispatch table that declares a conflicting version must error
         assert!(
@@ -769,6 +804,7 @@ mod tests {
                     _ => Ok(InspectOutcome::MissingDispatchLayout {
                         version: v1687,
                         error: unsupported("unrecognized BP pointer layout"),
+                        display_modes: None,
                     }),
                 },
             )

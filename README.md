@@ -73,6 +73,13 @@ GBK preference supplies a per-game fallback when `nls` is omitted. A value in
 `config.toml` takes precedence. See [ADR 0009](src/adr/0009-game-text-encodings.md)
 for details.
 
+When an executable cannot identify the native API set, the engine can use
+BP scripts to select one. After a successful VM startup, the engine saves
+the result as `api-profile-<fingerprint>.toml` in the writable user data
+directory. The filename identifies the analyzed BP scripts and the analysis
+revision. The file contains the selected `api-set` ID. See
+[ADR 0010](src/adr/0010-bp-api-set-detection-cache.md) for platform paths.
+
 ## Claims
 <p align="center">
   <img src="icon/crysirror.svg" width="160" height="160" alt="CrySirror logo">

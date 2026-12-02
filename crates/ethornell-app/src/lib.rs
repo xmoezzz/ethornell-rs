@@ -26,6 +26,7 @@ mod display_tree;
 mod effects;
 mod file_policy;
 mod native_profile;
+mod script_api_profile;
 mod version_graph;
 mod frame_presenter;
 mod presentation;
@@ -267,13 +268,36 @@ impl Default for NativeRuntimeProfile {
     }
 }
 
-fn confirmed_native_profile(manager: &ResourceManager, bootstrap: &[u8]) -> Result<NativeRuntimeProfile> {
-    let mut profile = resource_native_profile(manager, bootstrap);
-    native_profile::apply(manager, &mut profile)?;
-    Ok(profile)
+fn confirmed_native_profile(
+    manager: &ResourceManager,
+    script: &str,
+    bootstrap: &[u8],
+) -> Result<(NativeRuntimeProfile, Option<script_api_profile::PendingProfile>)> {
+    let resource_profile = resource_native_profile(manager, bootstrap);
+    let mut profile = resource_profile.unwrap_or_default();
+    let unavailable = match native_profile::apply(manager, &mut profile)? {
+        native_profile::ProfileInspection::Confirmed => return Ok((profile, None)),
+        native_profile::ProfileInspection::Unavailable(error) => error,
+    };
+    if resource_profile.is_some() {
+        return Ok((profile, None));
+    }
+    match script_api_profile::detect(manager, script, bootstrap) {
+        Ok(Some((mut selected, pending))) => {
+            selected.display_modes = profile.display_modes;
+            return Ok((selected, pending));
+        }
+        Err(error) => tracing::warn!(%error, "could not analyze BP modules for API set selection"),
+        Ok(None) => {}
+    }
+    if let Some(error) = unavailable {
+        return Err(error);
+    }
+    tracing::warn!(abi = ?profile.abi, "retaining legacy default profile without confirmed layout");
+    Ok((profile, None))
 }
 
-fn resource_native_profile(manager: &ResourceManager, bootstrap: &[u8]) -> NativeRuntimeProfile {
+fn resource_native_profile(manager: &ResourceManager, bootstrap: &[u8]) -> Option<NativeRuntimeProfile> {
     // Session version detection uses confirmed code-resource pairs,
     // never graph encoding, Android target, an arbitrary ID or .exe execution.
     // FNV64 is an identity/version hint, not a security signature; IO remains
@@ -366,11 +390,11 @@ fn resource_native_profile(manager: &ResourceManager, bootstrap: &[u8]) -> Nativ
     if let Some((title_len, title_hash, profile)) = expected_title {
         if let Ok(title) = manager.read_decoded_from_archive("sysprg.arc", "title._bp") {
             if title.len() == title_len && fingerprint(&title) == title_hash {
-                return profile;
+                return Some(profile);
             }
         }
     }
-    NativeRuntimeProfile::default()
+    None
 }
 
 const CONFIRMED_BOOTSTRAP_FNV: u64 = 0x9f5e9248ec3ad577;
@@ -9946,6 +9970,7 @@ struct RuntimeEngine {
     options: ethornell_vm::VmRunOptions,
     last_report: Option<ethornell_vm::VmRunReport>,
     encoding: GameEncodings,
+    pending_api_profile: Option<script_api_profile::PendingProfile>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -10001,7 +10026,7 @@ impl RuntimeEngine {
         native_dialog_presentation: bool,
         encoding: GameEncodings,
     ) -> Result<Self> {
-        let profile = confirmed_native_profile(&manager, bytes)?;
+        let (profile, pending_api_profile) = confirmed_native_profile(&manager, script, bytes)?;
         let program = ethornell_script::parse_bp_program_profile(Some(script.to_string()), bytes,profile.abi);
         let mut vm = ethornell_vm::Vm::with_main_thread_regions(
             profile.main_code_bytes,
@@ -10032,6 +10057,7 @@ impl RuntimeEngine {
             },
             last_report: None,
             encoding,
+            pending_api_profile,
         })
     }
 
@@ -10124,6 +10150,11 @@ impl RuntimeEngine {
         let report = self.vm.run_loaded(&mut self.api, &self.options);
         self.api
             .observe_running_program_for_title(report.program.as_str());
+        if let Some(pending) = &self.pending_api_profile
+            && (self.api.host.has_fatal_error() || pending.finish_startup(&report))
+        {
+            self.pending_api_profile = None;
+        }
         self.last_report = Some(report.clone());
         report
     }
@@ -10978,6 +11009,7 @@ mod input_tests {
             vm.start(&program);
             let mut runtime = super::RuntimeEngine {
                 encoding: Default::default(),
+                pending_api_profile: None,
                 vm,
                 api,
                 options: ethornell_vm::VmRunOptions::default(),
@@ -11039,6 +11071,7 @@ mod input_tests {
         vm.start(&program);
         let mut runtime = super::RuntimeEngine {
             encoding: Default::default(),
+            pending_api_profile: None,
             vm,
             api,
             options: ethornell_vm::VmRunOptions::default(),
@@ -18606,6 +18639,7 @@ mod input_tests {
         vm.start(&program);
         let mut runtime = super::RuntimeEngine {
             encoding: Default::default(),
+            pending_api_profile: None,
             vm,
             api,
             options: ethornell_vm::VmRunOptions::default(),

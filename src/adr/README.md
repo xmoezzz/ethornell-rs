@@ -16,6 +16,7 @@ transcripts or re-running IDA.
 | [0007](0007-defer-dll-plugins-until-required.md) | Defer DLL plugins until required by a game | Accepted |
 | [0008](0008-bgi-versioned-compatibility.md) | Select native behavior by BGI compatibility and engine version | Accepted |
 | [0009](0009-game-text-encodings.md) | Configure system and BCS text encodings separately | Accepted |
+| [0010](0010-bp-api-set-detection-cache.md) | Cache BP API set detection by script fingerprint | Accepted |
 
 Template: `# NNNN. Title`, then **Status**, **Context**, **Decision**,
 **Consequences**, and (while open) **Progress / next step**.

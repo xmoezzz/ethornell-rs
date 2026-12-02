@@ -90,44 +90,50 @@ fn recover(user: &Path) -> io::Result<()> {
     Ok(())
 }
 struct Saves(PathBuf);
+impl Saves {
+    fn persist_file(&self, name: &str, bytes: Option<&[u8]>) -> io::Result<()> {
+        let path = join(&self.0, name)?;
+        let Some(bytes) = bytes else {
+            remove_if_present(&sidecar(&path, BACKUP_SUFFIX))?;
+            return remove_if_present(&path);
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = sidecar(&path, TEMP_SUFFIX);
+        let backup = sidecar(&path, BACKUP_SUFFIX);
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
+        let had_previous = path.try_exists()?;
+        if had_previous {
+            remove_if_present(&backup)?;
+            std::fs::rename(&path, &backup)?;
+        }
+        if let Err(error) = std::fs::rename(&tmp, &path) {
+            if had_previous {
+                // Keep the backup if rollback also fails; recover() retries.
+                let _ = std::fs::rename(&backup, &path);
+            }
+            return Err(error);
+        }
+        remove_if_present(&backup)
+    }
+}
 impl UserStore for Saves {
     fn persist(&self, name: &str, bytes: Option<&[u8]>) {
-        let write = || -> io::Result<()> {
-            let path = join(&self.0, name)?;
-            let Some(bytes) = bytes else {
-                remove_if_present(&sidecar(&path, BACKUP_SUFFIX))?;
-                return remove_if_present(&path);
-            };
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let tmp = sidecar(&path, TEMP_SUFFIX);
-            let backup = sidecar(&path, BACKUP_SUFFIX);
-            {
-                use std::io::Write;
-                let mut file = std::fs::File::create(&tmp)?;
-                file.write_all(bytes)?;
-                file.sync_all()?;
-            }
-            let had_previous = path.try_exists()?;
-            if had_previous {
-                remove_if_present(&backup)?;
-                std::fs::rename(&path, &backup)?;
-            }
-            if let Err(error) = std::fs::rename(&tmp, &path) {
-                if had_previous {
-                    // Keep the backup if rollback also fails; recover() retries.
-                    let _ = std::fs::rename(&backup, &path);
-                }
-                return Err(error);
-            }
-            remove_if_present(&backup)
-        };
-        if let Err(e) = write() {
+        if let Err(e) = self.persist_file(name, bytes) {
             if let Ok(mut failure) = PERSIST_ERROR.lock() {
                 *failure = Some(format!("save persistence failed: {e}"));
             }
         }
+    }
+
+    fn persist_cache(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.persist_file(name, Some(bytes))
     }
 }
 pub(super) fn install(game: &Path, user: &Path) -> io::Result<()> {

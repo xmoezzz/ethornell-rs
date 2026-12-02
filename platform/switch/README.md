@@ -26,6 +26,8 @@ to `sdmc:/switch/ethornell/game/`, and a Japanese/CJK TrueType font to
 `sdmc:/switch/ethornell/font.ttf`. Saves go into the separate `saves/` folder;
 startup/runtime errors go to `player.log`. Put the optional
 [`config.toml`](../../README.md#game-configuration) inside `game/` beside the archives.
+An automatically selected BP API set is stored as
+`sdmc:/switch/ethornell/saves/api-profile-<fingerprint>.toml`.
 Applet memory may be insufficient for large games: use a full-memory homebrew
 launch.
 

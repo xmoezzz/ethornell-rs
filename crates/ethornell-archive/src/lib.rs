@@ -448,15 +448,22 @@ impl ResourceManager {
     }
 
     pub fn list(&self) -> Vec<ResourceEntry> {
-        let mut entries = Vec::new();
-        for (archive_index, archive) in self.inner.set.archives.iter().enumerate() {
-            for (entry_index, entry) in archive.entries.iter().enumerate() {
-                if self.entry_visible(archive_index, entry_index) {
-                    entries.push(resource_entry_from_archive(archive, entry));
-                }
-            }
-        }
-        entries
+        self.entries_matching(|_| true).collect()
+    }
+
+    pub fn entries_matching<'a>(
+        &'a self,
+        matches: impl Fn(&str) -> bool + 'a,
+    ) -> impl Iterator<Item = ResourceEntry> + 'a {
+        self.inner.set.archives.iter().enumerate()
+            .flat_map(|(archive_index, archive)| {
+                archive.entries.iter().enumerate()
+                    .map(move |(entry_index, entry)| (archive_index, archive, entry_index, entry))
+            })
+            .filter_map(move |(archive_index, archive, entry_index, entry)| {
+                (matches(&entry.name) && self.entry_visible(archive_index, entry_index))
+                    .then(|| resource_entry_from_archive(archive, entry))
+            })
     }
 
     pub fn find(&self, name: &str) -> Option<ResourceEntry> {
