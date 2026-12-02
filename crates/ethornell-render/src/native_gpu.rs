@@ -1,6 +1,6 @@
 //! Native GPU command submission. Switch/deko3d and Vita/GXM implement this
 //! synchronous command ABI; no framebuffer is composited or scaled on the CPU.
-use crate::{FontProvider, TextureId, shared::*};
+use crate::{FontFallback, FontProvider, TextureId, shared::*};
 use ab_glyph::FontArc;
 use ethornell_core::{EthornellError, Result};
 use ethornell_image::DecodedImage;
@@ -487,7 +487,7 @@ impl Renderer<'_> {
                     t.clone()
                 } else {
                     let mut img =
-                        rasterize_text(&self.font, &text, size, line_height, color, &styles);
+                        rasterize_text(&self.font, &FontFallback::default(), &text, size, line_height, color, &styles);
                     if let Some(glow) = glow {
                         img = apply_text_glow(&img, glow);
                     }

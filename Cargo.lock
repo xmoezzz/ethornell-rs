@@ -1712,6 +1712,7 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "bytemuck",
+ "core-foundation 0.10.1",
  "ethornell-core",
  "ethornell-image",
  "raw-window-handle 0.6.2",
