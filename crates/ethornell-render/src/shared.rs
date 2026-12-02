@@ -1,4 +1,4 @@
-use crate::{FontProvider, TextureId};
+use crate::{FontFallback, FontProvider, TextureId};
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use ethornell_core::{EthornellError, Result};
 use ethornell_image::DecodedImage;
@@ -263,6 +263,7 @@ pub fn load_text_font(requested: Option<std::ffi::OsString>) -> Result<FontArc> 
 
 pub(crate) fn rasterize_text(
     font: &FontArc,
+    fallback: &FontFallback,
     text: &str,
     px_height: f32,
     line_pitch: Option<f32>,
@@ -270,8 +271,6 @@ pub(crate) fn rasterize_text(
     styles: &[TextStyleSpan],
 ) -> DecodedImage {
     let lines: Vec<&str> = text.split('\n').collect();
-    let scale = FontProvider::pixel_em_scale(font, px_height);
-    let scaled = font.as_scaled(scale);
     let cell_metrics = font.as_scaled(PxScale::from(px_height.max(1.0)));
     let line_height = (cell_metrics.ascent() - cell_metrics.descent() + cell_metrics.line_gap())
         .ceil()
@@ -281,7 +280,7 @@ pub(crate) fn rasterize_text(
         .unwrap_or(line_height as f32);
     let widths: Vec<u32> = lines
         .iter()
-        .map(|line| measure_line(font, line, px_height))
+        .map(|line| measure_line(font, fallback, line, px_height))
         .collect();
     let style_overhang = styles
         .iter()
@@ -322,11 +321,12 @@ pub(crate) fn rasterize_text(
                 (glyph_color[2].clamp(0.0, 1.0) * 255.0) as u8,
                 (glyph_color[3].clamp(0.0, 1.0) * 255.0) as u8,
             ];
-            let glyph_id = font.glyph_id(ch);
-            let glyph =
-                glyph_id.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline_y));
-            cursor_x += scaled.h_advance(glyph_id);
-            if let Some(outlined) = font.outline_glyph(glyph) {
+            let resolved = fallback.resolve(font, ch);
+            let glyph = resolved.id.with_scale_and_position(
+                resolved.scale(px_height), ab_glyph::point(cursor_x, baseline_y),
+            );
+            cursor_x += resolved.advance(px_height);
+            if let Some(outlined) = resolved.font.outline_glyph(glyph) {
                 let bounds = outlined.px_bounds();
                 outlined.draw(|gx, gy, coverage| {
                     let italic_dx = style
@@ -437,11 +437,9 @@ fn text_style_at(styles: &[TextStyleSpan], char_index: usize) -> Option<TextStyl
         .find(|style| style.start_char <= char_index && char_index < style.end_char)
 }
 
-fn measure_line(font: &FontArc, text: &str, px_height: f32) -> u32 {
-    let scale = FontProvider::pixel_em_scale(font, px_height);
-    let scaled = font.as_scaled(scale);
+fn measure_line(font: &FontArc, fallback: &FontFallback, text: &str, px_height: f32) -> u32 {
     text.chars()
-        .map(|c| scaled.h_advance(font.glyph_id(c)))
+        .map(|ch| fallback.resolve(font, ch).advance(px_height))
         .sum::<f32>()
         .ceil()
         .max(1.0) as u32
@@ -457,7 +455,7 @@ mod font_size_tests {
         let path = std::env::var_os("ETHORNELL_FONT_TEST_SOURCE").expect("runtime CJK font path");
         let font = FontProvider::load_file(path, 0).unwrap();
         FontProvider::require_coverage(&font, "日鬱語").unwrap();
-        let image = rasterize_text(&font, "日鬱語", 24.0, None, [1.0; 4], &[]);
+        let image = rasterize_text(&font, &FontFallback::default(), "日鬱語", 24.0, None, [1.0; 4], &[]);
         // Full-width advances remain 24 logical pixels even with a face whose
         // hhea ascender/descender box is substantially taller than its em.
         assert!((72..=73).contains(&image.width), "width={}", image.width);
@@ -482,7 +480,7 @@ mod font_size_tests {
                 .count();
             assert!(ink_rows >= 18, "cell {cell}: only {ink_rows} ink rows");
         }
-        let multiline = rasterize_text(&font, "日\n月", 24.0, Some(32.0), [1.0; 4], &[]);
+        let multiline = rasterize_text(&font, &FontFallback::default(), "日\n月", 24.0, Some(32.0), [1.0; 4], &[]);
         assert_eq!(multiline.height, image.height + 32);
     }
 }

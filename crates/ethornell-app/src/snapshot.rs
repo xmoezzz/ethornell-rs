@@ -2,14 +2,15 @@ use crate::{
     RuntimeTraceApi,
     graph::{RuntimeGraphDrawItem, RuntimeGraphLayer},
 };
-use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
+use ab_glyph::{Font, FontArc, PxScale, point};
 use ethornell_core::{EthornellError, Result, composite_native_rgba};
 use ethornell_image::{DecodedImage, write_rgba_png};
-use ethornell_render::FontProvider;
-use std::path::Path;
+use ethornell_render::{FontFallback, FontProvider, ResolvedGlyph};
+use std::{borrow::Cow, path::Path};
 
 thread_local! {
     static SESSION_FONT: std::cell::RefCell<Option<FontArc>> = const { std::cell::RefCell::new(None) };
+    static SESSION_FONT_FALLBACK: std::cell::RefCell<Option<FontFallback>> = const { std::cell::RefCell::new(None) };
     static MISSING_GLYPHS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RASTER_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
@@ -31,21 +32,21 @@ pub(super) fn record_raster_error(message: impl Into<String>) {
     });
 }
 
-fn check_session_coverage(text: &str) {
-    SESSION_FONT.with(|s| {
-        if let Some(font) = s.borrow().as_ref() {
-            check_font_coverage(font, text.chars());
-        }
+fn resolve_glyph(font: &FontArc, ch: char) -> ResolvedGlyph<'_> {
+    let id = font.glyph_id(ch);
+    if id.0 != 0 || ch.is_control() {
+        return ResolvedGlyph { font: Cow::Borrowed(font), id, missing: false };
+    }
+    let resolved = SESSION_FONT_FALLBACK.with(|current| {
+        current.borrow().as_ref().map_or(
+            ResolvedGlyph { font: Cow::Borrowed(font), id, missing: true },
+            |fallback| fallback.resolve(font, ch),
+        )
     });
-}
-
-fn check_font_coverage(font: &FontArc, text: impl IntoIterator<Item = char>) {
-    if text
-        .into_iter()
-        .any(|ch| !ch.is_control() && font.glyph_id(ch).0 == 0)
-    {
+    if resolved.missing {
         MISSING_GLYPHS.with(|missing| missing.set(true));
     }
+    resolved
 }
 
 /// Desktop/headless configuration is read once at the session boundary. An
@@ -77,7 +78,7 @@ pub(crate) fn load_game_font(root: &Path, gbk: bool) -> Result<FontArc> {
         }
     }
     let required = if gbk { "A日本語中文简体繁體" } else { "A日本語中文" };
-    if let Some(font) = super::game_font::load(root, required) {
+    if let Some(font) = super::game_font::load(root, required, false) {
         return Ok(font);
     }
     ethornell_render::FontProvider::load_system_for_text_preferring(
@@ -101,6 +102,7 @@ fn default_font(
 
 pub(crate) struct FontSessionGuard {
     previous: Option<FontArc>,
+    previous_fallback: Option<FontFallback>,
     previous_missing: bool,
     previous_error: Option<String>,
     // TLS scopes must be exited on the thread which entered them.
@@ -110,6 +112,7 @@ pub(crate) struct FontSessionGuard {
 impl Drop for FontSessionGuard {
     fn drop(&mut self) {
         SESSION_FONT.with(|s| *s.borrow_mut() = self.previous.take());
+        SESSION_FONT_FALLBACK.with(|s| *s.borrow_mut() = self.previous_fallback.take());
         MISSING_GLYPHS.with(|missing| missing.set(self.previous_missing));
         RASTER_ERROR.with(|error| *error.borrow_mut() = self.previous_error.take());
     }
@@ -118,16 +121,27 @@ impl Drop for FontSessionGuard {
 /// Hold through bootstrap, VM ticks, CPU snapshots and teardown. No font bytes
 /// or failed provider lookup survive this scope unless owned by the caller.
 pub(crate) fn enter_font_session(font: &FontArc) -> FontSessionGuard {
+    enter_font_session_with_fallback(font, None)
+}
+
+fn enter_font_session_with_fallback(font: &FontArc, fallback: Option<FontFallback>) -> FontSessionGuard {
     FontSessionGuard {
         previous: SESSION_FONT.with(|s| s.replace(Some(font.clone()))),
+        previous_fallback: SESSION_FONT_FALLBACK.with(|s| s.replace(fallback)),
         previous_missing: MISSING_GLYPHS.with(|missing| missing.replace(false)),
         previous_error: take_raster_error(),
         _not_send: std::marker::PhantomData,
     }
 }
 
+#[cfg(test)]
 pub(crate) fn with_font<T>(font: &FontArc, f: impl FnOnce() -> T) -> T {
     let _restore = enter_font_session(font);
+    f()
+}
+
+pub(crate) fn with_font_fallback<T>(font: &FontArc, fallback: &FontFallback, f: impl FnOnce() -> T) -> T {
+    let _restore = enter_font_session_with_fallback(font, Some(fallback.clone()));
     f()
 }
 
@@ -779,7 +793,6 @@ fn draw_transformed_text_node(
     {
         return;
     }
-    check_session_coverage(&node.text);
     let Some(font) = snapshot_font() else {
         draw_fallback_text(dst, node, clip);
         return;
@@ -788,12 +801,11 @@ fn draw_transformed_text_node(
         TextNodeShadow::Default(shadow) => (shadow, None),
         TextNodeShadow::Message(effect) => (None, effect),
     };
-    let scale = FontProvider::pixel_em_scale(&font, node.size.max(12.0));
-    let scaled = font.as_scaled(scale);
+    let size = node.size.max(12.0);
     let line_height = layout.line_height;
     let max_x = (dst.width as f32 - 36.0).max(node.x + 64.0);
     let mut x = node.x;
-    let ascent = FontProvider::cell_ascent(&font, node.size.max(12.0));
+    let ascent = FontProvider::cell_ascent(&font, size);
     let mut y = node.y + layout.body_y_offset + ascent;
     let mut char_index = 0usize;
 
@@ -808,8 +820,8 @@ fn draw_transformed_text_node(
         let color = runtime_text_style_color(node.color, style);
         let bold = style.is_some_and(|style| style.style.bold);
         let italic = style.is_some_and(|style| style.style.italic);
-        let glyph_id = font.glyph_id(ch);
-        let advance = scaled.h_advance(glyph_id)
+        let resolved = resolve_glyph(&font, ch);
+        let advance = resolved.advance(size)
             + transform.map_or(0.0, |t| t.advance_adjustment(node.size));
         if x + advance > max_x {
             x = node.x;
@@ -826,7 +838,7 @@ fn draw_transformed_text_node(
                 dst,
                 1,
                 &[placed],
-                node.size.max(12.0),
+                size,
                 color,
                 &|_| None,
                 Some(effect),
@@ -836,7 +848,7 @@ fn draw_transformed_text_node(
             char_index += 1;
             continue;
         }
-        let glyph = glyph_id.with_scale_and_position(scale, point(x, y));
+        let glyph = resolved.id.with_scale_and_position(resolved.scale(size), point(x, y));
         if let Some(effect) = message_effect {
             let shadow_color = [
                 ((effect.rgb >> 16) & 0xff) as f32 / 255.0,
@@ -846,7 +858,7 @@ fn draw_transformed_text_node(
             ];
             draw_transformed_glyph(
                 dst,
-                &font,
+                &resolved.font,
                 glyph.clone(),
                 shadow_color,
                 effect.dx,
@@ -861,7 +873,7 @@ fn draw_transformed_text_node(
         {
             draw_transformed_glyph(
                 dst,
-                &font,
+                &resolved.font,
                 glyph.clone(),
                 [0.0, 0.0, 0.0, color[3] * shadow_alpha],
                 shadow_x,
@@ -872,7 +884,7 @@ fn draw_transformed_text_node(
                 transform,
             );
         }
-        draw_transformed_glyph(dst, &font, glyph, color, 0, 0, bold, italic, clip, transform);
+        draw_transformed_glyph(dst, &resolved.font, glyph, color, 0, 0, bold, italic, clip, transform);
         x += advance;
         char_index += 1;
     }
@@ -906,18 +918,15 @@ fn draw_text_run(
     if !valid_text_position(x, y) || !valid_text_raster(size, text.chars().count()) {
         return;
     }
-    check_font_coverage(font, text.chars());
-    let scale = FontProvider::pixel_em_scale(font, size);
-    let scaled = font.as_scaled(scale);
     let baseline = y + FontProvider::cell_ascent(font, size);
     for ch in text.chars() {
-        let glyph_id = font.glyph_id(ch);
-        let advance = scaled.h_advance(glyph_id);
-        let glyph = glyph_id.with_scale_and_position(scale, point(x, baseline));
+        let resolved = resolve_glyph(font, ch);
+        let advance = resolved.advance(size);
+        let glyph = resolved.id.with_scale_and_position(resolved.scale(size), point(x, baseline));
         if let Some((shadow_x, shadow_y, shadow_alpha)) = resolve_text_shadow(shadow, size) {
             draw_glyph(
                 dst,
-                font,
+                &resolved.font,
                 glyph.clone(),
                 [0.0, 0.0, 0.0, color[3] * shadow_alpha],
                 shadow_x,
@@ -927,7 +936,7 @@ fn draw_text_run(
                 clip,
             );
         }
-        draw_glyph(dst, font, glyph, color, 0, 0, false, false, clip);
+        draw_glyph(dst, &resolved.font, glyph, color, 0, 0, false, false, clip);
         x += advance;
     }
 }
@@ -946,8 +955,7 @@ fn resolve_text_shadow(
 }
 
 fn snapshot_font() -> Option<FontArc> {
-    // Never perform filesystem IO in a glyph/measurement hot path. Production
-    // frontends initialize a session explicitly; unscoped calls are diagnostic.
+    // Production frontends select the primary face at session startup.
     let font = SESSION_FONT.with(|s| s.borrow().clone());
     if font.is_none() {
         record_raster_error("CPU font session not initialized");
@@ -980,7 +988,6 @@ pub(crate) fn rasterize_bitmap_text(
         record_raster_error("non-finite CPU bitmap text spacing/scale");
         return (start_x, start_y);
     }
-    check_session_coverage(text);
     let size = size.max(1.0);
     let horizontal_scale = if horizontal_scale_percent > 0.0 {
         horizontal_scale_percent / 100.0
@@ -1015,19 +1022,17 @@ pub(crate) fn rasterize_bitmap_text(
         return (x.round() as i32, line_y.round() as i32);
     };
 
-    let scale = FontProvider::pixel_em_scale(&font, size);
-    let scaled = font.as_scaled(scale);
     for ch in text.chars() {
         if ch == '\n' {
             x = start_x as f32;
             line_y += line_height;
             continue;
         }
-        let glyph_id = font.glyph_id(ch);
-        let advance = scaled.h_advance(glyph_id);
+        let resolved = resolve_glyph(&font, ch);
+        let advance = resolved.advance(size);
         let baseline = line_y + FontProvider::cell_ascent(&font, size);
-        let glyph = glyph_id.with_scale_and_position(scale, point(x, baseline));
-        draw_glyph(dst, &font, glyph, color, 0, 0, false, false, None);
+        let glyph = resolved.id.with_scale_and_position(resolved.scale(size), point(x, baseline));
+        draw_glyph(dst, &resolved.font, glyph, color, 0, 0, false, false, None);
         // Config resources use 100%; preserve the target's horizontal-scale
         // advance contract for other callers even though ab_glyph does not
         // provide an inexpensive per-glyph X-only transform here.
@@ -1169,16 +1174,16 @@ pub(crate) fn layout_styled_bitmap_text(
         let n=if double {2}else{1};let end=(index+n).min(bytes.len());
         let text=encoding_rs::SHIFT_JIS.decode(&bytes[index..end]).0.into_owned();let ch=text.chars().next().unwrap_or('\0');index=end;
         if lead==10 {lines=lines.wrapping_add(1);x=origin[0];y=y.wrapping_add(line_step);hanging=false;if !wrap {maximum=maximum.max(result);result=0;}continue;}
-        check_session_coverage(&text);
         let nominal=if double {full}else{full/2};
         let Some(mut cell)=new_raster((2*full).max(1) as u32,size) else{return (Vec::new(),0);};
         allocated=allocated.saturating_add(cell.rgba.len());if allocated>MAX_RASTER_BYTES {record_raster_error("styled text cell budget exceeded");return (Vec::new(),0);}
         let mut ink_left=cell.width;let mut ink_right=0u32;let mut has_ink=false;
         if let Some(font)=&font {
-            let base = FontProvider::pixel_em_scale(font, size as f32);
+            let resolved = resolve_glyph(font, ch);
+            let base = resolved.scale(size as f32);
             let scale = PxScale { x: base.x * width_percent as f32 / 100.0, y: base.y };
             let baseline = FontProvider::cell_ascent(font, size as f32);
-            if let Some(outlined)=font.outline_glyph(font.glyph_id(ch).with_scale_and_position(scale,point(0.0,baseline))) {
+            if let Some(outlined)=resolved.font.outline_glyph(resolved.id.with_scale_and_position(scale,point(0.0,baseline))) {
                 let bounds=outlined.px_bounds();
                 if valid_glyph_bounds(bounds) {outlined.draw(|gx,gy,coverage|{
                     let py=bounds.min.y as i32+gy as i32;let px=bounds.min.x as i32+gx as i32;
@@ -1228,19 +1233,17 @@ fn direct_text_glyph_cell(code: u32, size: u32, bold: bool) -> Vec<bool> {
             .0
             .into_owned(),
     };
-    check_session_coverage(&text);
     let Some(font) = snapshot_font() else {
         return ink;
     };
-    let scale = FontProvider::pixel_em_scale(&font, size as f32);
-    let scaled = font.as_scaled(scale);
     let mut pen = 0.0_f32;
     for ch in text.chars() {
-        let glyph = font
-            .glyph_id(ch)
-            .with_scale_and_position(scale, point(pen, FontProvider::cell_ascent(&font, size as f32)));
-        pen += scaled.h_advance(font.glyph_id(ch));
-        let Some(outlined) = font.outline_glyph(glyph) else {
+        let resolved = resolve_glyph(&font, ch);
+        let glyph = resolved.id.with_scale_and_position(
+            resolved.scale(size as f32), point(pen, FontProvider::cell_ascent(&font, size as f32)),
+        );
+        pen += resolved.advance(size as f32);
+        let Some(outlined) = resolved.font.outline_glyph(glyph) else {
             continue;
         };
         let bounds = outlined.px_bounds();
@@ -1268,7 +1271,6 @@ pub(crate) fn glyph_advance(ch: char, size: f32, horizontal_scale_percent: f32) 
     if !valid_text_raster(size, 1) {
         return 0.0;
     }
-    check_session_coverage(&ch.to_string());
     let scale = if horizontal_scale_percent > 0.0 {
         horizontal_scale_percent / 100.0
     } else {
@@ -1276,9 +1278,7 @@ pub(crate) fn glyph_advance(ch: char, size: f32, horizontal_scale_percent: f32) 
     };
     let size = size.max(1.0);
     let base = match snapshot_font() {
-        Some(font) => font
-            .as_scaled(FontProvider::pixel_em_scale(&font, size))
-            .h_advance(font.glyph_id(ch)),
+        Some(font) => resolve_glyph(&font, ch).advance(size),
         None if ch.is_ascii() => size * 0.5,
         None => size,
     };
@@ -1299,10 +1299,6 @@ pub(crate) fn rasterize_placed_glyphs(
     }
     let size = size.max(1.0);
     let font = snapshot_font();
-    let scale = font.as_ref().map_or(PxScale::from(size), |f| FontProvider::pixel_em_scale(f, size));
-    if let Some(font) = font.as_ref() {
-        check_font_coverage(font, glyphs.iter().map(|glyph| glyph.ch));
-    }
     for glyph in glyphs {
         if !valid_text_position(glyph.x, glyph.y) {
             return;
@@ -1311,10 +1307,9 @@ pub(crate) fn rasterize_placed_glyphs(
         match font.as_ref() {
             Some(font) => {
                 let baseline = glyph.y + FontProvider::cell_ascent(font, size);
-                let placed = font
-                    .glyph_id(glyph.ch)
-                    .with_scale_and_position(scale, point(glyph.x, baseline));
-                draw_glyph(dst, &font, placed, color, 0, 0, false, false, None);
+                let resolved = resolve_glyph(font, glyph.ch);
+                let placed = resolved.id.with_scale_and_position(resolved.scale(size), point(glyph.x, baseline));
+                draw_glyph(dst, &resolved.font, placed, color, 0, 0, false, false, None);
             }
             None => fill_rect(
                 dst,
@@ -1368,11 +1363,12 @@ fn glyph_cell(
         return None;
     }
     let ratios = transform.map_or([1.0; 2], |t| t.scales());
-    let base = FontProvider::pixel_em_scale(font, size);
+    let resolved = resolve_glyph(font, ch);
+    let base = resolved.scale(size);
     let scale = PxScale { x: base.x * horizontal_scale * ratios[0], y: base.y * ratios[1] };
     let baseline = (y + FontProvider::cell_ascent(font, size)) * ratios[1];
-    let outlined = font.outline_glyph(
-        font.glyph_id(ch)
+    let outlined = resolved.font.outline_glyph(
+        resolved.id
             .with_scale_and_position(scale, point(x * ratios[0], baseline)),
     )?;
     let bounds = outlined.px_bounds();
@@ -1448,7 +1444,6 @@ pub(crate) fn rasterize_styled_glyph_records(
         rasterize_placed_glyphs(dst, glyphs, size, color, color_of);
         return;
     };
-    check_font_coverage(&font, glyphs.iter().map(|glyph| glyph.ch));
     let byte = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
     let shadow = shadow.filter(|shadow| matches!(shadow.mode, 1 | 2));
     for glyph in glyphs {
@@ -1551,15 +1546,13 @@ pub(crate) fn measure_text_advance(text: &str, size: f32, spacing: f32) -> i32 {
     if !valid_text_raster(size, text.chars().count()) {
         return 0;
     }
-    check_session_coverage(text);
     let glyph_count = text.chars().count();
     if glyph_count == 0 {
         return 0;
     }
     let width = if let Some(font) = snapshot_font() {
-        let scaled = font.as_scaled(FontProvider::pixel_em_scale(&font, size));
         text.chars()
-            .map(|character| scaled.h_advance(font.glyph_id(character)))
+            .map(|character| resolve_glyph(&font, character).advance(size))
             .sum::<f32>()
     } else {
         text.chars()
@@ -2163,12 +2156,12 @@ mod font_session_tests {
                 );
             }
             assert!(take_raster_error().is_none());
-            check_session_coverage("\u{10ffff}");
+            assert!(resolve_glyph(&font, '\u{10ffff}').missing);
             record_raster_error("outer");
             with_font(&font, || {
                 assert!(!take_missing_glyphs());
                 assert!(take_raster_error().is_none());
-                check_session_coverage("\u{10ffff}");
+                assert!(resolve_glyph(&font, '\u{10ffff}').missing);
                 record_raster_error("inner");
             });
             assert!(take_missing_glyphs());
@@ -2249,6 +2242,23 @@ mod font_session_tests {
                 !take_missing_glyphs(),
                 "previous session must not poison this font"
             );
+        });
+    }
+
+    #[cfg(target_os = "ios")]
+    #[test]
+    fn ios_cpu_text_uses_the_fallback_face_for_layout_and_drawing() {
+        let font = FontFallback::ios_primary(true).unwrap();
+        let incomplete = missing_font(&font);
+        let fallback = FontFallback::ios(true, true);
+        with_font_fallback(&incomplete, &fallback, || {
+            let text = "A♪♥ゔ";
+            let mut image = new_raster(160, 40).unwrap();
+            let (end_x, _) =
+                rasterize_bitmap_text(&mut image, text, 0, 0, 20.0, 0.0, 100.0, [1.0; 4]);
+            assert_eq!(end_x, measure_text_advance(text, 20.0, 0.0));
+            assert!(end_x > 0 && image.rgba.chunks_exact(4).any(|pixel| pixel[3] != 0));
+            assert!(!take_missing_glyphs());
         });
     }
 

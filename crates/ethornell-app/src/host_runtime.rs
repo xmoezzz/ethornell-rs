@@ -2,6 +2,7 @@
 //! mutation, and no Send/Sync promises for VM/Ruffle/GPU state.
 use super::*;
 use ab_glyph::FontArc;
+use ethornell_render::FontFallback;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn elapsed_ms_with_carry(delta_ns: u64, remainder: &mut u64) -> u64 {
@@ -206,6 +207,7 @@ pub struct HostRuntime {
     textures: BTreeMap<String, CachedGraphTexture>,
     presenter: frame_presenter::GpuPresenter,
     font: FontArc,
+    font_fallback: FontFallback,
     audio: Option<AudioSystem>,
     backend: u32,
     input_queue: VecDeque<RuntimeInputEvent>,
@@ -244,6 +246,10 @@ impl HostRuntime {
         if config.gbk && encoding.nls.is_none() {
             encoding.nls = Some(TextEncoding::Gbk);
         }
+        #[cfg(target_os = "ios")]
+        let font_fallback = FontFallback::ios(encoding.scenario() == encoding_rs::GBK, config.strict);
+        #[cfg(not(target_os = "ios"))]
+        let font_fallback = FontFallback::default();
         let manager = policy.open_manager_with_encoding(encoding.system())?.for_native_bootstrap(None)?;
         let font = match (config.font_data, config.font_path.as_deref()) {
             (Some(bytes), _) => {
@@ -258,8 +264,14 @@ impl HostRuntime {
                 } else {
                     "A日本語中文"
                 };
-                match file_policy::scope(&policy, || game_font::load(&policy.resource, required)) {
+                let game_font = file_policy::scope(&policy, || {
+                    game_font::load(&policy.resource, required, cfg!(target_os = "ios"))
+                });
+                match game_font {
                     Some(font) => font,
+                    #[cfg(target_os = "ios")]
+                    None => FontFallback::ios_primary(encoding.scenario() == encoding_rs::GBK)?,
+                    #[cfg(not(target_os = "ios"))]
                     None => ethornell_render::FontProvider::load_system_for_text_preferring(
                         &[crate::native_user::STOCK_FONT_FACES[0]],
                         required,
@@ -269,7 +281,7 @@ impl HostRuntime {
         };
         let bytes = manager.read_decoded_from_archive("system.arc", "ipl._bp")?;
         let mut runtime = file_policy::scope(&policy, || {
-            snapshot::with_font(&font, || {
+            snapshot::with_font_fallback(&font, &font_fallback, || {
                 let runtime = RuntimeEngine::new_explicit(
                     "system.arc:ipl._bp",
                     &bytes,
@@ -282,7 +294,7 @@ impl HostRuntime {
                 if let Some(error) = snapshot::take_raster_error() {
                     return Err(EthornellError::Other(error));
                 }
-                if snapshot::take_missing_glyphs() {
+                if snapshot::take_missing_glyphs() && (!cfg!(target_os = "ios") || config.strict) {
                     return Err(EthornellError::Other("font lacks bootstrap glyphs".into()));
                 }
                 Ok(runtime)
@@ -325,6 +337,7 @@ impl HostRuntime {
             textures: BTreeMap::new(),
             presenter: frame_presenter::GpuPresenter::default(),
             font,
+            font_fallback,
             audio,
             backend: config.backend,
             input_queue: VecDeque::new(),
@@ -342,7 +355,8 @@ impl HostRuntime {
     pub fn scope<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let policy = self.policy.clone();
         let font = self.font.clone();
-        file_policy::scope(&policy, || snapshot::with_font(&font, || f(self)))
+        let fallback = self.font_fallback.clone();
+        file_policy::scope(&policy, || snapshot::with_font_fallback(&font, &fallback, || f(self)))
     }
     fn sync_audio(&mut self) -> Result<()> {
         let output_ready = match self.audio.as_mut() {
@@ -395,8 +409,9 @@ impl HostRuntime {
             })?
         };
         #[cfg(target_os = "ios")]
-        let renderer =
-            pollster::block_on(unsafe { Renderer::new_ios(ptr, w, h, self.font.clone()) })?;
+        let renderer = pollster::block_on(unsafe {
+            Renderer::new_ios(ptr, w, h, self.font.clone(), self.font_fallback.clone())
+        })?;
         self.install_renderer(renderer, w, h, generation)
     }
     #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
@@ -772,11 +787,10 @@ impl HostRuntime {
         if let Some(error) = snapshot::take_raster_error() {
             return Err(EthornellError::Other(error));
         }
-        // Font selection already rejects unusable faces. On Android an
-        // individual unmapped character uses the current face's .notdef
-        // glyph in normal playback. Strict runs still detect missing coverage.
+        // Normal mobile playback can continue with a placeholder for one
+        // missing glyph. Strict runs still detect missing coverage.
         if snapshot::take_missing_glyphs()
-            && (!cfg!(target_os = "android") || self.runtime.options.fail_on_stub)
+            && (!cfg!(any(target_os = "android", target_os = "ios")) || self.runtime.options.fail_on_stub)
         {
             return Err(EthornellError::Other(
                 "font lacks required CPU bitmap/text glyphs".into(),

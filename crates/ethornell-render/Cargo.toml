@@ -19,6 +19,9 @@ ethornell-image = { path = "../ethornell-image" }
 ab_glyph.workspace = true
 ttf-parser.workspace = true
 
+[target.'cfg(target_os = "ios")'.dependencies]
+core-foundation = "0.10"
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wgpu = { workspace = true, features = ["webgl"] }
 web-sys = { version = "0.3", features = ["OffscreenCanvas"] }
