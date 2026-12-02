@@ -120,6 +120,10 @@ pub(super) struct HostServices {
     input_trace_count: u32,
 }
 impl HostServices {
+    pub(super) fn has_fatal_error(&self) -> bool {
+        self.fatal.is_some()
+    }
+
     pub(super) fn input_gate(&mut self, values: [u32; 9]) {
         if !self.enabled || !self.input_trace || self.input_trace_count >= 64 {
             return;
@@ -964,7 +968,7 @@ impl RuntimeEngine {
         strict: bool,
         encoding: GameEncodings,
     ) -> Result<Self> {
-        let profile = confirmed_native_profile(&manager, bytes)?;
+        let (profile, pending_api_profile) = confirmed_native_profile(&manager, script, bytes)?;
         let program = ethornell_script::parse_bp_program_profile(Some(script.into()),bytes,profile.abi);
         let mut vm = ethornell_vm::Vm::with_main_thread_regions(
             profile.main_code_bytes,
@@ -993,6 +997,7 @@ impl RuntimeEngine {
             },
             last_report: None,
             encoding,
+            pending_api_profile,
         })
     }
 }
