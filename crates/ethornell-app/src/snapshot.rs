@@ -3,7 +3,9 @@ use crate::{
     graph::{RuntimeGraphDrawItem, RuntimeGraphLayer},
 };
 use ab_glyph::{Font, FontArc, PxScale, point};
-use ethornell_core::{EthornellError, Result, composite_native_rgba};
+use ethornell_core::{
+    EthornellError, NativeBlendPath, Result, classify_native_blend, composite_native_rgba,
+};
 use ethornell_image::{DecodedImage, write_rgba_png};
 use ethornell_render::{FontFallback, FontProvider, ResolvedGlyph};
 use std::{borrow::Cow, path::Path};
@@ -1959,65 +1961,284 @@ fn composite_affine_mode5(
     }
 
     let alpha_scale = opacity.clamp(0.0, 1.0);
-    let dst_row_bytes = dst.width as usize * 4;
-    let total_rows = (y1 - y0) as usize;
-    let total_pixels = (x1 - x0) as usize * total_rows;
-    let render_rows = |row_start: i32, slice: &mut [u8]| {
-        for (local_y, dst_row) in slice.chunks_exact_mut(dst_row_bytes).enumerate() {
-            let dy = row_start + local_y as i32;
+    let inv_det = 1.0 / determinant;
+    let du_dx = vy * inv_det;
+    let dv_dx = -uy * inv_det;
+    let dst_w = dst.width as usize;
+    let dst_px = dst.rgba.as_chunks_mut::<4>().0;
+    let src_w = src.width as i32;
+    let src_h = src.height as i32;
+    let src_wu = src.width as usize;
+    let src_px = src.rgba.as_chunks::<4>().0;
+    let x0_u = x0 as usize;
+    let x1_u = x1 as usize;
+    let y0_u = y0 as usize;
+    let y1_u = y1 as usize;
+    let span_f = (x1 - x0) as f32;
+    let x0_px = x0 as f32 + 0.5 - top_left[0];
+    let direct_opaque_copy = ignore_source_alpha && alpha_scale == 1.0 && blend_mode == 128;
+    let skip_zero_source_alpha = can_skip_zero_source_alpha(blend_mode, alpha_scale);
+    let fixed_src_ok = src.width <= 16384 && src.height <= 16384;
+
+    let render_rows = |band_y0: usize, band_dst: &mut [[u8; 4]]| {
+        const ONE_Q24: u32 = 1 << 24;
+        const SCALE_Q24: f64 = 16_777_216.0;
+        const SCALE_Q16: f64 = 65_536.0;
+        let band_rows = band_dst.len() / dst_w;
+        let du_fp = (f64::from(du_dx) * SCALE_Q24).round() as i32;
+        let dv_fp = (f64::from(dv_dx) * SCALE_Q24).round() as i32;
+        let dsx_fp = (f64::from(du_dx) * f64::from(src_width) * SCALE_Q16).round() as i32;
+        let dsy_fp = (f64::from(dv_dx) * f64::from(src_height) * SCALE_Q16).round() as i32;
+
+        for row_idx in 0..band_rows {
+            let dy = (band_y0 + row_idx) as i32;
             let py = dy as f32 + 0.5 - top_left[1];
-            for dx in x0..x1 {
-                let px = dx as f32 + 0.5 - top_left[0];
-                let u = (px * vy - py * vx) / determinant;
-                let v = (ux * py - uy * px) / determinant;
-                if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
-                    continue;
-                }
-                // UV 0/1 represent source texel edges. Convert back to the native
-                // convention where integer source coordinates are texel centres.
-                let source_x = src_x + u * src_width - 0.5;
-                let source_y = src_y + v * src_height - 0.5;
-                let source = if linear_sampling {
-                    sample_mode5_bilinear(src, source_x, source_y)
+            let u0 = (x0_px * vy - py * vx) * inv_det;
+            let v0 = (ux * py - uy * x0_px) * inv_det;
+            let dst_row = &mut band_dst[row_idx * dst_w + x0_u..row_idx * dst_w + x1_u];
+
+            let use_fixed = fixed_src_ok
+                && (u0.abs() + (du_dx * span_f).abs()) < 64.0
+                && (v0.abs() + (dv_dx * span_f).abs()) < 64.0;
+            if use_fixed {
+                let mut u_fp = (f64::from(u0) * SCALE_Q24).round() as i32;
+                let mut v_fp = (f64::from(v0) * SCALE_Q24).round() as i32;
+                let mut sx_fp =
+                    ((f64::from(src_x) + f64::from(u0) * f64::from(src_width) - 0.5) * SCALE_Q16)
+                        .round() as i32;
+                let mut sy_fp =
+                    ((f64::from(src_y) + f64::from(v0) * f64::from(src_height) - 0.5) * SCALE_Q16)
+                        .round() as i32;
+
+                if linear_sampling && direct_opaque_copy {
+                    for dst_cell in dst_row.iter_mut() {
+                        if ((u_fp as u32) | (v_fp as u32)) < ONE_Q24 {
+                            let ix = sx_fp >> 16;
+                            let iy = sy_fp >> 16;
+                            let fx = ((sx_fp >> 12) & 15) as u32;
+                            let fy = ((sy_fp >> 12) & 15) as u32;
+                            let (p00, p10, p01, p11) =
+                                if ix >= 0 && iy >= 0 && ix + 1 < src_w && iy + 1 < src_h {
+                                    let r0 = iy as usize * src_wu + ix as usize;
+                                    let r1 = r0 + src_wu;
+                                    (src_px[r0], src_px[r0 + 1], src_px[r1], src_px[r1 + 1])
+                                } else {
+                                    (
+                                        source_pixel_or_zero(src, ix, iy),
+                                        source_pixel_or_zero(src, ix + 1, iy),
+                                        source_pixel_or_zero(src, ix, iy + 1),
+                                        source_pixel_or_zero(src, ix + 1, iy + 1),
+                                    )
+                                };
+                            if p00 != [0; 4] || p10 != [0; 4] || p01 != [0; 4] || p11 != [0; 4] {
+                                let inv_fx = 16 - fx;
+                                let inv_fy = 16 - fy;
+                                let w00 = inv_fx * inv_fy;
+                                let w10 = fx * inv_fy;
+                                let w01 = inv_fx * fy;
+                                let w11 = fx * fy;
+                                *dst_cell = [
+                                    ((u32::from(p00[0]) * w00
+                                        + u32::from(p10[0]) * w10
+                                        + u32::from(p01[0]) * w01
+                                        + u32::from(p11[0]) * w11)
+                                        >> 8) as u8,
+                                    ((u32::from(p00[1]) * w00
+                                        + u32::from(p10[1]) * w10
+                                        + u32::from(p01[1]) * w01
+                                        + u32::from(p11[1]) * w11)
+                                        >> 8) as u8,
+                                    ((u32::from(p00[2]) * w00
+                                        + u32::from(p10[2]) * w10
+                                        + u32::from(p01[2]) * w01
+                                        + u32::from(p11[2]) * w11)
+                                        >> 8) as u8,
+                                    255,
+                                ];
+                            }
+                        }
+                        u_fp = u_fp.wrapping_add(du_fp);
+                        v_fp = v_fp.wrapping_add(dv_fp);
+                        sx_fp = sx_fp.wrapping_add(dsx_fp);
+                        sy_fp = sy_fp.wrapping_add(dsy_fp);
+                    }
+                } else if linear_sampling {
+                    for dst_cell in dst_row.iter_mut() {
+                        if ((u_fp as u32) | (v_fp as u32)) < ONE_Q24 {
+                            let ix = sx_fp >> 16;
+                            let iy = sy_fp >> 16;
+                            let fx = ((sx_fp >> 12) & 15) as u32;
+                            let fy = ((sy_fp >> 12) & 15) as u32;
+                            let (p00, p10, p01, p11) =
+                                if ix >= 0 && iy >= 0 && ix + 1 < src_w && iy + 1 < src_h {
+                                    let r0 = iy as usize * src_wu + ix as usize;
+                                    let r1 = r0 + src_wu;
+                                    (src_px[r0], src_px[r0 + 1], src_px[r1], src_px[r1 + 1])
+                                } else {
+                                    (
+                                        source_pixel_or_zero(src, ix, iy),
+                                        source_pixel_or_zero(src, ix + 1, iy),
+                                        source_pixel_or_zero(src, ix, iy + 1),
+                                        source_pixel_or_zero(src, ix + 1, iy + 1),
+                                    )
+                                };
+                            if p00 != [0; 4] || p10 != [0; 4] || p01 != [0; 4] || p11 != [0; 4] {
+                                let inv_fx = 16 - fx;
+                                let inv_fy = 16 - fy;
+                                let w00 = inv_fx * inv_fy;
+                                let w10 = fx * inv_fy;
+                                let w01 = inv_fx * fy;
+                                let w11 = fx * fy;
+                                let source = [
+                                    ((u32::from(p00[0]) * w00
+                                        + u32::from(p10[0]) * w10
+                                        + u32::from(p01[0]) * w01
+                                        + u32::from(p11[0]) * w11)
+                                        >> 8) as u8,
+                                    ((u32::from(p00[1]) * w00
+                                        + u32::from(p10[1]) * w10
+                                        + u32::from(p01[1]) * w01
+                                        + u32::from(p11[1]) * w11)
+                                        >> 8) as u8,
+                                    ((u32::from(p00[2]) * w00
+                                        + u32::from(p10[2]) * w10
+                                        + u32::from(p01[2]) * w01
+                                        + u32::from(p11[2]) * w11)
+                                        >> 8) as u8,
+                                    if ignore_source_alpha {
+                                        255
+                                    } else {
+                                        ((u32::from(p00[3]) * w00
+                                            + u32::from(p10[3]) * w10
+                                            + u32::from(p01[3]) * w01
+                                            + u32::from(p11[3]) * w11)
+                                            >> 8) as u8
+                                    },
+                                ];
+                                if source[3] != 0 || !skip_zero_source_alpha {
+                                    composite_native_rgba(
+                                        dst_cell,
+                                        source,
+                                        alpha_scale,
+                                        blend_mode,
+                                    );
+                                }
+                            }
+                        }
+                        u_fp = u_fp.wrapping_add(du_fp);
+                        v_fp = v_fp.wrapping_add(dv_fp);
+                        sx_fp = sx_fp.wrapping_add(dsx_fp);
+                        sy_fp = sy_fp.wrapping_add(dsy_fp);
+                    }
                 } else {
-                    sample_mode5_nearest(src, source_x, source_y)
-                };
-                let Some(mut source) = source else {
-                    continue;
-                };
-                if ignore_source_alpha {
-                    source[3] = 255;
+                    for dst_cell in dst_row.iter_mut() {
+                        if ((u_fp as u32) | (v_fp as u32)) < ONE_Q24 {
+                            let ix = sx_fp >> 16;
+                            let iy = sy_fp >> 16;
+                            if ix >= 0 && iy >= 0 && ix < src_w && iy < src_h {
+                                let mut source = src_px[iy as usize * src_wu + ix as usize];
+                                if ignore_source_alpha {
+                                    source[3] = 255;
+                                }
+                                if direct_opaque_copy {
+                                    *dst_cell = source;
+                                } else if source[3] != 0 || !skip_zero_source_alpha {
+                                    composite_native_rgba(
+                                        dst_cell,
+                                        source,
+                                        alpha_scale,
+                                        blend_mode,
+                                    );
+                                }
+                            }
+                        }
+                        u_fp = u_fp.wrapping_add(du_fp);
+                        v_fp = v_fp.wrapping_add(dv_fp);
+                        sx_fp = sx_fp.wrapping_add(dsx_fp);
+                        sy_fp = sy_fp.wrapping_add(dsy_fp);
+                    }
                 }
-                let dst_i = (dx as usize) * 4;
-                blend_pixel_native(
-                    &mut dst_row[dst_i..dst_i + 4],
-                    &source,
-                    alpha_scale,
-                    blend_mode,
-                );
+                continue;
+            }
+
+            let mut u = u0;
+            let mut v = v0;
+            for dst_cell in dst_row.iter_mut() {
+                if (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v) {
+                    let source_x = src_x + u * src_width - 0.5;
+                    let source_y = src_y + v * src_height - 0.5;
+                    let source = if linear_sampling {
+                        sample_mode5_bilinear(src, source_x, source_y)
+                    } else {
+                        sample_mode5_nearest(src, source_x, source_y)
+                    };
+                    if let Some(mut source) = source {
+                        if ignore_source_alpha {
+                            source[3] = 255;
+                        }
+                        if source[3] != 0 || !skip_zero_source_alpha {
+                            composite_native_rgba(dst_cell, source, alpha_scale, blend_mode);
+                        }
+                    }
+                }
+                u += du_dx;
+                v += dv_dx;
             }
         }
     };
-    let slice_start = y0 as usize * dst_row_bytes;
-    let slice_end = y1 as usize * dst_row_bytes;
-    let dst_slice = &mut dst.rgba[slice_start..slice_end];
-    let threads = if total_pixels >= 65_536 {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(total_rows)
-    } else {
-        1
+
+    let row_count = y1_u - y0_u;
+    let total_pixels = row_count * (x1_u - x0_u);
+    let max_workers = {
+        #[cfg(target_os = "vita")]
+        {
+            3usize
+        }
+        #[cfg(not(target_os = "vita"))]
+        {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(4)
+        }
     };
-    if threads <= 1 {
-        render_rows(y0, dst_slice);
+    let dst_band_all = &mut dst_px[y0_u * dst_w..y1_u * dst_w];
+    if max_workers <= 1 || row_count < 32 || total_pixels < 256 * 1024 {
+        render_rows(y0_u, dst_band_all);
     } else {
-        let rows_per_chunk = total_rows.div_ceil(threads);
-        let chunk_bytes = rows_per_chunk * dst_row_bytes;
+        let rows_per_job = 32usize;
+        let chunk_pixels = rows_per_job * dst_w;
+        let jobs: std::sync::Mutex<Vec<(usize, &mut [[u8; 4]])>> = std::sync::Mutex::new(
+            dst_band_all
+                .chunks_mut(chunk_pixels)
+                .enumerate()
+                .map(|(idx, chunk)| (y0_u + idx * rows_per_job, chunk))
+                .rev()
+                .collect(),
+        );
+        let run_worker = || loop {
+            let job = {
+                let mut guard = jobs.lock().unwrap_or_else(|e| e.into_inner());
+                guard.pop()
+            };
+            let Some((band_y0, chunk)) = job else {
+                break;
+            };
+            render_rows(band_y0, chunk);
+        };
         std::thread::scope(|scope| {
-            for (idx, chunk) in dst_slice.chunks_mut(chunk_bytes).enumerate() {
-                let row_start = y0 + (idx * rows_per_chunk) as i32;
-                scope.spawn(move || render_rows(row_start, chunk));
+            let mut handles = Vec::with_capacity(max_workers.saturating_sub(1));
+            for _ in 0..max_workers.saturating_sub(1) {
+                if let Ok(handle) = std::thread::Builder::new()
+                    .stack_size(128 * 1024)
+                    .spawn_scoped(scope, || run_worker())
+                {
+                    handles.push(handle);
+                }
+            }
+            run_worker();
+            for handle in handles {
+                let _ = handle.join();
             }
         });
     }
@@ -2162,24 +2383,44 @@ fn composite_nearest_with_format(
             return;
         }
     }
+    let inv_w = 1.0 / width;
+    let inv_h = 1.0 / height;
+    let skip_zero_source_alpha = can_skip_zero_source_alpha(blend_mode, alpha_scale);
+    let max_sx = src.width.saturating_sub(1) as f32;
+    let max_sy = src.height.saturating_sub(1) as f32;
+    let src_wu = src.width as usize;
+    let dst_wu = dst.width as usize;
+    let src_px = src.rgba.as_chunks::<4>().0;
+    let dst_px = dst.rgba.as_chunks_mut::<4>().0;
     for dy in y0..y1 {
-        let v = ((dy as f32 + 0.5 - y) / height).clamp(0.0, 0.999_999);
-        let sy = (src_y + v * src_height).clamp(0.0, src.height.saturating_sub(1) as f32) as u32;
+        let v = ((dy as f32 + 0.5 - y) * inv_h).clamp(0.0, 0.999_999);
+        let sy = (src_y + v * src_height).clamp(0.0, max_sy) as usize;
+        let src_row = &src_px[sy * src_wu..];
+        let dst_row = &mut dst_px[dy as usize * dst_wu..];
         for dx in x0..x1 {
-            let u = ((dx as f32 + 0.5 - x) / width).clamp(0.0, 0.999_999);
-            let sx = (src_x + u * src_width).clamp(0.0, src.width.saturating_sub(1) as f32) as u32;
-            let src_i = ((sy * src.width + sx) * 4) as usize;
-            let dst_i = ((dy as u32 * dst.width + dx as u32) * 4) as usize;
-            let mut sample: [u8;4]=src.rgba[src_i..src_i+4].try_into().unwrap();
-            if ignore_source_alpha {sample[3]=255;}
-            blend_pixel_native(
-                &mut dst.rgba[dst_i..dst_i + 4],
-                &sample,
-                alpha_scale,
-                blend_mode,
-            );
+            let u = ((dx as f32 + 0.5 - x) * inv_w).clamp(0.0, 0.999_999);
+            let sx = (src_x + u * src_width).clamp(0.0, max_sx) as usize;
+            let mut sample = src_row[sx];
+            if ignore_source_alpha {
+                sample[3] = 255;
+            }
+            if sample[3] != 0 || !skip_zero_source_alpha {
+                composite_native_rgba(&mut dst_row[dx as usize], sample, alpha_scale, blend_mode);
+            }
         }
     }
+}
+
+fn can_skip_zero_source_alpha(blend_mode: i32, opacity: f32) -> bool {
+    // Preserve the reference compositor's behavior when zero times opacity is NaN.
+    !opacity.is_nan()
+        && matches!(
+            classify_native_blend(blend_mode),
+            NativeBlendPath::DefaultCopy
+                | NativeBlendPath::Additive
+                | NativeBlendPath::Subtractive
+                | NativeBlendPath::Unrecovered(_)
+        )
 }
 
 fn blend_pixel_native(dst: &mut [u8], src: &[u8], alpha_scale: f32, blend_mode: i32) {
@@ -2484,6 +2725,116 @@ mod native_compositor_tests {
             None,
         );
         assert_eq!(destination.rgba, [60, 80, 90, 255]);
+    }
+
+    #[test]
+    fn constant_interpolation_uses_transparent_source_color() {
+        let source = pixel(200, 0, 0, 0);
+        let background = pixel(0, 0, 255, 255);
+        let expected = [100, 0, 127, 127];
+        let mut nearest = background.clone();
+        composite_nearest(
+            &mut nearest,
+            &source,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            0.5,
+            0xf0,
+            None,
+        );
+        assert_eq!(nearest.rgba, expected);
+
+        for linear_sampling in [false, true] {
+            let mut affine = background.clone();
+            composite_affine_mode5(
+                &mut affine,
+                &source,
+                [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]],
+                0.0,
+                0.0,
+                1.0,
+                1.0,
+                0.5,
+                0xf0,
+                None,
+                linear_sampling,
+                false,
+            );
+            assert_eq!(affine.rgba, expected, "linear_sampling={linear_sampling}");
+        }
+    }
+
+    #[test]
+    fn zero_source_alpha_fast_paths_match_the_reference_blender() {
+        let samples = [[200, 20, 40, 0], [10, 20, 30, 128]];
+        let background_pixel = [33, 65, 127, 191];
+        let background = DecodedImage {
+            width: 2,
+            height: 1,
+            rgba: background_pixel.repeat(2),
+        };
+        let source = DecodedImage {
+            width: 2,
+            height: 1,
+            rgba: samples.concat(),
+        };
+        // A wide source exercises the floating-point affine fallback.
+        let mut wide_source = source.clone();
+        wide_source.width = 16_385;
+        wide_source.rgba.resize(wide_source.width as usize * 4, 0);
+        for blend_mode in [128, 2, 3, 0xf0, 1] {
+            for opacity in [0.0, 0.5, 1.0, f32::NAN] {
+                for ignore_source_alpha in [false, true] {
+                    let expected = samples.map(|mut sample| {
+                        if ignore_source_alpha {
+                            sample[3] = 255;
+                        }
+                        let mut destination = background_pixel;
+                        ethornell_core::composite_native_rgba(
+                            &mut destination,
+                            sample,
+                            opacity,
+                            blend_mode,
+                        );
+                        destination
+                    });
+                    let expected = expected.as_flattened();
+                    let mut nearest = background.clone();
+                    super::composite_nearest_with_format(
+                        &mut nearest, &source, 0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 2.0, 1.0,
+                        opacity, blend_mode, None, ignore_source_alpha,
+                    );
+                    assert_eq!(
+                        nearest.rgba, expected,
+                        "nearest: mode={blend_mode:#x}, opacity={opacity}, ignore_source_alpha={ignore_source_alpha}",
+                    );
+
+                    for source in [&source, &wide_source] {
+                        for linear_sampling in [false, true] {
+                            let mut affine = background.clone();
+                            composite_affine_mode5(
+                                &mut affine,
+                                source,
+                                [[0.0, 0.0], [0.0, 1.0], [2.0, 1.0], [2.0, 0.0]],
+                                0.0, 0.0, 2.0, 1.0, opacity, blend_mode, None,
+                                linear_sampling, ignore_source_alpha,
+                            );
+                            assert_eq!(
+                                affine.rgba, expected,
+                                "affine: mode={blend_mode:#x}, opacity={opacity}, ignore_source_alpha={ignore_source_alpha}, linear_sampling={linear_sampling}, source_width={}",
+                                source.width,
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
