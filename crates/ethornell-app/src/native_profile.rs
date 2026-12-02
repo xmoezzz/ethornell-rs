@@ -356,8 +356,32 @@ impl<'a> Executable<'a> {
     }
 }
 
-fn inspect_image(bytes: &[u8]) -> Result<Option<Capabilities>> {
-    let Ok(pe) = pelite::PeFile::from_bytes(bytes) else { return Ok(None) };
+enum InspectOutcome {
+    Ignored,
+    Detected(Capabilities),
+    /// Executable carries Ethornell's version resource, but no unpacked BP
+    /// dispatch table was found (e.g. a packed companion wrapper or launcher
+    /// alongside the unpacked BGI runtime).
+    MissingDispatchLayout {
+        version: NativeVersion,
+        error: EthornellError,
+    },
+}
+
+fn versions_compatible(detected: NativeVersion, companion: NativeVersion) -> bool {
+    let engine_ok = match (detected.engine, companion.engine) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    };
+    let compat_ok = match (detected.compatibility, companion.compatibility) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    };
+    engine_ok && compat_ok
+}
+
+fn inspect_image(bytes: &[u8]) -> Result<InspectOutcome> {
+    let Ok(pe) = pelite::PeFile::from_bytes(bytes) else { return Ok(InspectOutcome::Ignored) };
     if pe.section_headers().as_slice().len() > 96
         || pe
             .section_headers()
@@ -366,16 +390,16 @@ fn inspect_image(bytes: &[u8]) -> Result<Option<Capabilities>> {
             .sum::<u64>()
             > bytes.len() as u64 * 2
     {
-        return Ok(None);
+        return Ok(InspectOutcome::Ignored);
     }
-    let Ok(resources) = pe.resources() else { return Ok(None) };
-    let Ok(version) = resources.version_info() else { return Ok(None) };
+    let Ok(resources) = pe.resources() else { return Ok(InspectOutcome::Ignored) };
+    let Ok(version) = resources.version_info() else { return Ok(InspectOutcome::Ignored) };
     if !version
         .translation()
         .iter()
         .any(|&lang| version.value(lang, "InternalName").as_deref() == Some("Ethornell"))
     {
-        return Ok(None);
+        return Ok(InspectOutcome::Ignored);
     }
     let fixed = version.fixed().map(|fixed| {
         let v = fixed.dwFileVersion;
@@ -392,10 +416,10 @@ fn inspect_image(bytes: &[u8]) -> Result<Option<Capabilities>> {
         }
     }
     let declared = declared.unwrap_or(NativeVersion::read(fixed, None)?);
-    inspect_layout(pe, declared).map(Some)
+    inspect_layout(pe, declared)
 }
 
-fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Capabilities> {
+fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<InspectOutcome> {
     let (base, width) = match pe.optional_header() {
         pelite::Wrap::T32(h) => (u64::from(h.ImageBase), 4),
         pelite::Wrap::T64(h) => (h.ImageBase, 8),
@@ -412,6 +436,12 @@ fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Capa
     // Later compatibility-declaring builds still require that dispatcher.
     let tables: Vec<_> = tables.into_iter().filter(|t|
         version.compatibility.is_none() || exe.code(t[0x81]).is_some()).collect();
+    if tables.is_empty() {
+        return Ok(InspectOutcome::MissingDispatchLayout {
+            version,
+            error: unsupported("unrecognized BP pointer layout"),
+        });
+    }
     let mut tags = tables.iter().filter_map(|table| {
         let code = exe.code(table[4])?;
         let code = &code[..code.len().min(40)];
@@ -451,7 +481,7 @@ fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Capa
     if fused_bp && !modern_tags {
         return Err(unsupported("fused dispatch conflicts with BP pointer layout"));
     }
-    Ok(Capabilities {
+    Ok(InspectOutcome::Detected(Capabilities {
         version,
         regions: exe.regions(),
         sound: bound,
@@ -460,19 +490,23 @@ fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Capa
         fused_bp,
         legacy_graph_extensions: exe.legacy_graph_extensions(),
         legacy_utf8_strings: exe.legacy_utf8_strings(),
-    })
+    }))
 }
 
 // The 32-bit launcher in Triple Pairing 1.687 embeds the complete x64
 // Ethornell PE at file offset 0x48000. Inspect it as data, never load it.
 // Require the same version-resource identity and verified dispatch shapes
 // as a standalone engine; an arbitrary MZ sequence is not a native profile.
-fn inspect(bytes: &[u8]) -> Result<Option<Capabilities>> {
+fn inspect_outcome(bytes: &[u8]) -> Result<InspectOutcome> {
     // A launcher may carry Ethornell's version resource but no VM. Give its
     // bounded embedded runtime a chance before reporting the outer error.
-    let (mut detected, outer_error) = match inspect_image(bytes) {
-        Ok(caps) => (caps, None),
-        Err(error) => (None, Some(error)),
+    let (mut detected, outer_missing, outer_error) = match inspect_image(bytes) {
+        Ok(InspectOutcome::Ignored) => (None, None, None),
+        Ok(InspectOutcome::Detected(caps)) => (Some(caps), None, None),
+        Ok(InspectOutcome::MissingDispatchLayout { version, error }) => {
+            (None, Some((version, error)), None)
+        }
+        Err(error) => (None, None, Some(error)),
     };
     let mut candidates = 0;
     for (offset, magic) in bytes.windows(2).enumerate().skip(1) {
@@ -482,12 +516,74 @@ fn inspect(bytes: &[u8]) -> Result<Option<Capabilities>> {
         if nested.get(pe_offset as usize..).and_then(|s| s.get(..4)) != Some(b"PE\0\0") { continue; }
         candidates += 1;
         if candidates > 8 { return Err(unsupported("too many embedded PE candidates")); }
-        let Some(caps) = inspect_image(nested)? else { continue };
+        let caps = match inspect_image(nested)? {
+            InspectOutcome::Ignored => continue,
+            InspectOutcome::Detected(caps) => caps,
+            InspectOutcome::MissingDispatchLayout { error, .. } => return Err(error),
+        };
         if detected.is_some_and(|old| old != caps) { return Err(unsupported("conflicting embedded runtime profiles")); }
         detected = Some(caps);
     }
-    if detected.is_none() && let Some(error) = outer_error { return Err(error); }
-    Ok(detected)
+    if let Some(caps) = detected {
+        return Ok(InspectOutcome::Detected(caps));
+    }
+    if let Some(error) = outer_error {
+        return Err(error);
+    }
+    if let Some((version, error)) = outer_missing {
+        return Ok(InspectOutcome::MissingDispatchLayout { version, error });
+    }
+    Ok(InspectOutcome::Ignored)
+}
+
+#[cfg(test)]
+fn inspect(bytes: &[u8]) -> Result<Option<Capabilities>> {
+    match inspect_outcome(bytes)? {
+        InspectOutcome::Ignored => Ok(None),
+        InspectOutcome::Detected(caps) => Ok(Some(caps)),
+        InspectOutcome::MissingDispatchLayout { error, .. } => Err(error),
+    }
+}
+
+fn resolve_capabilities<I, F>(names: I, mut inspect_name: F) -> Result<Option<Capabilities>>
+where
+    I: IntoIterator<Item = String>,
+    F: FnMut(&str) -> Result<InspectOutcome>,
+{
+    let mut detected = None;
+    let mut deferred_missing: Vec<(String, NativeVersion, EthornellError)> = Vec::new();
+    for name in names {
+        match inspect_name(&name)? {
+            InspectOutcome::Ignored => continue,
+            InspectOutcome::Detected(caps) => {
+                if detected.is_some_and(|previous| previous != caps) {
+                    return Err(unsupported("conflicting native executable configurations"));
+                }
+                detected = Some(caps);
+            }
+            InspectOutcome::MissingDispatchLayout { version, error } => {
+                deferred_missing.push((name, version, error));
+            }
+        }
+    }
+    if let Some(caps) = detected {
+        for (name, version, error) in deferred_missing {
+            if !versions_compatible(caps.version, version) {
+                return Err(unsupported("conflicting native executable configurations"));
+            }
+            tracing::warn!(
+                executable = %name,
+                ?version,
+                %error,
+                "Ethornell executable has no unpacked BP dispatch table (packed wrapper or launcher); deferring to sibling runtime executable"
+            );
+        }
+        return Ok(Some(caps));
+    }
+    if let Some((_, _, error)) = deferred_missing.into_iter().next() {
+        return Err(error);
+    }
+    Ok(None)
 }
 
 pub(super) fn apply(manager: &ResourceManager, profile: &mut NativeRuntimeProfile) -> Result<()> {
@@ -514,15 +610,14 @@ pub(super) fn apply(manager: &ResourceManager, profile: &mut NativeRuntimeProfil
             || name == "bgiforinstalling.exe")
     });
     names.sort();
-    let mut detected = None;
     let mut remaining = 64 * 1024 * 1024u64;
-    for name in names {
+    let detected = resolve_capabilities(names, |name| {
         let bytes = if let Some(policy) = &policy {
             policy
                 .read_resource(&format!("bgi-resource/{name}"), remaining)
                 .ok()
         } else {
-            let path = manager.archives().root.join(&name);
+            let path = manager.archives().root.join(name);
             use std::io::Read;
             std::fs::File::open(path).ok().and_then(|file| {
                 if !file
@@ -537,16 +632,12 @@ pub(super) fn apply(manager: &ResourceManager, profile: &mut NativeRuntimeProfil
                 (bytes.len() as u64 <= remaining).then_some(bytes)
             })
         };
-        let Some(bytes) = bytes else { continue };
-        remaining = remaining.saturating_sub(bytes.len() as u64);
-        let Some(caps) = inspect(&bytes)? else {
-            continue;
+        let Some(bytes) = bytes else {
+            return Ok(InspectOutcome::Ignored);
         };
-        if detected.is_some_and(|previous| previous != caps) {
-            return Err(unsupported("conflicting native executable configurations"));
-        }
-        detected = Some(caps);
-    }
+        remaining = remaining.saturating_sub(bytes.len() as u64);
+        inspect_outcome(&bytes)
+    })?;
     let Some(caps) = detected else {
         tracing::warn!(
             abi = ?profile.abi,
@@ -591,6 +682,122 @@ mod tests {
     fn rejects_non_pe_and_truncated_executables() {
         assert!(inspect(b"MZ").unwrap().is_none());
         assert!(inspect(&[0; 1024]).unwrap().is_none());
+    }
+
+    #[test]
+    fn packed_or_launcher_companion_defers_to_unpacked_runtime_only_when_present() {
+        let v169 = NativeVersion {
+            engine: Some([1, 69, 0, 0]),
+            compatibility: None,
+        };
+        let v1687 = NativeVersion {
+            engine: Some([1, 687, 0, 0]),
+            compatibility: Some([1, 72]),
+        };
+        let caps_169 = Capabilities {
+            version: v169,
+            regions: None,
+            sound: None,
+            display_modes: None,
+            modern_tags: false,
+            fused_bp: false,
+            legacy_graph_extensions: false,
+            legacy_utf8_strings: false,
+        };
+        let caps_modern = Capabilities {
+            version: v1687,
+            modern_tags: true,
+            fused_bp: true,
+            ..caps_169
+        };
+
+        // Unpacked runtime before packed companion with matching version
+        let resolved = resolve_capabilities(
+            ["BGI.exe".to_string(), "KIRA.exe".to_string()],
+            |name| match name {
+                "BGI.exe" => Ok(InspectOutcome::Detected(caps_169)),
+                "KIRA.exe" => Ok(InspectOutcome::MissingDispatchLayout {
+                    version: v169,
+                    error: unsupported("unrecognized BP pointer layout"),
+                }),
+                _ => Ok(InspectOutcome::Ignored),
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved, Some(caps_169));
+
+        // Packed companion (or versionless launcher) before unpacked runtime
+        let resolved = resolve_capabilities(
+            [
+                "A_Packed.exe".to_string(),
+                "Launcher.exe".to_string(),
+                "BGI.exe".to_string(),
+            ],
+            |name| match name {
+                "A_Packed.exe" => Ok(InspectOutcome::MissingDispatchLayout {
+                    version: v169,
+                    error: unsupported("unrecognized BP pointer layout"),
+                }),
+                "Launcher.exe" => Ok(InspectOutcome::MissingDispatchLayout {
+                    version: NativeVersion::default(),
+                    error: unsupported("unrecognized BP pointer layout"),
+                }),
+                "BGI.exe" => Ok(InspectOutcome::Detected(caps_169)),
+                _ => Ok(InspectOutcome::Ignored),
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved, Some(caps_169));
+
+        // Packed/no-dispatch executable alone must still error (no legacy fallback)
+        assert!(
+            resolve_capabilities(["KIRA.exe".to_string()], |_| {
+                Ok(InspectOutcome::MissingDispatchLayout {
+                    version: v169,
+                    error: unsupported("unrecognized BP pointer layout"),
+                })
+            })
+            .is_err()
+        );
+
+        // A companion without a dispatch table that declares a conflicting version must error
+        assert!(
+            resolve_capabilities(
+                ["BGI.exe".to_string(), "Other.exe".to_string()],
+                |name| match name {
+                    "BGI.exe" => Ok(InspectOutcome::Detected(caps_169)),
+                    _ => Ok(InspectOutcome::MissingDispatchLayout {
+                        version: v1687,
+                        error: unsupported("unrecognized BP pointer layout"),
+                    }),
+                },
+            )
+            .is_err()
+        );
+
+        // Hard errors (e.g. malformed declaration) must not be masked by a sibling runtime
+        assert!(
+            resolve_capabilities(
+                ["BGI.exe".to_string(), "Bad.exe".to_string()],
+                |name| match name {
+                    "BGI.exe" => Ok(InspectOutcome::Detected(caps_169)),
+                    _ => Err(unsupported("unrecognized Compatibility 1.73")),
+                },
+            )
+            .is_err()
+        );
+
+        // Two distinct unpacked runtimes must still conflict
+        assert!(
+            resolve_capabilities(
+                ["BGI.exe".to_string(), "Modern.exe".to_string()],
+                |name| match name {
+                    "BGI.exe" => Ok(InspectOutcome::Detected(caps_169)),
+                    _ => Ok(InspectOutcome::Detected(caps_modern)),
+                },
+            )
+            .is_err()
+        );
     }
 
     #[test]
