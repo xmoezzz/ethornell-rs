@@ -3265,7 +3265,9 @@ impl RuntimeTraceApi {
         let Some(entry) = find_runtime_resource(&self.manager, archive_name, resource_name) else {
             return false;
         };
-        if let Some(target_id) = target_id.filter(|_| self.graph_bitmap_unblend_color == 0) {
+        if cfg!(target_os = "vita")
+            && let Some(target_id) = target_id.filter(|_| self.graph_bitmap_unblend_color == 0)
+        {
             if let Ok((prefix, total_len)) = self.manager.read_by_entry_decoded_prefix(&entry, 32) {
                 if let Some(header) = ethornell_image::probe_raw_bgi_header(&prefix, total_len) {
                     self.graph_image_formats
