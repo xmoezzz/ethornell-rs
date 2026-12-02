@@ -8,7 +8,6 @@
     <string name="import_failed">Import failed</string>
     <string name="encoding_sjis">Text: Shift-JIS (Japanese)</string>
     <string name="encoding_gbk">Text: GBK (Chinese translation)</string>
-    <string name="encoding_utf8">Text: UTF-8</string>
     <string name="delete">Delete</string>
     <string name="delete_confirm">Delete %1$s and its files? Saves are kept.</string>
     <string name="engine_error">The game stopped</string>

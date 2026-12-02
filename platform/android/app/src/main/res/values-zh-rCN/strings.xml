@@ -7,7 +7,6 @@
     <string name="import_failed">导入失败</string>
     <string name="encoding_sjis">文本：Shift-JIS（日文）</string>
     <string name="encoding_gbk">文本：GBK（中文汉化）</string>
-    <string name="encoding_utf8">文本：UTF-8</string>
     <string name="delete">删除</string>
     <string name="delete_confirm">删除 %1$s 及其文件？存档会保留。</string>
     <string name="engine_error">游戏已停止</string>

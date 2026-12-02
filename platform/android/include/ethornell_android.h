@@ -12,7 +12,7 @@ typedef struct { const uint8_t *ptr; uint32_t len; uint32_t reserved; } Ethornel
 typedef struct {
     uint32_t struct_size, abi_version;
     EthornellStringV1 resource_root, user_root, font_path;
-    uint32_t text_encoding; /* 0=CP932/SJIS, 1=CP936/GBK, 2=UTF-8 */
+    uint32_t text_encoding; /* 0=CP932/SJIS, 1=CP936/GBK */
     uint32_t font_face_index; /* TTC index; applies to CPU and GPU */
     uint32_t backend; /* 0=Vulkan then GLES, 1=Vulkan only, 2=GLES only */
     uint32_t flags; /* bit0 strict native calls; bit1 trace; bit2 explicit silent mode */

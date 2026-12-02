@@ -69,10 +69,7 @@ public final class LauncherActivity extends Activity {
     }
 
     private void options(String game) {
-        String[] encodings = new String[3];
-        encodings[GameLibrary.ENCODING_SHIFT_JIS] = getString(R.string.encoding_sjis);
-        encodings[GameLibrary.ENCODING_GBK] = getString(R.string.encoding_gbk);
-        encodings[GameLibrary.ENCODING_UTF8] = getString(R.string.encoding_utf8);
+        String[] encodings = {getString(R.string.encoding_sjis), getString(R.string.encoding_gbk)};
         new AlertDialog.Builder(this)
                 .setTitle(game)
                 .setSingleChoiceItems(encodings, library.textEncoding(game), (dialog, which) -> {

@@ -8624,17 +8624,6 @@ impl Vm {
         if self.native_utf8_enabled() {
             if let Ok(text)=std::str::from_utf8(&bytes) {return Ok(text.to_owned());}
         }
-        // The Harem Kingdom translation uses the Japanese BP framework.
-        // A valid UTF-8 display string keeps priority; a legacy BP string
-        // that cannot be UTF-8 still uses the original Shift-JIS decoding.
-        let encoding = if encoding == encoding_rs::UTF_8
-            && self.native_abi_profile == NativeAbiProfile::HaremKingdom
-            && std::str::from_utf8(&bytes).is_err()
-        {
-            encoding_rs::SHIFT_JIS
-        } else {
-            encoding
-        };
         let bytes = if encoding == encoding_rs::SHIFT_JIS {
             engine_shift_jis_bytes(&bytes)
         } else {
@@ -12199,45 +12188,29 @@ impl Vm {
             // string fit (usdtwnd's save-slot excerpt loop); the lone lead
             // byte is not damage and must not send a valid pointer into the
             // descriptor fallback.
-            let text_pointer = match original {
-                Value::Ptr(ptr) if ptr != 0 => Some(ptr),
-                Value::Int(ptr) if ptr != 0 => Some(ptr as u32),
-                _ => None,
-            };
-            let text = if text_slot && encoding != encoding_rs::SHIFT_JIS
-                && let Some(ptr) = text_pointer
-                && let Some(Value::Str(shadow)) = self.mem_values.get(&self.value_key(ptr))
-                && let Ok(bytes) = self.read_c_string_bytes(ptr)
-                && encoding_rs::SHIFT_JIS.decode(&bytes).0 == shadow.as_str()
-            {
-                // BCS preprocessing caches its Shift-JIS decoding even for
-                // translations. Decode the original bytes for display.
-                self.read_c_string_with_encoding(ptr, encoding)?
-            } else {
-                match original {
-                    Value::Ptr(ptr) if ptr != 0 && self.shadow_string_at(ptr).is_some() => {
-                        self.shadow_string_at(ptr).unwrap_or_default()
-                    }
-                    Value::Ptr(ptr) if ptr != 0 && text_slot => {
-                        self.value_as_string_with_encoding(original.clone(), encoding)?
-                    }
-                    Value::Int(ptr) if ptr != 0 && text_slot => {
-                        // Pointer arithmetic and indirect DWORD loads do not
-                        // retain Value::Ptr. Native text slots still hold char*,
-                        // including control-only strings; never scan neighbours.
-                        self.value_as_string_with_encoding(original.clone(), encoding)?
-                    }
-                    Value::Ptr(ptr) if ptr != 0 => {
-                        let direct = self.value_as_string_with_encoding(original.clone(), encoding)?;
-                        let trimmed = direct.trim_matches('\0').trim_end_matches('\u{fffd}');
-                        if trimmed.is_empty() || is_plausible_text_payload(trimmed) {
-                            trimmed.to_string()
-                        } else {
-                            self.value_as_text_descriptor_string(original.clone(), encoding)?
-                        }
-                    }
-                    _ => self.value_as_text_descriptor_string(original.clone(), encoding)?,
+            let text = match original {
+                Value::Ptr(ptr) if ptr != 0 && self.shadow_string_at(ptr).is_some() => {
+                    self.shadow_string_at(ptr).unwrap_or_default()
                 }
+                Value::Ptr(ptr) if ptr != 0 && text_slot => {
+                    self.value_as_string_with_encoding(original.clone(), encoding)?
+                }
+                Value::Int(ptr) if ptr != 0 && text_slot => {
+                    // Pointer arithmetic and indirect DWORD loads do not
+                    // retain Value::Ptr. Native text slots still hold char*,
+                    // including control-only strings; never scan neighbours.
+                    self.value_as_string_with_encoding(original.clone(), encoding)?
+                }
+                Value::Ptr(ptr) if ptr != 0 => {
+                    let direct = self.value_as_string_with_encoding(original.clone(), encoding)?;
+                    let trimmed = direct.trim_matches('\0').trim_end_matches('\u{fffd}');
+                    if trimmed.is_empty() || is_plausible_text_payload(trimmed) {
+                        trimmed.to_string()
+                    } else {
+                        self.value_as_text_descriptor_string(original.clone(), encoding)?
+                    }
+                }
+                _ => self.value_as_text_descriptor_string(original.clone(), encoding)?,
             };
             if std::env::var_os("TRACE_RESOURCE_ARGS").is_some() {
                 let ptr = match original {
@@ -17365,55 +17338,6 @@ mod tests {
 
             assert_eq!(vm.stack[index], Value::Str(expected.into()));
             assert_eq!(&vm.memory[start..start + bytes.len()], bytes);
-        }
-    }
-
-    #[test]
-    fn graph_text_uses_selected_encoding_for_bcs_shadows() {
-        let mut vm = Vm::new();
-        let text = "你好，世界！";
-        for encoding in [encoding_rs::GBK, encoding_rs::UTF_8] {
-            vm.set_graph_text_encoding(encoding);
-            let mut bcs = b"BurikoCompiledScriptVer1.00\0".to_vec();
-            for word in [12u32, 0, 0, 3, 16, 0x140, 0x1b] {
-                bcs.extend_from_slice(&word.to_le_bytes());
-            }
-            bcs.extend_from_slice(&encoding.encode(text).0);
-            bcs.push(0);
-            let base = 0x3000;
-            vm.memory[base..base + bcs.len()].copy_from_slice(&bcs);
-            vm.scenario_loaded_file_preprocess("scene", base as u32, &bcs).unwrap();
-            let pointer = (base + 0x38) as u32;
-            let stale = vm.mem_values.get(&vm.value_key(pointer)).unwrap();
-            assert_ne!(*stale, Value::Str(text.into()));
-            for operand in [Value::Ptr(pointer), Value::Int(pointer as i32)] {
-                vm.stack = vec![operand];
-                vm.normalize_graph_string_args(0x92, 0x1f).unwrap();
-                assert_eq!(vm.stack, [Value::Str(text.into())]);
-            }
-            let authored = "已解码";
-            vm.mem_values.insert(vm.value_key(pointer), Value::Str(authored.into()));
-            vm.stack = vec![Value::Ptr(pointer)];
-            vm.normalize_graph_string_args(0x92, 0x1f).unwrap();
-            assert_eq!(vm.stack, [Value::Str(authored.into())]);
-        }
-    }
-
-    #[test]
-    fn harem_utf8_display_accepts_legacy_japanese_and_utf8_dialogue() {
-        let mut vm = Vm::new();
-        vm.set_native_abi_profile(super::NativeAbiProfile::HaremKingdom);
-        vm.set_graph_text_encoding(encoding_rs::UTF_8);
-        let ptr = 0x3000;
-        let japanese = "日本語";
-        let chinese = "你好，世界！";
-        for (text, encoding) in [(japanese, encoding_rs::SHIFT_JIS), (chinese, encoding_rs::UTF_8)] {
-            let bytes = encoding.encode(text).0;
-            vm.memory[ptr..ptr + bytes.len()].copy_from_slice(&bytes);
-            vm.memory[ptr + bytes.len()] = 0;
-            vm.stack = vec![Value::Ptr(ptr as u32)];
-            vm.normalize_graph_string_args(0x92, 0x1f).unwrap();
-            assert_eq!(vm.stack, [Value::Str(text.into())]);
         }
     }
 
