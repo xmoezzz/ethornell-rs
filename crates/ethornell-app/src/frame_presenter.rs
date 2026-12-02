@@ -165,14 +165,17 @@ fn prepare_scene_frame(
         }
     }
     check_frame_budget(command_count, texture_bytes, text_bytes.saturating_mul(2))?;
-    // Immediately evict textures whose backing graph image was deleted or that
-    // have been unused past the grace window; retain recently used textures
-    // within the texture budget so flashing/cycling sprites avoid GPU thrashing.
+    // Console backends have finite texture slots that can fill before the
+    // byte budget is reached. Free unused slots before uploading this scene.
+    // The desktop grace window avoids reuploading sprites that flicker.
+    let retain_idle_textures =
+        !cfg!(any(feature = "console", target_os = "horizon", target_os = "vita"));
     let obsolete = textures
         .iter()
         .filter(|(k, cached)| {
             !used.contains(k.as_str())
-                && (!api.graph_images.contains_key(k.as_str())
+                && (!retain_idle_textures
+                    || !api.graph_images.contains_key(k.as_str())
                     || frame_counter.saturating_sub(cached.last_used_frame)
                         > TEXTURE_CACHE_GRACE_FRAMES)
         })
@@ -721,5 +724,88 @@ mod tests {
         assert_eq!(color[3], 0.4);
         assert_eq!(*clip, Some([10.0, 20.0, 200.0, 100.0]));
         assert_eq!((*z, *size), (402, 8.0));
+    }
+}
+
+#[cfg(all(test, feature = "console"))]
+mod native_texture_cache_tests {
+    use super::*;
+    use ethornell_render::{FontProvider, NativeDraw, NativeGpu};
+    use std::cell::Cell;
+
+    const SWITCH_TEXTURE_SLOTS: u64 = 4096;
+    thread_local! {
+        static LIVE: Cell<u64> = const { Cell::new(0) };
+        static NEXT: Cell<u64> = const { Cell::new(1) };
+    }
+
+    unsafe extern "C" fn create(_: u32, _: u32, _: *const u8) -> u64 {
+        if LIVE.get() >= SWITCH_TEXTURE_SLOTS {
+            return 0;
+        }
+        LIVE.set(LIVE.get() + 1);
+        let current = NEXT.get();
+        NEXT.set(current + 1);
+        current
+    }
+
+    unsafe extern "C" fn update(_: u64, _: u32, _: u32, _: *const u8) -> i32 {
+        0
+    }
+    unsafe extern "C" fn destroy(_: u64) {
+        LIVE.set(LIVE.get() - 1);
+    }
+    unsafe extern "C" fn begin(_: *const f32) -> i32 {
+        0
+    }
+    unsafe extern "C" fn draw(_: *const NativeDraw) -> i32 {
+        0
+    }
+    unsafe extern "C" fn end() -> i32 {
+        0
+    }
+
+    #[test]
+    fn reclaims_idle_native_textures_before_upload_when_backend_is_full() {
+        let manager = ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = RuntimeTraceApi::new(manager);
+        let font = FontProvider::load_system_cjk_font().unwrap();
+        let backend = NativeGpu {
+            create,
+            update,
+            destroy,
+            begin,
+            draw,
+            end,
+        };
+        let mut renderer = Renderer::new_native(1, 1, font, backend).unwrap();
+        let mut textures = BTreeMap::new();
+        let image = DecodedImage {
+            width: 1,
+            height: 1,
+            rgba: vec![16, 32, 64, 255],
+        };
+
+        for id in 0..SWITCH_TEXTURE_SLOTS {
+            let key = format!("verify:old:{id}");
+            textures.insert(
+                key.clone(),
+                CachedGraphTexture {
+                    handle: renderer.insert_rgba(&image).unwrap(),
+                    revision: api.graph_image_revision(&key),
+                    last_used_frame: 1,
+                    bytes: 4,
+                },
+            );
+            api.store_graph_image(key, image.clone());
+        }
+
+        api.store_graph_image("verify:new".into(), image);
+        api.install_native_map_filter_layer(42, "verify:new".into(), 1, 1);
+        assert_eq!(api.graph_output_draw_items().len(), 1);
+        let commands = prepare_scene_frame(&mut renderer, &api, &mut textures, 2).unwrap();
+        assert!(!commands.is_empty());
+        assert!(textures.contains_key("verify:new"));
+        assert_eq!(LIVE.get(), 1);
     }
 }

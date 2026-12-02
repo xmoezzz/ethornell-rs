@@ -15,6 +15,7 @@ pub(crate) struct EffectorCacheKey {
     object: i32,
     mode: i32,
     vector_maps: [i32; 2],
+    vector_revision: Option<u64>,
     parameters: [i32; 9],
     alpha: i32,
     filter: Option<i32>,
@@ -268,6 +269,8 @@ impl RuntimeTraceApi {
             object,
             mode: state.mode,
             vector_maps: state.vector_maps,
+            // In-place map writes leave the bitmap binding's generation unchanged.
+            vector_revision: matches!(state.mode, 0 | 2).then_some(self.effects.vector_revision),
             parameters: state.parameters,
             alpha: properties.transparency_parameter(),
             filter: properties.properties.get(&255).map(|v| v.0),
@@ -810,6 +813,43 @@ mod tests {
         ] { assert_eq!(channel(&modern_gradient_blur(&source, 1, mode)), expected, "mode {mode}"); }
         assert_eq!(modern_gradient_blur(&source, 0, 5), source);
         assert_eq!(modern_gradient_blur(&source, 256, 5), modern_gradient_blur(&source, 255, 5));
+    }
+
+    #[test]
+    fn in_place_vector_map_updates_invalidate_effector_cache() {
+        let manager = ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = RuntimeTraceApi::new(manager);
+        api.screen_width = 4;
+        api.screen_height = 2;
+        let call = |api: &mut RuntimeTraceApi, id, args: &[i32]| {
+            GraphApi::call_graph(
+                api,
+                &mut NativeCallFrame::new(
+                    NativeOpcode { group: 0x91, id },
+                    args.iter().copied().map(Value::Int).collect(),
+                ),
+            )
+            .unwrap()
+        };
+        api.store_runtime_bitmap(
+            11,
+            DecodedImage {
+                width: 4,
+                height: 2,
+                rgba: vec![0; 32],
+            },
+            6,
+        );
+        api.effects.create_vector_map(11, 4, 2);
+        api.effects
+            .configure_compact_wave_table(&[2, 1, 0, 1, 0].map(Value::Int));
+        let effector = call(&mut api, 0x60, &[]).as_i32();
+        call(&mut api, 0x67, &[effector, 11, 1, 0, 0, 1]);
+        let original = api.effector_cache_key(effector).unwrap();
+        let revision = api.effects.vector_revision;
+        assert!(api.effects.generate_axis_vector_map(11, 1));
+        assert_ne!(api.effects.vector_revision, revision);
+        assert_ne!(api.effector_cache_key(effector).unwrap(), original);
     }
 
     #[test]

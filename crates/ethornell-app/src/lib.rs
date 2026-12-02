@@ -9006,7 +9006,7 @@ impl RuntimeTraceApi {
         // priority 258 between its mode-5 frame (257) and quill (259), and
         // mtnmngrsf reconfigures it as mode 5 once the threshold motion ends.
         // Leaving mode 3 behind BackF hid the whole reveal.
-        let Some(backf_index) = raw.iter().rposition(|item| {
+        let Some(background_index) = raw.iter().rposition(|item| {
             item.owner_object.is_some_and(|owner| {
                 matches!(
                     self.display_tree.kind(owner),
@@ -9022,7 +9022,7 @@ impl RuntimeTraceApi {
         // lower-priority sprites in front of an active BackF transition would
         // reveal the new scene before overlays/letterbox bars finish loading
         // and bypass the fade.
-        let backf_is_active_transition = raw[backf_index].owner_object.is_some_and(|owner| {
+        let backf_is_active_transition = raw[background_index].owner_object.is_some_and(|owner| {
             self.display_tree.kind(owner) == Some(NativeDisplayKind::BackF)
                 && self
                     .graph_object_properties
@@ -9049,13 +9049,15 @@ impl RuntimeTraceApi {
         if backf_is_active_transition {
             return raw;
         }
-        let backf_z = raw[backf_index].z;
+        let background_z = raw[background_index].z;
         let mut foreground_projected = Vec::new();
         let mut output = Vec::with_capacity(raw.len());
-        let mut output_backf_index = None;
+        let mut output_background_index = None;
+        // Destination-reading effects depend on the layers before them.
+        // Keep those effects in their original priority order.
         for (index, item) in raw.into_iter().enumerate() {
-            let projected_sprite_before_backf = index < backf_index
-                && item.z < backf_z
+            let projected_sprite_behind_background = index < background_index
+                && item.z < background_z
                 && item.owner_object.is_some_and(|owner| {
                     self.graph_object_properties
                         .get(&owner)
@@ -9063,21 +9065,17 @@ impl RuntimeTraceApi {
                             properties.named_properties.get("target-object-mode")
                         })
                         .is_some_and(|mode| matches!(*mode, 3 | 5 | 6))
-                        || matches!(
-                            self.display_tree.kind(owner),
-                            Some(NativeDisplayKind::Effector | NativeDisplayKind::Filter)
-                        )
                 });
-            if projected_sprite_before_backf {
+            if projected_sprite_behind_background {
                 foreground_projected.push(item);
                 continue;
             }
-            if index == backf_index {
-                output_backf_index = Some(output.len());
+            if index == background_index {
+                output_background_index = Some(output.len());
             }
             output.push(item);
         }
-        if let Some(index) = output_backf_index {
+        if let Some(index) = output_background_index {
             output.splice(index + 1..index + 1, foreground_projected);
         } else {
             output.extend(foreground_projected);
@@ -11412,6 +11410,7 @@ mod input_tests {
         assert_eq!(SysApi::query_input_event_bits(&mut api, 1808), 0);
     }
 
+    #[cfg(feature = "desktop-window")]
     #[test]
     fn keys_reach_the_scripts_as_windows_virtual_keys() {
         use winit::keyboard::KeyCode;

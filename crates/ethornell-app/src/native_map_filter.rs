@@ -443,25 +443,7 @@ impl RuntimeTraceApi {
             return;
         }
         self.native_filter_cache = None;
-        let raw_base_items = &items[..first_effect];
-        // A full-screen opaque item overwrites every pixel below it, so items
-        // underneath cannot affect the filter base frame or invalidate its cache.
-        let base_start = raw_base_items
-            .iter()
-            .rposition(|item| {
-                item.opacity >= 1.0
-                    && (item.blend_mode == 128 || item.ignore_source_alpha)
-                    && item.rotation_degrees == 0.0
-                    && item.destination_quad.is_none()
-                    && item.clip.is_none()
-                    && item.x <= 0.0
-                    && item.y <= 0.0
-                    && item.x + item.width >= w as f32
-                    && item.y + item.height >= h as f32
-                    && self.graph_images.contains_key(&item.key)
-            })
-            .unwrap_or(0);
-        let base_items = &raw_base_items[base_start..];
+        let base_items = &items[..first_effect];
         let base_revisions = base_items
             .iter()
             .map(|item| self.graph_image_revision(&item.key))
@@ -717,6 +699,107 @@ mod tests {
         assert_eq!(
             &snapshot::compose_runtime_frame(&api, false).rgba[..4],
             &[0, 0, 255, 255]
+        );
+    }
+
+    #[test]
+    fn lower_priority_filters_stay_behind_backgrounds() {
+        let manager = ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = RuntimeTraceApi::new(manager);
+        api.screen_width = 1;
+        api.screen_height = 1;
+        for (background, kind) in [
+            (10, NativeDisplayKind::BackF),
+            (11, NativeDisplayKind::BackMl),
+        ] {
+            api.display_tree.register(background, kind);
+            api.store_graph_image(
+                "verify:opaque-bg".into(),
+                DecodedImage {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![0, 0, 0, 255],
+                },
+            );
+            api.install_native_map_filter_layer(background, "verify:opaque-bg".into(), 1, 1);
+            api.graph_layers.get_mut(&background).unwrap().z = 1152;
+            let filter = GraphApi::call_graph(
+                &mut api,
+                &mut NativeCallFrame::new(
+                    NativeOpcode {
+                        group: 0x90,
+                        id: 0x60,
+                    },
+                    Vec::new(),
+                ),
+            )
+            .unwrap()
+            .as_i32();
+            api.configure_native_filter(0x66, &[filter, 3, 0xffffff, -1, 0, 256, 200])
+                .unwrap();
+            let raw = api.graph_draw_items();
+            assert_eq!(
+                raw.iter().map(|item| item.owner_object).collect::<Vec<_>>(),
+                [Some(filter), Some(background)]
+            );
+            assert_eq!(
+                snapshot::compose_runtime_frame(&api, false).rgba,
+                [0, 0, 0, 255],
+                "{kind:?}"
+            );
+            api.graph_layers.remove(&background);
+            api.graph_layers.remove(&filter);
+        }
+    }
+
+    #[test]
+    fn filter_base_keeps_layers_below_additive_and_transparent_items() {
+        let manager = ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = RuntimeTraceApi::new(manager);
+        api.screen_width = 1;
+        api.screen_height = 1;
+        for (layer, key, pixel) in [
+            (10, "verify:under", [80, 0, 0, 255]),
+            (11, "verify:over", [0, 40, 0, 0]),
+        ] {
+            api.store_graph_image(
+                key.into(),
+                DecodedImage {
+                    width: 1,
+                    height: 1,
+                    rgba: pixel.to_vec(),
+                },
+            );
+            api.install_native_map_filter_layer(layer, key.into(), 1, 1);
+            api.graph_layers.get_mut(&layer).unwrap().z = layer;
+        }
+        let overlay = api.graph_object_properties.entry(11).or_default();
+        overlay.blend_mode = 2;
+        overlay.format_resource = Some(22);
+        api.bitmap_formats.insert(22, 1);
+        let filter = GraphApi::call_graph(
+            &mut api,
+            &mut NativeCallFrame::new(
+                NativeOpcode {
+                    group: 0x90,
+                    id: 0x60,
+                },
+                Vec::new(),
+            ),
+        )
+        .unwrap()
+        .as_i32();
+        api.configure_native_filter(0x66, &[filter, 0, 0, -1, 0, 0, 32])
+            .unwrap();
+        let additive = api.native_filter_base.as_ref().unwrap().frame.rgba.clone();
+        let overlay = api.graph_object_properties.get_mut(&11).unwrap();
+        overlay.blend_mode = 128;
+        overlay.format_resource = None;
+        api.refresh_native_filters();
+        let transparent = api.native_filter_base.as_ref().unwrap().frame.rgba.clone();
+        assert_eq!(
+            (additive, transparent),
+            (vec![80, 40, 0, 255], vec![80, 0, 0, 255])
         );
     }
 
