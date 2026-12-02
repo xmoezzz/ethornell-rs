@@ -744,9 +744,16 @@ fn ogg_end_position(data: &[u8]) -> Option<u64> {
     (granule != u64::MAX).then_some(granule)
 }
 
+/// Sounds longer than this are decoded while they play, not up front.
+/// On Vita (~256 MiB user RAM, single-threaded UI/audio submit), stream
+/// anything longer than ~1.5 s (65,536 frames / ~512 KiB PCM) so voice lines
+/// decode on the streaming thread instead of stalling the main thread.
+#[cfg(target_os = "vita")]
+const STREAMED_FRAMES: usize = 65_536;
+
 /// Sounds longer than this (~20 s at 48 kHz, 8 MB decoded) are decoded
 /// while they play, not up front.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "vita")))]
 const STREAMED_FRAMES: usize = 1 << 20;
 
 #[cfg(not(target_arch = "wasm32"))]
