@@ -8,6 +8,41 @@ const GRAPH90_CLASS_SPRITE: i32 = 1;
 const GRAPH90_CLASS_FILTER: i32 = 2;
 const GRAPH90_CLASS_MAP: i32 = 3;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BackfResourceSig {
+    key: String,
+    revision: u64,
+    rect_bits: [u32; 4],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BackfModeSig {
+    MaskedFormat1 {
+        mask: Option<BackfResourceSig>,
+        primary_x: i32,
+        primary_y: i32,
+        mask_parameter: i32,
+        transparency: i32,
+        extra_control: i32,
+    },
+    MaskedOtherFormat,
+    Sentinel {
+        sentinel: i32,
+        transparency: i32,
+    },
+    OpaqueView,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BackfPrimaryCache {
+    primary: BackfResourceSig,
+    primary_format: i32,
+    mode: BackfModeSig,
+    width: u32,
+    height: u32,
+    rgb_preserved: bool,
+}
+
 impl RuntimeTraceApi {
     fn graph90_source_args(stack: &mut Vec<ethornell_vm::Value>, count: usize) -> Vec<i32> {
         let mut values = pop_args(stack, count)
@@ -920,6 +955,20 @@ impl RuntimeTraceApi {
         }
     }
 
+    fn backf_resource_sig(&self, handle: i32) -> Option<BackfResourceSig> {
+        let (key, rect) = self.resource_image_region(handle)?;
+        Some(BackfResourceSig {
+            key: key.to_string(),
+            revision: self.graph_image_revision(key),
+            rect_bits: [
+                rect.x.to_bits(),
+                rect.y.to_bits(),
+                rect.width.to_bits(),
+                rect.height.to_bits(),
+            ],
+        })
+    }
+
     /// Rebuilds the renderer-facing BackF primary when the target takes a
     /// pixel path that cannot be represented by a single ordinary layer.
     /// The source resource itself is never modified: target generation checks
@@ -928,15 +977,31 @@ impl RuntimeTraceApi {
         &mut self,
         object: i32,
     ) -> std::result::Result<(), String> {
-        let Some(properties) = self.graph_object_properties.get(&object).cloned() else {
-            return Ok(());
-        };
-        let Some(background) = properties.background else {
-            return Ok(());
-        };
-        if background.class != NativeBackgroundClass::BackF {
+        if self.defer_backf_refresh {
+            if !self.deferred_backf_objects.contains(&object) {
+                self.deferred_backf_objects.push(object);
+            }
             return Ok(());
         }
+        let (background, transparency, extra_control) = {
+            let Some(properties) = self.graph_object_properties.get(&object) else {
+                return Ok(());
+            };
+            let Some(background) = properties.background else {
+                return Ok(());
+            };
+            if background.class != NativeBackgroundClass::BackF {
+                return Ok(());
+            }
+            let Some(backf) = background.backf else {
+                return Err("BackF object lost its subclass state".to_string());
+            };
+            (
+                background,
+                properties.transparency_parameter(),
+                Self::graph90_backf_mask_control_value(properties, backf),
+            )
+        };
         let Some(backf) = background.backf else {
             return Err("BackF object lost its subclass state".to_string());
         };
@@ -947,152 +1012,337 @@ impl RuntimeTraceApi {
             crate::native_background::NativeBackgroundPosition::BackFSource { x, y } => (x, y),
             _ => (0, 0),
         };
-        let Some(mut primary_image) = self.graph_bitmap_image(primary) else {
-            // CDspObjBackF configuration is allowed to precede renderer-side
-            // image materialization. Keep the native handle/generation state
-            // and simply defer the draw-facing refresh.
-            self.graph_layers.remove(&object);
-            if let Some(layers) = self.graph_object_layers.get_mut(&object) {
+        let primary_format = self.bitmap_formats.get(&primary).copied().unwrap_or(2);
+        let key = format!("runtime:backf:{object}:primary");
+        let primary_sig = self.backf_resource_sig(primary);
+
+        let clear_backf_layer = |this: &mut Self| {
+            this.backf_primary_cache.remove(&object);
+            this.graph_layers.remove(&object);
+            if let Some(layers) = this.graph_object_layers.get_mut(&object) {
                 layers.remove(&object);
             }
-            return Ok(());
         };
-        let primary_format = self.bitmap_formats.get(&primary).copied().unwrap_or(2);
-        let transparency = properties.transparency_parameter();
 
-        let runtime_image = if let Some((mask, _generation)) = backf.mask_resource_binding {
-            // sub_411B80/sub_411EA0 only execute the mask pixel loop for
-            // target bitmap format 1. A format-2 primary reaches the native
-            // routine but returns without modifying the destination. Preserve
-            // that no-op instead of applying the format-1 mask equation to an
-            // alpha-bearing source.
-            if primary_format != 1 {
-                for pixel in primary_image.rgba.as_chunks_mut::<4>().0 {
-                    pixel[3] = 0;
-                }
-                Some(primary_image)
-            } else {
-                let Some(mask_image) = self.graph_bitmap_image(mask) else {
-                    self.graph_layers.remove(&object);
-                    if let Some(layers) = self.graph_object_layers.get_mut(&object) {
-                        layers.remove(&object);
-                    }
-                    return Ok(());
-                };
-                let extra_control = Self::graph90_backf_mask_control_value(&properties, backf);
-                for y in 0..primary_image.height {
-                    for x in 0..primary_image.width {
-                        let destination_x = x as i32 - primary_x;
-                        let destination_y = y as i32 - primary_y;
-                        let pixel_index = ((y * primary_image.width + x) * 4) as usize;
-                        let weight = if destination_x >= 0
-                            && destination_y >= 0
-                            && destination_x < mask_image.width as i32
-                            && destination_y < mask_image.height as i32
-                        {
-                            let mask_index = ((destination_y as u32 * mask_image.width
-                                + destination_x as u32)
-                                * 4) as usize;
-                            backf_mask_weight(
-                                mask_image.rgba[mask_index + 3],
-                                backf.mask_parameter,
-                                transparency,
-                                extra_control,
-                            )
-                        } else {
-                            0
-                        };
-                        // wgpu exposes UNORM alpha in 0..255 while the target
-                        // compositor works in 0..256. Round to the closest UNORM
-                        // coverage; RGB remains the target primary source.
-                        primary_image.rgba[pixel_index + 3] =
-                            ((u32::from(weight) * 255 + 128) >> 8).min(255) as u8;
-                    }
-                }
-                Some(primary_image)
+        let sync_runtime_layer = |this: &mut Self, width: u32, height: u32, key: String| {
+            if let Some(layer) = this.graph_layers.get_mut(&object) {
+                layer.key = key;
+                layer.src_x = 0.0;
+                layer.src_y = 0.0;
+                layer.width = width as f32;
+                layer.height = height as f32;
             }
-        } else if let Some(NativeBackgroundSecondaryResource::Sentinel(sentinel)) =
-            background.secondary_resource_binding
-        {
-            // The C0/C1 equations below are recovered for target format 1.
-            // Format 2 dispatches to separate alpha-aware routines; keep the
-            // original bitmap there and let graph_draw_items retain the raw
-            // C0/C1 selector rather than applying the wrong format-1 formula.
-            if primary_format != 1 {
-                None
-            } else {
-                // Unmasked sentinel path: 0x7000 (and -1/0x7fff when alpha is
-                // non-zero) uses C0, i.e. source -> black. 0x7001 uses C1,
-                // source -> white. Format-1's fourth byte is not renderer
-                // coverage, so force the generated compatibility texture
-                // opaque after transforming RGB.
+        };
+
+        let runtime_result: Option<(DecodedImage, Option<BackfPrimaryCache>)> =
+            if let Some((mask, _generation)) = backf.mask_resource_binding {
+                if primary_format != 1 {
+                    let mode = BackfModeSig::MaskedOtherFormat;
+                    if let (Some(psig), Some(cached)) =
+                        (primary_sig.as_ref(), self.backf_primary_cache.get(&object))
+                        && cached.primary == *psig
+                        && cached.primary_format == primary_format
+                        && cached.mode == mode
+                        && self.graph_images.contains_key(&key)
+                    {
+                        let (w, h) = (cached.width, cached.height);
+                        sync_runtime_layer(self, w, h, key);
+                        return Ok(());
+                    }
+                    let existing = self.graph_images.remove(&key);
+                    let Some(primary_image) = self.graph_bitmap_pixels(primary) else {
+                        clear_backf_layer(self);
+                        return Ok(());
+                    };
+                    let mut out = match existing {
+                        Some(mut buf)
+                            if buf.width == primary_image.width
+                                && buf.height == primary_image.height
+                                && buf.rgba.len() == primary_image.rgba.len() =>
+                        {
+                            buf.rgba.copy_from_slice(&primary_image.rgba);
+                            buf
+                        }
+                        _ => primary_image.into_owned(),
+                    };
+                    for pixel in out.rgba.as_chunks_mut::<4>().0 {
+                        pixel[3] = 0;
+                    }
+                    let cache_entry = primary_sig.map(|psig| BackfPrimaryCache {
+                        primary: psig,
+                        primary_format,
+                        mode,
+                        width: out.width,
+                        height: out.height,
+                        rgb_preserved: false,
+                    });
+                    Some((out, cache_entry))
+                } else {
+                    let mask_sig = self.backf_resource_sig(mask);
+                    let mode = BackfModeSig::MaskedFormat1 {
+                        mask: mask_sig.clone(),
+                        primary_x,
+                        primary_y,
+                        mask_parameter: backf.mask_parameter,
+                        transparency,
+                        extra_control,
+                    };
+                    if let (Some(psig), Some(cached)) =
+                        (primary_sig.as_ref(), self.backf_primary_cache.get(&object))
+                        && cached.primary == *psig
+                        && cached.primary_format == primary_format
+                        && cached.mode == mode
+                        && mask_sig.is_some()
+                        && self.graph_images.contains_key(&key)
+                    {
+                        let (w, h) = (cached.width, cached.height);
+                        sync_runtime_layer(self, w, h, key);
+                        return Ok(());
+                    }
+                    let rgb_already_baked = match (
+                        primary_sig.as_ref(),
+                        self.backf_primary_cache.get(&object),
+                    ) {
+                        (Some(psig), Some(cached)) => {
+                            cached.rgb_preserved && cached.primary == *psig
+                        }
+                        _ => false,
+                    };
+                    let existing = self.graph_images.remove(&key);
+                    let reuse_rgb = rgb_already_baked
+                        && existing.as_ref().is_some_and(|buf| {
+                            self.resource_image_region(primary).is_some_and(|(_, r)| {
+                                buf.width == r.width as u32 && buf.height == r.height as u32
+                            })
+                        });
+                    let mut out = if reuse_rgb {
+                        existing.expect("checked above")
+                    } else {
+                        let Some(primary_image) = self.graph_bitmap_pixels(primary) else {
+                            clear_backf_layer(self);
+                            return Ok(());
+                        };
+                        match existing {
+                            Some(mut buf)
+                                if buf.width == primary_image.width
+                                    && buf.height == primary_image.height
+                                    && buf.rgba.len() == primary_image.rgba.len() =>
+                            {
+                                buf.rgba.copy_from_slice(&primary_image.rgba);
+                                buf
+                            }
+                            _ => primary_image.into_owned(),
+                        }
+                    };
+                    let Some(mask_image) = self.graph_bitmap_pixels(mask) else {
+                        clear_backf_layer(self);
+                        return Ok(());
+                    };
+                    let mut alpha_lut = [0u8; 256];
+                    for mask_byte in 0..256usize {
+                        let weight = backf_mask_weight(
+                            mask_byte as u8,
+                            backf.mask_parameter,
+                            transparency,
+                            extra_control,
+                        );
+                        alpha_lut[mask_byte] = ((u32::from(weight) * 255 + 128) >> 8).min(255) as u8;
+                    }
+                    let dst_w = out.width as usize;
+                    let dst_h = out.height as usize;
+                    let mask_w = mask_image.width as usize;
+                    let mask_h = mask_image.height as usize;
+                    if primary_x == 0 && primary_y == 0 && mask_w == dst_w && mask_h == dst_h {
+                        let dst_px = out.rgba.as_chunks_mut::<4>().0;
+                        let mask_px = mask_image.rgba.as_chunks::<4>().0;
+                        for (dst, m) in dst_px.iter_mut().zip(mask_px.iter()) {
+                            dst[3] = alpha_lut[usize::from(m[3])];
+                        }
+                    } else {
+                        let dst_px = out.rgba.as_chunks_mut::<4>().0;
+                        let mask_px = mask_image.rgba.as_chunks::<4>().0;
+                        let x_lo = primary_x.clamp(0, dst_w as i32) as usize;
+                        let x_hi = (primary_x.saturating_add(mask_w as i32))
+                            .clamp(x_lo as i32, dst_w as i32)
+                            as usize;
+                        let mask_x_start = (x_lo as i32 - primary_x) as usize;
+                        for y in 0..dst_h {
+                            let dst_row = &mut dst_px[y * dst_w..(y + 1) * dst_w];
+                            let dest_y = y as i32 - primary_y;
+                            if dest_y >= 0 && (dest_y as usize) < mask_h && x_lo < x_hi {
+                                for dst in &mut dst_row[..x_lo] {
+                                    dst[3] = 0;
+                                }
+                                let mask_row =
+                                    &mask_px[(dest_y as usize) * mask_w..(dest_y as usize + 1) * mask_w];
+                                let mask_slice =
+                                    &mask_row[mask_x_start..mask_x_start + (x_hi - x_lo)];
+                                for (dst, m) in dst_row[x_lo..x_hi].iter_mut().zip(mask_slice.iter())
+                                {
+                                    dst[3] = alpha_lut[usize::from(m[3])];
+                                }
+                                for dst in &mut dst_row[x_hi..] {
+                                    dst[3] = 0;
+                                }
+                            } else {
+                                for dst in dst_row {
+                                    dst[3] = 0;
+                                }
+                            }
+                        }
+                    }
+                    let cache_entry = primary_sig.map(|psig| BackfPrimaryCache {
+                        primary: psig,
+                        primary_format,
+                        mode,
+                        width: out.width,
+                        height: out.height,
+                        rgb_preserved: true,
+                    });
+                    Some((out, cache_entry))
+                }
+            } else if let Some(NativeBackgroundSecondaryResource::Sentinel(sentinel)) =
+                background.secondary_resource_binding
+            {
                 let toward_white = sentinel == 0x7001;
                 let needs_black_fade = matches!(sentinel, 0x7000) || transparency != 0;
-                if toward_white || needs_black_fade {
+                if primary_format != 1 || !(toward_white || needs_black_fade) {
+                    if self.graph_bitmap_pixels(primary).is_none() {
+                        clear_backf_layer(self);
+                        return Ok(());
+                    }
+                    None
+                } else {
+                    let mode = BackfModeSig::Sentinel {
+                        sentinel,
+                        transparency,
+                    };
+                    if let (Some(psig), Some(cached)) =
+                        (primary_sig.as_ref(), self.backf_primary_cache.get(&object))
+                        && cached.primary == *psig
+                        && cached.primary_format == primary_format
+                        && cached.mode == mode
+                        && self.graph_images.contains_key(&key)
+                    {
+                        let (w, h) = (cached.width, cached.height);
+                        sync_runtime_layer(self, w, h, key);
+                        return Ok(());
+                    }
+                    let existing = self.graph_images.remove(&key);
+                    let Some(primary_image) = self.graph_bitmap_pixels(primary) else {
+                        clear_backf_layer(self);
+                        return Ok(());
+                    };
                     let inverse = 256 - transparency;
-                    for pixel in primary_image.rgba.as_chunks_mut::<4>().0 {
-                        for channel in &mut pixel[..3] {
-                            let source = i32::from(*channel);
-                            let base = (source * inverse) >> 8;
-                            let bias = if toward_white {
-                                (255 * transparency) >> 8
-                            } else {
-                                0
-                            };
-                            *channel = (base + bias).clamp(0, 255) as u8;
+                    let bias = if toward_white {
+                        (255 * transparency) >> 8
+                    } else {
+                        0
+                    };
+                    let mut rgb_lut = [0u8; 256];
+                    for c in 0..256usize {
+                        rgb_lut[c] = ((((c as i32) * inverse) >> 8) + bias).clamp(0, 255) as u8;
+                    }
+                    let mut out = match existing {
+                        Some(buf)
+                            if buf.width == primary_image.width
+                                && buf.height == primary_image.height
+                                && buf.rgba.len() == primary_image.rgba.len() =>
+                        {
+                            buf
                         }
-                        pixel[3] = 0xff;
+                        _ => DecodedImage {
+                            width: primary_image.width,
+                            height: primary_image.height,
+                            rgba: vec![0; primary_image.rgba.len()],
+                        },
+                    };
+                    let dst_px = out.rgba.as_chunks_mut::<4>().0;
+                    let src_px = primary_image.rgba.as_chunks::<4>().0;
+                    for (dst, src) in dst_px.iter_mut().zip(src_px.iter()) {
+                        dst[0] = rgb_lut[usize::from(src[0])];
+                        dst[1] = rgb_lut[usize::from(src[1])];
+                        dst[2] = rgb_lut[usize::from(src[2])];
+                        dst[3] = 0xff;
                     }
-                    Some(primary_image)
-                } else {
-                    None
-                }
-            }
-        } else {
-            // Mixed format path: selector 1 with a format-1 primary still
-            // treats the fourth byte as XRGB payload, while the renderer's
-            // unrecovered-selector fallback uses source alpha. Give only that
-            // compatibility fallback an opaque BackF-local source view.
-            let secondary_format = match background.secondary_resource_binding {
-                Some(NativeBackgroundSecondaryResource::Bitmap { handle, .. }) => {
-                    self.bitmap_formats.get(&handle).copied().unwrap_or(2)
-                }
-                _ => 2,
-            };
-            if primary_format == 1 && secondary_format != 1 {
-                let needs_opaque_view = primary_image
-                    .rgba
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .any(|pixel| pixel[3] != 0xff);
-                if needs_opaque_view {
-                    for pixel in primary_image.rgba.as_chunks_mut::<4>().0 {
-                        pixel[3] = 0xff;
-                    }
-                    Some(primary_image)
-                } else {
-                    None
+                    let cache_entry = primary_sig.map(|psig| BackfPrimaryCache {
+                        primary: psig,
+                        primary_format,
+                        mode,
+                        width: out.width,
+                        height: out.height,
+                        rgb_preserved: false,
+                    });
+                    Some((out, cache_entry))
                 }
             } else {
-                None
-            }
-        };
+                let secondary_format = match background.secondary_resource_binding {
+                    Some(NativeBackgroundSecondaryResource::Bitmap { handle, .. }) => {
+                        self.bitmap_formats.get(&handle).copied().unwrap_or(2)
+                    }
+                    _ => 2,
+                };
+                if primary_format == 1 && secondary_format != 1 {
+                    let mode = BackfModeSig::OpaqueView;
+                    if let (Some(psig), Some(cached)) =
+                        (primary_sig.as_ref(), self.backf_primary_cache.get(&object))
+                        && cached.primary == *psig
+                        && cached.primary_format == primary_format
+                        && cached.mode == mode
+                        && self.graph_images.contains_key(&key)
+                    {
+                        let (w, h) = (cached.width, cached.height);
+                        sync_runtime_layer(self, w, h, key);
+                        return Ok(());
+                    }
+                    let Some(primary_image) = self.graph_bitmap_pixels(primary) else {
+                        clear_backf_layer(self);
+                        return Ok(());
+                    };
+                    let needs_opaque_view = primary_image
+                        .rgba
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|pixel| pixel[3] != 0xff);
+                    if needs_opaque_view {
+                        let mut out = primary_image.into_owned();
+                        for pixel in out.rgba.as_chunks_mut::<4>().0 {
+                            pixel[3] = 0xff;
+                        }
+                        let cache_entry = primary_sig.map(|psig| BackfPrimaryCache {
+                            primary: psig,
+                            primary_format,
+                            mode,
+                            width: out.width,
+                            height: out.height,
+                            rgb_preserved: false,
+                        });
+                        Some((out, cache_entry))
+                    } else {
+                        None
+                    }
+                } else {
+                    if self.graph_bitmap_pixels(primary).is_none() {
+                        clear_backf_layer(self);
+                        return Ok(());
+                    }
+                    None
+                }
+            };
 
-        if let Some(image) = runtime_image {
+        if let Some((image, cache_entry)) = runtime_result {
             let width = image.width;
             let height = image.height;
-            let key = format!("runtime:backf:{object}:primary");
             self.store_graph_image(key.clone(), image);
-            let Some(layer) = self.graph_layers.get_mut(&object) else {
-                return Ok(());
-            };
-            layer.key = key;
-            layer.src_x = 0.0;
-            layer.src_y = 0.0;
-            layer.width = width as f32;
-            layer.height = height as f32;
+            if let Some(cache_entry) = cache_entry {
+                self.backf_primary_cache.insert(object, cache_entry);
+            } else {
+                self.backf_primary_cache.remove(&object);
+            }
+            sync_runtime_layer(self, width, height, key);
         } else {
+            self.backf_primary_cache.remove(&object);
             // Restore the original primary resource when no special pixel
             // path is active (normal secondary + no mask, or zero-alpha
             // -1/0x7fff sentinel).
@@ -1100,10 +1350,7 @@ impl RuntimeTraceApi {
                 .resource_image_region(primary)
                 .map(|(key, source)| (key.to_string(), source))
             else {
-                self.graph_layers.remove(&object);
-                if let Some(layers) = self.graph_object_layers.get_mut(&object) {
-                    layers.remove(&object);
-                }
+                clear_backf_layer(self);
                 return Ok(());
             };
             let Some(layer) = self.graph_layers.get_mut(&object) else {
@@ -1895,7 +2142,7 @@ impl RuntimeTraceApi {
         // descriptors and sub_40C0F0 builds the cache at sprite+0x220; the
         // case-5 draw path consumes that cache. Materialize the same logical
         // image before binding the renderer layer.
-        let mode5_cache = if secondary != -1 {
+        if secondary != -1 {
             let primary_format = self.bitmap_formats.get(&mode5.resource_id).copied();
             let secondary_format = self.bitmap_formats.get(&secondary).copied();
             if primary_format != secondary_format || !matches!(primary_format, Some(1 | 2)) {
@@ -1909,72 +2156,103 @@ impl RuntimeTraceApi {
                 );
                 return false;
             }
-            let Some(primary_image) = self.graph_bitmap_image(mode5.resource_id) else {
-                return false;
-            };
-            let Some(secondary_image) = self.graph_bitmap_image(secondary) else {
-                return false;
-            };
-            if (primary_image.width, primary_image.height)
-                != (secondary_image.width, secondary_image.height)
-            {
+            let p_dims = self.resource_image_region(mode5.resource_id).map(|(_, r)| (r.width as u32, r.height as u32));
+            let s_dims = self.resource_image_region(secondary).map(|(_, r)| (r.width as u32, r.height as u32));
+            if p_dims.is_none() || p_dims != s_dims {
                 tracing::warn!(
                     sprite = mode5.node_id,
                     primary = mode5.resource_id,
                     secondary,
-                    primary_size = ?(primary_image.width, primary_image.height),
-                    secondary_size = ?(secondary_image.width, secondary_image.height),
+                    primary_size = ?p_dims,
+                    secondary_size = ?s_dims,
                     "mode-5 dual bitmap dimensions do not match"
                 );
                 return false;
             }
-            let Some(cache_image) = crate::bitmap_blend::crossfade_cache(
-                &primary_image,
-                &secondary_image,
-                primary_format.unwrap_or_default(),
-                transition_value,
-            ) else {
-                return false;
-            };
-            let nonzero_alpha = cache_image
-                .rgba
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter(|pixel| pixel[3] != 0)
-                .count()
-                .min(i32::MAX as usize) as i32;
-            let max_alpha = cache_image
-                .rgba
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|pixel| pixel[3])
-                .max()
-                .unwrap_or_default() as i32;
+        }
+
+        let [anchor_x,anchor_y,angle,scale_x,scale_y]=mode5.mode5_transform_parameters(dynamic);
+        let Some(mut prepared)=self.prepare_projected_source(mode5.node_id,mode5.resource_id,secondary,transition_value,scale_x as u32,true) else {
+            self.graph_layers.remove(&mode5.node_id);
+            return false;
+        };
+        let direct_level0_endpoint = secondary != -1
+            && prepared.level == 0
+            && !prepared.deformed
+            && !self.debug_graph
+            && (transition_value == 0 || transition_value == 256);
+        let needs_level0_cache = secondary != -1
+            && !direct_level0_endpoint
+            && ((prepared.level == 0 && !prepared.deformed) || self.debug_graph);
+        let mode5_cache = if needs_level0_cache {
+            let primary_format = self.bitmap_formats.get(&mode5.resource_id).copied().unwrap_or_default();
+            if let Some((pk, _)) = self.resource_image_region(mode5.resource_id).map(|(k, r)| (k.to_string(), r)) {
+                self.ensure_graph_image_materialized(&pk);
+            }
+            if let Some((sk, _)) = self.resource_image_region(secondary).map(|(k, r)| (k.to_string(), r)) {
+                self.ensure_graph_image_materialized(&sk);
+            }
             let cache_key = format!("runtime:sprite-mode5:{}:cache", mode5.node_id);
+            let mut cache_image = self.graph_images.remove(&cache_key).unwrap_or(DecodedImage {
+                width: 0,
+                height: 0,
+                rgba: Vec::new(),
+            });
+            let blended = {
+                let Some(primary_image) = self.graph_bitmap_pixels(mode5.resource_id) else {
+                    return false;
+                };
+                let Some(secondary_image) = self.graph_bitmap_pixels(secondary) else {
+                    return false;
+                };
+                crate::bitmap_blend::crossfade_cache_into(
+                    &mut cache_image,
+                    &primary_image,
+                    &secondary_image,
+                    primary_format,
+                    transition_value,
+                )
+            };
+            if !blended {
+                return false;
+            }
+            if self.debug_graph {
+                let mut nonzero_alpha = 0usize;
+                let mut max_alpha = 0u8;
+                for pixel in cache_image.rgba.as_chunks::<4>().0 {
+                    if pixel[3] != 0 {
+                        nonzero_alpha += 1;
+                        max_alpha = max_alpha.max(pixel[3]);
+                    }
+                }
+                let properties = self
+                    .graph_object_properties
+                    .entry(mode5.node_id)
+                    .or_default();
+                properties.named_properties.insert(
+                    "mode5-cache-nonzero-alpha".to_string(),
+                    nonzero_alpha.min(i32::MAX as usize) as i32,
+                );
+                properties
+                    .named_properties
+                    .insert("mode5-cache-max-alpha".to_string(), i32::from(max_alpha));
+            }
             self.store_graph_image(cache_key.clone(), cache_image);
-            let properties = self
-                .graph_object_properties
-                .entry(mode5.node_id)
-                .or_default();
-            properties
-                .named_properties
-                .insert("mode5-cache-nonzero-alpha".to_string(), nonzero_alpha);
-            properties
-                .named_properties
-                .insert("mode5-cache-max-alpha".to_string(), max_alpha);
             Some(cache_key)
         } else {
             None
         };
-
-        let [anchor_x,anchor_y,angle,scale_x,scale_y]=mode5.mode5_transform_parameters(dynamic);
-        let Some(prepared)=self.prepare_projected_source(mode5.node_id,mode5.resource_id,secondary,transition_value,scale_x as u32,true) else {
-            self.graph_layers.remove(&mode5.node_id);
-            return false;
+        let vita_gpu_mip = if cfg!(target_os = "vita") && prepared.level > 0 && !prepared.deformed {
+            prepared.image.take().map(|image| {
+                let dims = (image.width, image.height);
+                let cache_key = format!("runtime:sprite-mode5:{}:cache", mode5.node_id);
+                self.store_graph_image(cache_key.clone(), image);
+                (cache_key, dims)
+            })
+        } else {
+            None
         };
-        let rasterized=if prepared.level>0 || prepared.deformed {
+        let rasterized=if vita_gpu_mip.is_none() && (prepared.level>0 || prepared.deformed) {
             let width=geometry.width as u32;
             let height=geometry.height as u32;
             if width==0 || height==0 || u64::from(width)*u64::from(height)>16*1024*1024 {return false;}
@@ -2001,9 +2279,14 @@ impl RuntimeTraceApi {
             Some(key)
         }else{None};
 
+        let display_resource = if direct_level0_endpoint && transition_value == 256 {
+            secondary
+        } else {
+            mode5.resource_id
+        };
         let synced = self.graph90_sync_sprite_primary_layer(
             mode5.node_id,
-            mode5.resource_id,
+            display_resource,
             Some((geometry.x, geometry.y)),
         );
         if synced {
@@ -2015,13 +2298,23 @@ impl RuntimeTraceApi {
                 },
             );
             if let Some(layer) = self.graph_layers.get_mut(&mode5.node_id) {
-                if let Some(cache_key) = mode5_cache {
+                if let Some((cache_key, (mw, mh))) = vita_gpu_mip {
                     layer.key = cache_key;
                     layer.src_x = 0.0;
                     layer.src_y = 0.0;
+                    layer.width = mw as f32;
+                    layer.height = mh as f32;
+                    layer.scale_x = geometry.width / (mw.max(1) as f32);
+                    layer.scale_y = geometry.height / (mh.max(1) as f32);
+                } else {
+                    if let Some(cache_key) = mode5_cache {
+                        layer.key = cache_key;
+                        layer.src_x = 0.0;
+                        layer.src_y = 0.0;
+                    }
+                    layer.scale_x = geometry.width / source.width.max(1.0);
+                    layer.scale_y = geometry.height / source.height.max(1.0);
                 }
-                layer.scale_x = geometry.width / source.width.max(1.0);
-                layer.scale_y = geometry.height / source.height.max(1.0);
                 layer.rotation_degrees = geometry.rotation_degrees;
                 if let Some(key)=rasterized {
                     layer.key=key;
@@ -2234,6 +2527,12 @@ impl RuntimeTraceApi {
         args[2] = y;
         args[3] = z;
         if mode == 5 {
+            if self.defer_mode5_resync {
+                if !self.deferred_mode5_objects.contains(&object) {
+                    self.deferred_mode5_objects.push(object);
+                }
+                return true;
+            }
             self.graph90_sync_mode5_primary_layer(&args)
         } else {
             self.graph90_sync_mode6_primary_layer(&args)
@@ -3235,69 +3534,64 @@ impl RuntimeTraceApi {
                         Ok(replaced) => replaced,
                         Err(error) => return Some(Err(error)),
                     };
-                    let layer_state = self.graph_layers.get(object).map(|layer| {
-                        (
-                            layer.x,
-                            layer.y,
-                            layer.width,
-                            layer.height,
-                            layer.opacity,
-                            layer.z,
-                            layer.enabled,
-                        )
-                    });
-                    let chain_drawable = self.display_tree.chain_drawable(*object);
-                    let draw_eligible = self
-                        .graph_layers
-                        .get(object)
-                        .is_some_and(|layer| self.should_draw_graph_layer(*object, layer));
-                    let bitmap_format = self.bitmap_formats.get(primary_bitmap).copied();
-                    let bitmap_alpha = self.graph_bitmap_image(*primary_bitmap).map(|image| {
-                        let nonzero = image
-                            .rgba
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .filter(|pixel| pixel[3] != 0)
-                            .count();
-                        let max = image
-                            .rgba
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|pixel| pixel[3])
-                            .max()
-                            .unwrap_or_default();
-                        (nonzero, max)
-                    });
-                    let effective_opacity = self
-                        .graph_object_properties
-                        .get(object)
-                        .map(RuntimeGraphObjectProperties::opacity);
-                    let ignore_source_alpha = self
-                        .graph_layers
-                        .get(object)
-                        .is_some_and(|layer| self.graph_layer_ignores_source_alpha(*object, layer));
-                    tracing::info!(
-                        object = *object,
-                        mode,
-                        old_primary,
-                        primary_bitmap = *primary_bitmap,
-                        sprite_valid,
-                        bitmap_valid,
-                        replaced,
-                        ?layer_state,
-                        native_position = ?self.graph_native_base_position(*object),
-                        owner = ?self.graph_native_owners.get(object),
-                        parent = ?self.display_tree.parent(*object),
-                        chain_drawable,
-                        draw_eligible,
-                        ?bitmap_format,
-                        ?bitmap_alpha,
-                        ?effective_opacity,
-                        ignore_source_alpha,
-                        "GraphReplaceSpritePrimaryBitmap"
-                    );
+                    if tracing::enabled!(tracing::Level::INFO) {
+                        let layer_state = self.graph_layers.get(object).map(|layer| {
+                            (
+                                layer.x,
+                                layer.y,
+                                layer.width,
+                                layer.height,
+                                layer.opacity,
+                                layer.z,
+                                layer.enabled,
+                            )
+                        });
+                        let chain_drawable = self.display_tree.chain_drawable(*object);
+                        let draw_eligible = self
+                            .graph_layers
+                            .get(object)
+                            .is_some_and(|layer| self.should_draw_graph_layer(*object, layer));
+                        let bitmap_format = self.bitmap_formats.get(primary_bitmap).copied();
+                        let bitmap_alpha = self.graph_bitmap_pixels(*primary_bitmap).map(|image| {
+                            let mut nonzero = 0usize;
+                            let mut max = 0u8;
+                            for pixel in image.rgba.as_chunks::<4>().0 {
+                                if pixel[3] != 0 {
+                                    nonzero += 1;
+                                }
+                                max = max.max(pixel[3]);
+                            }
+                            (nonzero, max)
+                        });
+                        let effective_opacity = self
+                            .graph_object_properties
+                            .get(object)
+                            .map(RuntimeGraphObjectProperties::opacity);
+                        let ignore_source_alpha = self
+                            .graph_layers
+                            .get(object)
+                            .is_some_and(|layer| self.graph_layer_ignores_source_alpha(*object, layer));
+                        tracing::info!(
+                            object = *object,
+                            mode,
+                            old_primary,
+                            primary_bitmap = *primary_bitmap,
+                            sprite_valid,
+                            bitmap_valid,
+                            replaced,
+                            ?layer_state,
+                            native_position = ?self.graph_native_base_position(*object),
+                            owner = ?self.graph_native_owners.get(object),
+                            parent = ?self.display_tree.parent(*object),
+                            chain_drawable,
+                            draw_eligible,
+                            ?bitmap_format,
+                            ?bitmap_alpha,
+                            ?effective_opacity,
+                            ignore_source_alpha,
+                            "GraphReplaceSpritePrimaryBitmap"
+                        );
+                    }
                     if replaced {
                         self.graph_redraw_requested = Some(false);
                     }
@@ -4472,12 +4766,12 @@ impl RuntimeTraceApi {
                 let destination = pop_int_value(stack).unwrap_or_default();
                 // sub_4801C0 -> sub_405120: destination (9) then source (10)
                 // must exist.
-                if self.graph_bitmap_image(destination).is_none() {
+                if self.resource_image_region(destination).is_none() {
                     return Some(Err(ethornell_vm::VmError::Runtime(format!(
                         "出力先に指定されたビットマップ [ {destination} ] は無効です"
                     ))));
                 }
-                if self.graph_bitmap_image(source).is_none() {
+                if self.resource_image_region(source).is_none() {
                     return Some(Err(ethornell_vm::VmError::Runtime(format!(
                         "参照元に指定されたビットマップ [ {source} ] は無効です"
                     ))));

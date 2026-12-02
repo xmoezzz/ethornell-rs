@@ -28,6 +28,11 @@ static void *ring_alloc(uint32_t size, uint32_t align) {
 
 typedef struct Texture {
   vita2d_texture *tex;
+  uint32_t logical_w;
+  uint32_t logical_h;
+  uint32_t tex_w;
+  uint32_t tex_h;
+  uint8_t scale_shift;
   uint32_t retired;
   struct Texture *next;
 } Texture;
@@ -135,23 +140,162 @@ void ethornell_vita_gpu_exit(void) {
   }
   vita2d_fini();
 }
+/* Textures wider/taller than 1280 (e.g. 1821x1167 sprites and 3840x2880 CGs)
+ * are box-filtered down by powers of two on upload while keeping 1280x960
+ * scenes native. The resulting textures remain above Vita's 960x544 display,
+ * UVs are normalized so geometry is unchanged, and CDRAM / upload cost drop
+ * 4x-16x (44.2 MiB -> 2.7 MiB for 3840x2880, 8.5 MiB -> 2.1 MiB for 1821x1167). */
+static void upload_rows(Texture *t, const uint8_t *rgba) {
+  const uint32_t stride = vita2d_texture_get_stride(t->tex);
+  uint8_t *dest = vita2d_texture_get_datap(t->tex);
+  const uint32_t w = t->logical_w, h = t->logical_h;
+  const unsigned sh = t->scale_shift, n = 1u << sh;
+  if (!sh) {
+    if (stride == w * 4) {
+      memcpy(dest, rgba, (size_t)w * h * 4);
+    } else {
+      for (uint32_t y = 0; y < h; y++)
+        memcpy(dest + y * stride, rgba + (size_t)y * w * 4, w * 4);
+    }
+    return;
+  }
+  /* Stage each downscaled row in L1-cached RAM before burst-copying into
+   * uncached CDRAM; byte-by-byte writes directly into CDRAM stall the bus. */
+  uint8_t row_buf[2048 * 4];
+  if (sh == 1 && t->tex_w <= 2048) {
+    const size_t src_stride = (size_t)w * 4;
+    const size_t row_bytes = (size_t)t->tex_w * 4;
+    const uint32_t full_w = w >> 1;
+    const uint32_t full_h = h >> 1;
+    const int odd_w = (w & 1) != 0;
+    for (uint32_t y = 0; y < full_h; y++) {
+      uint8_t *out = row_buf;
+      const uint8_t *r0 = rgba + ((size_t)y * 2) * src_stride;
+      const uint8_t *r1 = r0 + src_stride;
+      for (uint32_t x = 0; x < full_w; x++, r0 += 8, r1 += 8, out += 4) {
+        out[0] = (uint8_t)((r0[0] + r0[4] + r1[0] + r1[4]) >> 2);
+        out[1] = (uint8_t)((r0[1] + r0[5] + r1[1] + r1[5]) >> 2);
+        out[2] = (uint8_t)((r0[2] + r0[6] + r1[2] + r1[6]) >> 2);
+        out[3] = (uint8_t)((r0[3] + r0[7] + r1[3] + r1[7]) >> 2);
+      }
+      if (odd_w) {
+        out[0] = (uint8_t)((r0[0] + r1[0]) >> 1);
+        out[1] = (uint8_t)((r0[1] + r1[1]) >> 1);
+        out[2] = (uint8_t)((r0[2] + r1[2]) >> 1);
+        out[3] = (uint8_t)((r0[3] + r1[3]) >> 1);
+      }
+      memcpy(dest + (size_t)y * stride, row_buf, row_bytes);
+    }
+    if (h & 1) {
+      uint8_t *out = row_buf;
+      const uint8_t *r0 = rgba + ((size_t)full_h * 2) * src_stride;
+      for (uint32_t x = 0; x < full_w; x++, r0 += 8, out += 4) {
+        out[0] = (uint8_t)((r0[0] + r0[4]) >> 1);
+        out[1] = (uint8_t)((r0[1] + r0[5]) >> 1);
+        out[2] = (uint8_t)((r0[2] + r0[6]) >> 1);
+        out[3] = (uint8_t)((r0[3] + r0[7]) >> 1);
+      }
+      if (odd_w) {
+        out[0] = r0[0];
+        out[1] = r0[1];
+        out[2] = r0[2];
+        out[3] = r0[3];
+      }
+      memcpy(dest + (size_t)full_h * stride, row_buf, row_bytes);
+    }
+    return;
+  }
+  if (sh == 2 && (w & 3) == 0 && (h & 3) == 0 && t->tex_w <= 2048) {
+    const size_t src_stride = (size_t)w * 4;
+    const size_t row_bytes = (size_t)t->tex_w * 4;
+    for (uint32_t y = 0; y < t->tex_h; y++) {
+      uint8_t *out = row_buf;
+      const uint8_t *r0 = rgba + ((size_t)y * 4) * src_stride;
+      const uint8_t *r1 = r0 + src_stride;
+      const uint8_t *r2 = r1 + src_stride;
+      const uint8_t *r3 = r2 + src_stride;
+      for (uint32_t x = 0; x < t->tex_w;
+           x++, r0 += 16, r1 += 16, r2 += 16, r3 += 16, out += 4) {
+        uint32_t a0 = r0[0] + r0[4] + r0[8] + r0[12] +
+                      r1[0] + r1[4] + r1[8] + r1[12] +
+                      r2[0] + r2[4] + r2[8] + r2[12] +
+                      r3[0] + r3[4] + r3[8] + r3[12];
+        uint32_t a1 = r0[1] + r0[5] + r0[9] + r0[13] +
+                      r1[1] + r1[5] + r1[9] + r1[13] +
+                      r2[1] + r2[5] + r2[9] + r2[13] +
+                      r3[1] + r3[5] + r3[9] + r3[13];
+        uint32_t a2 = r0[2] + r0[6] + r0[10] + r0[14] +
+                      r1[2] + r1[6] + r1[10] + r1[14] +
+                      r2[2] + r2[6] + r2[10] + r2[14] +
+                      r3[2] + r3[6] + r3[10] + r3[14];
+        uint32_t a3 = r0[3] + r0[7] + r0[11] + r0[15] +
+                      r1[3] + r1[7] + r1[11] + r1[15] +
+                      r2[3] + r2[7] + r2[11] + r2[15] +
+                      r3[3] + r3[7] + r3[11] + r3[15];
+        out[0] = (uint8_t)(a0 >> 4);
+        out[1] = (uint8_t)(a1 >> 4);
+        out[2] = (uint8_t)(a2 >> 4);
+        out[3] = (uint8_t)(a3 >> 4);
+      }
+      memcpy(dest + (size_t)y * stride, row_buf, row_bytes);
+    }
+    return;
+  }
+  for (uint32_t y = 0; y < t->tex_h; y++) {
+    uint8_t *out = t->tex_w <= 2048 ? row_buf : (dest + (size_t)y * stride);
+    for (uint32_t x = 0; x < t->tex_w; x++) {
+      uint32_t acc[4] = {0, 0, 0, 0}, cnt = 0;
+      for (uint32_t dy = 0; dy < n; dy++) {
+        uint32_t sy = (y << sh) + dy;
+        if (sy >= h) break;
+        for (uint32_t dx = 0; dx < n; dx++) {
+          uint32_t sx = (x << sh) + dx;
+          if (sx >= w) break;
+          const uint8_t *p = rgba + ((size_t)sy * w + sx) * 4;
+          acc[0] += p[0]; acc[1] += p[1]; acc[2] += p[2]; acc[3] += p[3];
+          cnt++;
+        }
+      }
+      for (unsigned c = 0; c < 4; c++)
+        out[x * 4 + c] = (uint8_t)(acc[c] / cnt);
+    }
+    if (out == row_buf)
+      memcpy(dest + (size_t)y * stride, row_buf, (size_t)t->tex_w * 4);
+  }
+}
+static vita2d_texture *make_texture(uint32_t w, uint32_t h, int cdram) {
+  vita2d_texture_set_alloc_memblock_type(
+      cdram ? SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW
+            : SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE);
+  vita2d_texture *tex =
+      vita2d_create_empty_texture_format(w, h, SCE_GXM_TEXTURE_FORMAT_A8B8G8R8);
+  if (!tex && cdram) {
+    /* Retired textures may still pin CDRAM: flush them and retry once. */
+    vita2d_wait_rendering_done();
+    free_retired(true);
+    tex = vita2d_create_empty_texture_format(
+        w, h, SCE_GXM_TEXTURE_FORMAT_A8B8G8R8);
+  }
+  vita2d_texture_set_alloc_memblock_type(
+      SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE);
+  return tex;
+}
 uint64_t ethornell_gpu_create(uint32_t w, uint32_t h, const uint8_t *rgba) {
   if (!w || !h || w > 4096 || h > 4096 || !rgba)
     return 0;
   Texture *t = calloc(1, sizeof(*t));
   if (!t)
     return 0;
-  vita2d_texture_set_alloc_memblock_type(
-      w * h >= 65536 ? SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW
-                     : SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE);
-  t->tex =
-      vita2d_create_empty_texture_format(w, h, SCE_GXM_TEXTURE_FORMAT_A8B8G8R8);
-  if (!t->tex) {
-    vita2d_texture_set_alloc_memblock_type(
-        SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE);
-    t->tex = vita2d_create_empty_texture_format(
-        w, h, SCE_GXM_TEXTURE_FORMAT_A8B8G8R8);
-  }
+  t->logical_w = w;
+  t->logical_h = h;
+  while (((w >> t->scale_shift) > 1280 || (h >> t->scale_shift) > 1280) &&
+         t->scale_shift < 3)
+    t->scale_shift++;
+  t->tex_w = (w + (1u << t->scale_shift) - 1) >> t->scale_shift;
+  t->tex_h = (h + (1u << t->scale_shift) - 1) >> t->scale_shift;
+  t->tex = make_texture(t->tex_w, t->tex_h, t->tex_w * t->tex_h >= 65536);
+  if (!t->tex && t->tex_w * t->tex_h >= 65536)
+    t->tex = make_texture(t->tex_w, t->tex_h, 0);
   if (!t->tex) {
     free(t);
     return 0;
@@ -162,24 +306,16 @@ uint64_t ethornell_gpu_create(uint32_t w, uint32_t h, const uint8_t *rgba) {
   t->tex->gxm_rtgt = NULL;
   t->tex->depth_UID = 0;
   t->tex->palette_UID = 0;
-  const uint32_t stride = vita2d_texture_get_stride(t->tex);
-  uint8_t *dest = vita2d_texture_get_datap(t->tex);
-  for (uint32_t y = 0; y < h; y++)
-    memcpy(dest + y * stride, rgba + y * w * 4, w * 4);
+  upload_rows(t, rgba);
   return (uint64_t)(uintptr_t)t;
 }
 int32_t ethornell_gpu_update(uint64_t id, uint32_t w, uint32_t h,
                              const uint8_t *rgba) {
   Texture *t = (Texture *)(uintptr_t)id;
-  if (!t || !rgba || vita2d_texture_get_width(t->tex) != w ||
-      vita2d_texture_get_height(t->tex) != h)
+  if (!t || !rgba || t->logical_w != w || t->logical_h != h)
     return -1;
   vita2d_wait_rendering_done();
-  uint8_t *dest = vita2d_texture_get_datap(t->tex);
-  const uint32_t stride = vita2d_texture_get_stride(t->tex);
-  for (uint32_t y = 0; y < h; y++) {
-    memcpy(dest + y * stride, rgba + y * w * 4, w * 4);
-  }
+  upload_rows(t, rgba);
   return 0;
 }
 void ethornell_gpu_destroy(uint64_t id) {

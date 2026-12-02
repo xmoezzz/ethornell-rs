@@ -1012,6 +1012,35 @@ impl Drop for VitaMovieReadBuffer {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum LazyGraphImage {
+    Archive {
+        entry: ethornell_archive::ResourceEntry,
+        width: u32,
+        height: u32,
+    },
+    Crop {
+        source: Box<LazyGraphImage>,
+        source_key: String,
+        source_revision: u64,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        format: i32,
+    },
+}
+
+impl LazyGraphImage {
+    pub(crate) fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Archive { width, height, .. } | Self::Crop { width, height, .. } => {
+                (*width, *height)
+            }
+        }
+    }
+}
+
 struct RuntimeTraceApi {
     host: host_runtime::HostServices,
     manager: ResourceManager,
@@ -1073,6 +1102,7 @@ struct RuntimeTraceApi {
     /// after decode so one resource cannot pin an unbounded source buffer.
     image_decode_buffer: Vec<u8>,
     graph_images: BTreeMap<String, DecodedImage>,
+    lazy_graph_images: BTreeMap<String, LazyGraphImage>,
     /// Native bitmap format associated with decoded resource images. Resource
     /// pixels are cached independently of concrete bitmap handles, so the
     /// target format selected from the CBG header must be cached with them;
@@ -1131,6 +1161,17 @@ struct RuntimeTraceApi {
     native_filters: BTreeMap<i32, native_map_filter::NativeFilter>,
     native_filter_cache: Option<native_map_filter::FilterCacheSignature>,
     native_filter_base: Option<native_map_filter::FilterBaseFrame>,
+    backf_primary_cache: BTreeMap<i32, native_graph::BackfPrimaryCache>,
+    defer_backf_refresh: bool,
+    deferred_backf_objects: Vec<i32>,
+    defer_mode5_resync: bool,
+    deferred_mode5_objects: Vec<i32>,
+    #[cfg(target_os = "vita")]
+    immutable_archive_image_keys: BTreeSet<String>,
+    #[cfg(target_os = "vita")]
+    decoded_image_lru: VecDeque<(String, DecodedImage, i32, Option<[i32; 2]>)>,
+    #[cfg(target_os = "vita")]
+    decoded_image_lru_bytes: usize,
     native_projection_mips: BTreeMap<i32, native_projected_source::ProjectionMipCache>,
     native_mode6_rasters: BTreeMap<i32, native_sprite_perspective::Mode6Raster>,
     native_vm_effect_bindings: BTreeMap<i32, [(i32, u64); 2]>,
@@ -1592,6 +1633,7 @@ impl RuntimeTraceApi {
                     rgba: vec![0, 0, 0, 255],
                 },
             )]),
+            lazy_graph_images: BTreeMap::new(),
             graph_image_formats: BTreeMap::new(),
             image_sweep_countdown: 0,
             graph_image_auxiliary_pairs: BTreeMap::new(),
@@ -1630,6 +1672,17 @@ impl RuntimeTraceApi {
             native_filters: BTreeMap::new(),
             native_filter_cache: None,
             native_filter_base: None,
+            backf_primary_cache: BTreeMap::new(),
+            defer_backf_refresh: false,
+            deferred_backf_objects: Vec::new(),
+            defer_mode5_resync: false,
+            deferred_mode5_objects: Vec::new(),
+            #[cfg(target_os = "vita")]
+            immutable_archive_image_keys: BTreeSet::new(),
+            #[cfg(target_os = "vita")]
+            decoded_image_lru: VecDeque::new(),
+            #[cfg(target_os = "vita")]
+            decoded_image_lru_bytes: 0,
             native_projection_mips: BTreeMap::new(),
             native_mode6_rasters: BTreeMap::new(),
             native_vm_effect_bindings: BTreeMap::new(),
@@ -1924,6 +1977,7 @@ impl RuntimeTraceApi {
         let Some(resource) = self.graph_resources.get(&bitmap).cloned() else {
             return;
         };
+        self.ensure_graph_image_materialized(&resource.key);
         let Some(mut image) = self.graph_images.get(&resource.key).cloned() else {
             return;
         };
@@ -1948,9 +2002,8 @@ impl RuntimeTraceApi {
 
     /// Decoded archive images stay cached after their bitmap slot is released
     /// or reloaded; on consoles that alone exhausts memory within minutes.
-    /// Every 60 frames, drop the `archive:resource` images nothing refers to
-    /// (bitmap slots, layers, node sources, the current draw list); a later
-    /// load decodes them again. Generated `runtime:` images are never dropped.
+    /// Every 60 frames, remove unreferenced `archive:resource` images from the
+    /// active set. Vita can retain eligible images in the decoded-image LRU.
     fn sweep_unreferenced_archive_images(&mut self) {
         if self.image_sweep_countdown > 0 {
             self.image_sweep_countdown -= 1;
@@ -1982,9 +2035,7 @@ impl RuntimeTraceApi {
             .collect::<Vec<_>>();
         let mut freed = 0usize;
         for key in &unreferenced {
-            if let Some(image) = self.graph_images.remove(key) {
-                freed += image.rgba.len();
-            }
+            freed += self.release_graph_image_pixels(key);
             self.graph_image_revisions.remove(key);
         }
         tracing::debug!(
@@ -2000,7 +2051,247 @@ impl RuntimeTraceApi {
         );
     }
 
+    fn release_graph_image_pixels(&mut self, key: &str) -> usize {
+        let Some(image) = self.graph_images.remove(key) else {
+            return 0;
+        };
+        let bytes = image.rgba.len();
+        #[cfg(target_os = "vita")]
+        if self.stash_decoded_image_lru(key, image) {
+            return 0;
+        }
+        bytes
+    }
+
+    #[cfg(target_os = "vita")]
+    fn stash_decoded_image_lru(&mut self, key: &str, image: DecodedImage) -> bool {
+        const MAX_LRU_BYTES: usize = 64 * 1024 * 1024;
+        const MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+
+        if !self.immutable_archive_image_keys.remove(key) {
+            return false;
+        }
+        let bytes = image.rgba.len();
+        if bytes == 0 || bytes > MAX_ENTRY_BYTES {
+            return false;
+        }
+        self.remove_from_decoded_image_lru(key);
+        while self.decoded_image_lru_bytes.saturating_add(bytes) > MAX_LRU_BYTES {
+            let Some((_, evicted, _, _)) = self.decoded_image_lru.pop_front() else {
+                break;
+            };
+            self.decoded_image_lru_bytes = self
+                .decoded_image_lru_bytes
+                .saturating_sub(evicted.rgba.len());
+        }
+        let format = self.graph_image_formats.get(key).copied().unwrap_or(2);
+        let aux = self.graph_image_auxiliary_pairs.get(key).copied();
+        self.decoded_image_lru_bytes = self.decoded_image_lru_bytes.saturating_add(bytes);
+        self.decoded_image_lru
+            .push_back((key.to_string(), image, format, aux));
+        true
+    }
+
+    #[cfg(target_os = "vita")]
+    fn remove_from_decoded_image_lru(&mut self, key: &str) {
+        if let Some(pos) = self.decoded_image_lru.iter().position(|(k, ..)| k == key) {
+            if let Some((_, evicted, _, _)) = self.decoded_image_lru.remove(pos) {
+                self.decoded_image_lru_bytes = self
+                    .decoded_image_lru_bytes
+                    .saturating_sub(evicted.rgba.len());
+            }
+        }
+    }
+
+    #[cfg(target_os = "vita")]
+    fn take_from_decoded_image_lru(
+        &mut self,
+        key: &str,
+    ) -> Option<(DecodedImage, i32, Option<[i32; 2]>)> {
+        let pos = self.decoded_image_lru.iter().position(|(k, ..)| k == key)?;
+        let (_, image, format, aux) = self.decoded_image_lru.remove(pos)?;
+        self.decoded_image_lru_bytes = self
+            .decoded_image_lru_bytes
+            .saturating_sub(image.rgba.len());
+        Some((image, format, aux))
+    }
+
+    fn is_graph_image_referenced(&self, key: &str) -> bool {
+        if key == native_background::BACK_INACTIVE_FILL_KEY
+            || key == text::MESSAGE_WINDOW_KEY
+            || key == text::MESSAGE_NAME_WINDOW_KEY
+            || key.starts_with("runtime:movie:")
+            || key.starts_with("runtime:surface:")
+        {
+            return true;
+        }
+        self.graph_resources.values().any(|r| r.key == key)
+            || self.graph_layers.values().any(|l| l.key == key)
+            || self.graph_node_sources.values().any(|(k, _)| k == key)
+    }
+
+    pub(crate) fn evict_graph_image_if_unreferenced(&mut self, key: &str) {
+        if !self.is_graph_image_referenced(key) {
+            self.release_graph_image_pixels(key);
+            self.lazy_graph_images.remove(key);
+            self.graph_image_revisions.remove(key);
+        }
+    }
+
+    pub(crate) fn graph_image_dimensions(&self, key: &str) -> Option<(u32, u32)> {
+        self.graph_images
+            .get(key)
+            .map(|img| (img.width, img.height))
+            .or_else(|| self.lazy_graph_images.get(key).map(LazyGraphImage::dimensions))
+    }
+
+    fn eval_lazy_recipe(&self, recipe: &LazyGraphImage) -> Option<DecodedImage> {
+        match recipe {
+            LazyGraphImage::Archive { entry, .. } => {
+                let mut bytes = Vec::new();
+                self.manager
+                    .read_by_entry_decoded_into(entry, &mut bytes)
+                    .ok()?;
+                decode_image(&bytes).ok()
+            }
+            LazyGraphImage::Crop {
+                source,
+                source_key,
+                source_revision,
+                x,
+                y,
+                width,
+                height,
+                format,
+            } => {
+                let pixel_count = (*width as usize)
+                    .checked_mul(*height as usize)?
+                    .checked_mul(4)?;
+                let mut rgba = Vec::new();
+                rgba.try_reserve_exact(pixel_count).ok()?;
+                rgba.resize(pixel_count, 0);
+                let mut dst = DecodedImage {
+                    width: *width,
+                    height: *height,
+                    rgba,
+                };
+                // The source slot can be replaced before the crop is drawn.
+                if let Some(src_img) = self
+                    .graph_images
+                    .get(source_key)
+                    .filter(|_| self.graph_image_revisions.get(source_key) == Some(source_revision))
+                {
+                    bitmap_blend::blit_copy(&mut dst, *format, src_img, *format, -*x, -*y);
+                } else {
+                    let src_img = self.eval_lazy_recipe(source)?;
+                    bitmap_blend::blit_copy(&mut dst, *format, &src_img, *format, -*x, -*y);
+                }
+                Some(dst)
+            }
+        }
+    }
+
+    pub(crate) fn ensure_graph_image_materialized(&mut self, key: &str) -> bool {
+        if self.graph_images.contains_key(key) {
+            return true;
+        }
+        let Some(&revision) = self.graph_image_revisions.get(key) else {
+            return false;
+        };
+        let Some(recipe) = self.lazy_graph_images.remove(key) else {
+            return false;
+        };
+        let image = match &recipe {
+            LazyGraphImage::Archive { entry, .. } => {
+                let mut bytes = std::mem::take(&mut self.image_decode_buffer);
+                if bytes.capacity() > IMAGE_DECODE_BUFFER_MAX_CAPACITY {
+                    bytes = Vec::new();
+                }
+                let image = self
+                    .manager
+                    .read_by_entry_decoded_into(entry, &mut bytes)
+                    .and_then(|()| decode_image(&bytes))
+                    .ok();
+                self.image_decode_buffer = if bytes.capacity() <= IMAGE_DECODE_BUFFER_MAX_CAPACITY {
+                    bytes
+                } else {
+                    Vec::new()
+                };
+                image
+            }
+            LazyGraphImage::Crop {
+                source_key,
+                source_revision,
+                ..
+            } => {
+                // Sibling crops can share a decoded source while its binding is current.
+                if self.graph_image_revisions.get(source_key) == Some(source_revision)
+                    && self.lazy_graph_images.contains_key(source_key)
+                    && !self.ensure_graph_image_materialized(source_key)
+                {
+                    return false;
+                }
+                self.eval_lazy_recipe(&recipe)
+            }
+        };
+        let Some(image) = image else {
+            return false;
+        };
+        // Decoding supplies the pixels for the existing revision. Any later
+        // replacement or edit still gets a new revision from store_graph_image.
+        self.store_graph_image_at_revision(key.to_owned(), image, revision);
+        #[cfg(target_os = "vita")]
+        if matches!(recipe, LazyGraphImage::Archive { .. })
+            && !key.starts_with("runtime:")
+            && key.contains(':')
+        {
+            self.immutable_archive_image_keys.insert(key.to_owned());
+        }
+        true
+    }
+
+    pub(crate) fn materialize_active_draw_images(&mut self) {
+        if self.lazy_graph_images.is_empty() {
+            return;
+        }
+        let mut needed = Vec::new();
+        for layer in self.graph_layers.values() {
+            if self.lazy_graph_images.contains_key(&layer.key) {
+                needed.push(layer.key.clone());
+            }
+        }
+        for (src_key, _) in self.graph_node_sources.values() {
+            if self.lazy_graph_images.contains_key(src_key) {
+                needed.push(src_key.clone());
+            }
+        }
+        for key in needed {
+            self.ensure_graph_image_materialized(&key);
+        }
+    }
+
+    fn remove_bitmap_derived_images(&mut self, bitmap_id: i32) {
+        for candidate in [
+            format!("runtime:bitmap:{bitmap_id}"),
+            format!("runtime:bitmap:{bitmap_id}:alpha-invert"),
+            format!("runtime:bitmap:{bitmap_id}:alpha-mask"),
+            format!("runtime:bitmap:{bitmap_id}:object-capture"),
+            format!("runtime:priority-bitmap:{bitmap_id}"),
+            format!("runtime:rgb:{bitmap_id}"),
+            format!("runtime:color-adjusted:{bitmap_id}"),
+            format!("runtime:color-replace:{bitmap_id}"),
+        ] {
+            self.evict_graph_image_if_unreferenced(&candidate);
+        }
+    }
+
     fn store_graph_image(&mut self, key: String, image: DecodedImage) {
+        let revision = self.next_graph_image_revision;
+        self.next_graph_image_revision = self.next_graph_image_revision.wrapping_add(1).max(1);
+        self.store_graph_image_at_revision(key, image, revision);
+    }
+
+    fn store_graph_image_at_revision(&mut self, key: String, image: DecodedImage, revision: u64) {
         // Vita cannot retain whole startup atlases for another 60 frames while
         // the next scene is loading. Sweep after this VM pass, once all newly
         // loaded images have been bound to their bitmap slots/layers.
@@ -2008,8 +2299,12 @@ impl RuntimeTraceApi {
         if !key.starts_with("runtime:") && key.contains(':') {
             self.image_sweep_countdown = 0;
         }
-        let revision = self.next_graph_image_revision;
-        self.next_graph_image_revision = self.next_graph_image_revision.wrapping_add(1).max(1);
+        self.lazy_graph_images.remove(&key);
+        #[cfg(target_os = "vita")]
+        {
+            self.immutable_archive_image_keys.remove(&key);
+            self.remove_from_decoded_image_lru(&key);
+        }
         self.graph_images.insert(key.clone(), image);
         self.graph_image_revisions.insert(key, revision);
     }
@@ -2346,9 +2641,14 @@ impl RuntimeTraceApi {
     fn graph_bitmap_image(&self, bitmap: i32) -> Option<DecodedImage> {
         self.resource_image_region(bitmap)
             .and_then(|(key, region)| {
-                self.graph_images
-                    .get(key)
-                    .map(|image| crop_decoded_image(image, region))
+                if let Some(image) = self.graph_images.get(key) {
+                    Some(crop_decoded_image(image, region))
+                } else if let Some(recipe) = self.lazy_graph_images.get(key) {
+                    let image = self.eval_lazy_recipe(recipe)?;
+                    Some(crop_decoded_image(&image, region))
+                } else {
+                    None
+                }
             })
             .or_else(|| {
                 self.is_primary_framebuffer(bitmap)
@@ -2370,6 +2670,20 @@ impl RuntimeTraceApi {
                     rgba: vec![0; width as usize * height as usize * 4],
                 })
             })
+    }
+
+    fn graph_bitmap_pixels(&self, bitmap: i32) -> Option<std::borrow::Cow<'_, DecodedImage>> {
+        if let Some((key, region)) = self.resource_image_region(bitmap) {
+            let image = self.graph_images.get(key)?;
+            if region.x == 0.0
+                && region.y == 0.0
+                && region.width == image.width as f32
+                && region.height == image.height as f32
+            {
+                return Some(std::borrow::Cow::Borrowed(image));
+            }
+        }
+        self.graph_bitmap_image(bitmap).map(std::borrow::Cow::Owned)
     }
 
     fn graph_bitmap_pixel_stats(&self, bitmap: i32) -> Option<(usize, u8, [u8; 3], [u8; 3])> {
@@ -2402,6 +2716,7 @@ impl RuntimeTraceApi {
     fn replace_graph_bitmap_pixels(&mut self, bitmap: i32, image: DecodedImage) -> bool {
         if let Some(resource) = self.resolve_graph_resource(bitmap).cloned() {
             if let Some(rect) = resource.source_rect {
+                self.ensure_graph_image_materialized(&resource.key);
                 let Some(mut backing) = self.graph_images.get(&resource.key).cloned() else {
                     return false;
                 };
@@ -2880,15 +3195,20 @@ impl RuntimeTraceApi {
                 return false;
             }
         }
-        if self.graph_images.contains_key(&key) {
+        if let Some(dimensions) = self.graph_image_dimensions(&key) {
+            if target_id.is_none() && !self.graph_images.contains_key(&key) {
+                return self.ensure_graph_image_materialized(&key);
+            }
             if let Some(target_id) = target_id {
-                let dimensions = self
-                    .graph_images
-                    .get(&key)
-                    .map(|image| (image.width, image.height))
-                    .unwrap_or_default();
-                self.graph_resources
+                let prev = self
+                    .graph_resources
                     .insert(target_id, RuntimeGraphResource::whole(key.clone()));
+                if let Some(old) = prev {
+                    if old.key != key {
+                        self.evict_graph_image_if_unreferenced(&old.key);
+                    }
+                }
+                self.remove_bitmap_derived_images(target_id);
                 self.bitmap_dimensions.insert(target_id, dimensions);
                 self.bitmap_formats.insert(
                     target_id,
@@ -2903,13 +3223,111 @@ impl RuntimeTraceApi {
             trace_graph!(self, "load image #{target_id:?} {key} (cached)");
             return true;
         }
+        #[cfg(target_os = "vita")]
+        if self.graph_bitmap_unblend_color == 0 && !resource_name.contains('/') {
+            if let Some((image, native_bitmap_format, auxiliary_pair)) =
+                self.take_from_decoded_image_lru(&key)
+            {
+                let dimensions = (image.width, image.height);
+                self.graph_image_formats
+                    .insert(key.clone(), native_bitmap_format);
+                if let Some(pair) = auxiliary_pair {
+                    self.graph_image_auxiliary_pairs.insert(key.clone(), pair);
+                } else {
+                    self.graph_image_auxiliary_pairs.remove(&key);
+                }
+                if let Some(target_id) = target_id {
+                    let prev = self
+                        .graph_resources
+                        .insert(target_id, RuntimeGraphResource::whole(key.clone()));
+                    if let Some(old) = prev {
+                        if old.key != key {
+                            self.evict_graph_image_if_unreferenced(&old.key);
+                        }
+                    }
+                    self.remove_bitmap_derived_images(target_id);
+                    self.bitmap_dimensions.insert(target_id, dimensions);
+                    self.bitmap_formats.insert(target_id, native_bitmap_format);
+                    self.apply_resource_bitmap_auxiliary_pair(target_id, &key);
+                    let mut surface = RuntimeSurface::bitmap(
+                        target_id,
+                        dimensions.0 as f32,
+                        dimensions.1 as f32,
+                    );
+                    surface.resource_id = Some(target_id);
+                    self.graph_surfaces.insert(target_id, surface);
+                }
+                self.store_graph_image(key.clone(), image);
+                self.immutable_archive_image_keys.insert(key);
+                trace_graph!(self, "load image #{target_id:?} (decoded LRU hit)");
+                return true;
+            }
+        }
         let Some(entry) = find_runtime_resource(&self.manager, archive_name, resource_name) else {
             return false;
         };
+        if cfg!(target_os = "vita")
+            && let Some(target_id) = target_id.filter(|_| self.graph_bitmap_unblend_color == 0)
+        {
+            if let Ok((prefix, total_len)) = self.manager.read_by_entry_decoded_prefix(&entry, 32) {
+                if let Some(header) = ethornell_image::probe_raw_bgi_header(&prefix, total_len) {
+                    self.graph_image_formats
+                        .insert(key.clone(), header.native_bitmap_format);
+                    if let Some(pair) = header.embedded_point {
+                        self.graph_image_auxiliary_pairs.insert(key.clone(), pair);
+                    } else {
+                        self.graph_image_auxiliary_pairs.remove(&key);
+                    }
+                    let revision = self.next_graph_image_revision;
+                    self.next_graph_image_revision =
+                        self.next_graph_image_revision.wrapping_add(1).max(1);
+                    self.lazy_graph_images.insert(
+                        key.clone(),
+                        LazyGraphImage::Archive {
+                            entry,
+                            width: header.width,
+                            height: header.height,
+                        },
+                    );
+                    self.graph_image_revisions.insert(key.clone(), revision);
+                    let prev = self
+                        .graph_resources
+                        .insert(target_id, RuntimeGraphResource::whole(key.clone()));
+                    if let Some(old) = prev {
+                        if old.key != key {
+                            self.evict_graph_image_if_unreferenced(&old.key);
+                        }
+                    }
+                    self.remove_bitmap_derived_images(target_id);
+                    self.bitmap_dimensions
+                        .insert(target_id, (header.width, header.height));
+                    self.bitmap_formats
+                        .insert(target_id, header.native_bitmap_format);
+                    self.apply_resource_bitmap_auxiliary_pair(target_id, &key);
+                    let mut surface = RuntimeSurface::bitmap(
+                        target_id,
+                        header.width as f32,
+                        header.height as f32,
+                    );
+                    surface.resource_id = Some(target_id);
+                    self.graph_surfaces.insert(target_id, surface);
+                    trace_graph!(
+                        self,
+                        "load image #{target_id} {key} -> {}x{} format={} (lazy raw-bgi)",
+                        header.width,
+                        header.height,
+                        header.native_bitmap_format
+                    );
+                    return true;
+                }
+            }
+        }
         let mut bytes = std::mem::take(&mut self.image_decode_buffer);
         if bytes.capacity() > IMAGE_DECODE_BUFFER_MAX_CAPACITY {
             bytes = Vec::new();
         }
+        #[cfg(target_os = "vita")]
+        let read_start = Instant::now();
         if self
             .manager
             .read_by_entry_decoded_into(&entry, &mut bytes)
@@ -2940,6 +3358,11 @@ impl RuntimeTraceApi {
                     );
                     return false;
                 }
+                #[cfg(target_os = "vita")]
+                if u64::from(metadata.width) * u64::from(metadata.height) * 4 > 16 * 1024 * 1024 {
+                    self.image_sweep_countdown = 0;
+                    self.sweep_unreferenced_archive_images();
+                }
                 let Some(native_format) = metadata.native_bitmap_format() else {
                     tracing::warn!(
                         archive = archive_name,
@@ -2969,9 +3392,13 @@ impl RuntimeTraceApi {
                 (2, None, None)
             };
 
+        #[cfg(target_os = "vita")]
+        let decode_start = Instant::now();
         let image = match decode_image(&bytes) {
             Ok(image) => image,
             Err(err) => {
+                #[cfg(target_os = "vita")]
+                self.host.log_diagnostic(format!("image decode failed {key}: {err}"));
                 tracing::warn!(
                     archive = archive_name,
                     resource = resource_name,
@@ -2981,6 +3408,16 @@ impl RuntimeTraceApi {
                 return false;
             }
         };
+        #[cfg(target_os = "vita")]
+        if read_start.elapsed() >= Duration::from_millis(250) {
+            self.host.log_diagnostic(format!(
+                "slow_image {key} {}x{} read_ms={} decode_ms={}",
+                image.width,
+                image.height,
+                decode_start.duration_since(read_start).as_millis(),
+                decode_start.elapsed().as_millis(),
+            ));
+        }
         self.image_decode_buffer = if bytes.capacity() <= IMAGE_DECODE_BUFFER_MAX_CAPACITY {
             bytes
         } else {
@@ -3012,8 +3449,15 @@ impl RuntimeTraceApi {
             image.height
         );
         if let Some(target_id) = target_id {
-            self.graph_resources
+            let prev = self
+                .graph_resources
                 .insert(target_id, RuntimeGraphResource::whole(key.clone()));
+            if let Some(old) = prev {
+                if old.key != key {
+                    self.evict_graph_image_if_unreferenced(&old.key);
+                }
+            }
+            self.remove_bitmap_derived_images(target_id);
             self.bitmap_dimensions
                 .insert(target_id, (image.width, image.height));
             self.bitmap_formats.insert(target_id, native_bitmap_format);
@@ -3023,13 +3467,25 @@ impl RuntimeTraceApi {
             surface.resource_id = Some(target_id);
             self.graph_surfaces.insert(target_id, surface);
         }
-        self.store_graph_image(key, image);
+        #[cfg(target_os = "vita")]
+        let cacheable_archive = self.graph_bitmap_unblend_color == 0
+            && !resource_name.contains('/')
+            && !key.starts_with("runtime:")
+            && key.contains(':');
+        self.store_graph_image(key.clone(), image);
+        #[cfg(target_os = "vita")]
+        if cacheable_archive {
+            self.immutable_archive_image_keys.insert(key);
+        }
         true
     }
 
     fn load_graph_image_key(&mut self, key: &str) -> bool {
         if self.graph_images.contains_key(key) {
             return true;
+        }
+        if self.lazy_graph_images.contains_key(key) {
+            return self.ensure_graph_image_materialized(key);
         }
         let Some((archive, resource)) = key.split_once(':') else {
             return false;
@@ -4276,19 +4732,24 @@ impl RuntimeTraceApi {
         if self.current_graph_object == Some(object) {
             self.current_graph_object = None;
         }
+        let mut candidate_keys = Vec::new();
         if let Some(layer_ids) = self.graph_object_layers.remove(&object) {
             removed = true;
             self.layer_animations.clear_layers(layer_ids.iter());
             for layer_id in layer_ids {
                 self.display_tree.remove(layer_id);
-                self.graph_node_sources.remove(&layer_id);
+                if let Some((src_key, _)) = self.graph_node_sources.remove(&layer_id) {
+                    candidate_keys.push(src_key);
+                }
                 self.graph_node_masks.remove(&layer_id);
                 if self
                     .graph_layers
                     .get(&layer_id)
                     .is_some_and(|layer| layer.owner_object == Some(object))
                 {
-                    self.graph_layers.remove(&layer_id);
+                    if let Some(layer) = self.graph_layers.remove(&layer_id) {
+                        candidate_keys.push(layer.key);
+                    }
                 }
             }
             trace_graph!(self, "finalize object #{object}");
@@ -4301,8 +4762,34 @@ impl RuntimeTraceApi {
             .get(&object)
             .is_some_and(|layer| layer.owner_object == Some(object))
         {
-            self.graph_layers.remove(&object);
+            if let Some(layer) = self.graph_layers.remove(&object) {
+                candidate_keys.push(layer.key);
+            }
             removed = true;
+        }
+        for key in [
+            format!("runtime:backf:{object}:primary"),
+            format!("runtime:backf:{object}:secondary"),
+            format!("runtime:filter:{object}"),
+            format!("runtime:map:{object}"),
+            format!("runtime:effector:{object}"),
+            format!("runtime:sprite-filter:{object}"),
+            format!("runtime:sprite-mask:{object}"),
+            format!("runtime:sprite-mode6:{object}"),
+            format!("runtime:sprite-mode5:{object}:cache"),
+            format!("runtime:sprite-mode5-raster:{object}"),
+            format!("runtime:backml:{object}"),
+            format!("runtime:background-effect:{object}"),
+            format!("runtime:vm-effect:{object}"),
+            format!("runtime:masked-node:{object}"),
+            format!("runtime:transition:{object}"),
+        ] {
+            candidate_keys.push(key);
+        }
+        for key in candidate_keys {
+            if key.starts_with("runtime:") {
+                self.evict_graph_image_if_unreferenced(&key);
+            }
         }
         removed
     }
@@ -6763,6 +7250,13 @@ impl RuntimeTraceApi {
     }
 
     fn apply_native_control_events(&mut self, events: Vec<animation::LayerAnimationEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        let prev_defer = self.defer_backf_refresh;
+        let prev_mode5_defer = self.defer_mode5_resync;
+        self.defer_backf_refresh = true;
+        self.defer_mode5_resync = true;
         for event in events {
             match event {
                 animation::LayerAnimationEvent::NativeObjectControlUpdated {
@@ -6841,6 +7335,40 @@ impl RuntimeTraceApi {
                 _ => {}
             }
         }
+        self.defer_backf_refresh = prev_defer;
+        self.defer_mode5_resync = prev_mode5_defer;
+        if !self.defer_backf_refresh {
+            self.flush_deferred_backf();
+        }
+        if !self.defer_mode5_resync {
+            self.flush_deferred_mode5();
+        }
+    }
+
+    pub(crate) fn flush_deferred_backf(&mut self) {
+        if self.deferred_backf_objects.is_empty() {
+            return;
+        }
+        let prev = self.defer_backf_refresh;
+        self.defer_backf_refresh = false;
+        let pending = std::mem::take(&mut self.deferred_backf_objects);
+        for object in pending {
+            let _ = self.graph90_refresh_backf_primary(object);
+        }
+        self.defer_backf_refresh = prev;
+    }
+
+    pub(crate) fn flush_deferred_mode5(&mut self) {
+        if self.deferred_mode5_objects.is_empty() {
+            return;
+        }
+        let prev = self.defer_mode5_resync;
+        self.defer_mode5_resync = false;
+        let pending = std::mem::take(&mut self.deferred_mode5_objects);
+        for object in pending {
+            let _ = self.graph90_resync_fixed_sprite_geometry(object);
+        }
+        self.defer_mode5_resync = prev;
     }
 
     fn sync_movie_audio(&mut self) {
@@ -7518,6 +8046,8 @@ impl RuntimeTraceApi {
 
     fn render_graph_object_to_bitmap(&mut self, object_id: i32, bitmap_id: i32) -> bool {
         let target_size = self.bitmap_dimensions.get(&bitmap_id).copied();
+        self.flush_deferred_backf();
+        self.flush_deferred_mode5();
         self.flush_native_backml();
         self.refresh_aux_masked_mode5_sprites();
         self.refresh_linked_sprite_masks();
@@ -7554,12 +8084,12 @@ impl RuntimeTraceApi {
 
     fn resource_image_region(&self, id: i32) -> Option<(&str, RuntimeClipRect)> {
         let resource = self.resolve_graph_resource(id)?;
-        let image = self.graph_images.get(&resource.key)?;
+        let (width, height) = self.graph_image_dimensions(&resource.key)?;
         let full = RuntimeClipRect {
             x: 0.0,
             y: 0.0,
-            width: image.width as f32,
-            height: image.height as f32,
+            width: width as f32,
+            height: height as f32,
         };
         let requested = resource.source_rect.unwrap_or(full);
         let x = requested.x.clamp(0.0, full.width);
@@ -7842,33 +8372,43 @@ impl RuntimeTraceApi {
         let (source_key, source_region) = self
             .resource_image_region(source)
             .map(|(key, region)| (key.to_string(), region))?;
-        let source_full = self.graph_images.get(&source_key)?;
-        let source_is_whole = source_region.x == 0.0
-            && source_region.y == 0.0
-            && source_region.width == source_full.width as f32
-            && source_region.height == source_full.height as f32;
+        self.ensure_graph_image_materialized(&source_key);
+        if !self.graph_images.contains_key(&source_key) {
+            return None;
+        }
         let composite_key = format!("runtime:bitmap:{destination}");
+        let destination_binding = self
+            .resource_image_region(destination)
+            .map(|(key, region)| (key.to_string(), region));
+        if let Some((ref dest_key, _)) = destination_binding {
+            self.ensure_graph_image_materialized(dest_key);
+        }
 
         // A load or region rebind can replace this slot while its previous
         // runtime image is still cached. Only the slot's current backing is
         // authoritative; otherwise old expression pixels survive a reload.
-        let dest_binding = self
-            .resource_image_region(destination)
-            .map(|(key, region)| (key.to_string(), region));
-        let dest_in_place = dest_binding.as_ref().is_some_and(|(key, region)| {
-            *key == composite_key
-                && *key != source_key
-                && self.graph_images.get(key).is_some_and(|img| {
-                    region.x == 0.0
-                        && region.y == 0.0
-                        && region.width == img.width as f32
-                        && region.height == img.height as f32
-                })
-        });
-        let mut destination_image = if dest_in_place {
-            self.graph_images.remove(&composite_key)?
-        } else if let Some((key, region)) = dest_binding {
-            crop_decoded_image(self.graph_images.get(&key)?, region)
+        // When the destination already owns its private `runtime:bitmap:{id}`
+        // image (not aliasing the source) with no sub-rect, mutate it in-place
+        // to avoid a multi-megabyte clone on every eye/mouth expression blit.
+        let covers_whole = |image: &DecodedImage, region: RuntimeClipRect| {
+            let rx = region.x.max(0.0) as u32;
+            let ry = region.y.max(0.0) as u32;
+            let rw = (region.width.max(0.0) as u32).min(image.width.saturating_sub(rx));
+            let rh = (region.height.max(0.0) as u32).min(image.height.saturating_sub(ry));
+            rx == 0 && ry == 0 && rw == image.width && rh == image.height
+        };
+        let mut destination_image = if let Some((key, region)) = destination_binding {
+            let can_mutate_in_place = key == composite_key
+                && source_key != composite_key
+                && self
+                    .graph_images
+                    .get(&composite_key)
+                    .is_some_and(|img| covers_whole(img, region));
+            if can_mutate_in_place {
+                self.graph_images.remove(&composite_key)?
+            } else {
+                crop_decoded_image(self.graph_images.get(&key)?, region)
+            }
         } else if let Some(surface) = self.graph_surfaces.get(&destination) {
             let width = surface.width.max(1.0) as u32;
             let height = surface.height.max(1.0) as u32;
@@ -7878,25 +8418,24 @@ impl RuntimeTraceApi {
                 rgba: vec![0; width as usize * height as usize * 4],
             }
         } else {
-            let width = (x.max(0) as u32)
-                .saturating_add(source_region.width.max(0.0) as u32)
-                .max(1);
-            let height = (y.max(0) as u32)
-                .saturating_add(source_region.height.max(0.0) as u32)
-                .max(1);
+            let source_ref = self.graph_images.get(&source_key)?;
+            let rx = source_region.x.max(0.0) as u32;
+            let ry = source_region.y.max(0.0) as u32;
+            let src_w = (source_region.width.max(0.0) as u32).min(source_ref.width.saturating_sub(rx));
+            let src_h = (source_region.height.max(0.0) as u32).min(source_ref.height.saturating_sub(ry));
+            let width = (x.max(0) as u32).saturating_add(src_w).max(1);
+            let height = (y.max(0) as u32).saturating_add(src_h).max(1);
             DecodedImage {
                 width,
                 height,
                 rgba: vec![0; width as usize * height as usize * 4],
             }
         };
-        let source_image: std::borrow::Cow<'_, DecodedImage> = if source_is_whole {
-            std::borrow::Cow::Borrowed(self.graph_images.get(&source_key)?)
+        let source_ref = self.graph_images.get(&source_key)?;
+        let source_image: std::borrow::Cow<'_, DecodedImage> = if covers_whole(source_ref, source_region) {
+            std::borrow::Cow::Borrowed(source_ref)
         } else {
-            std::borrow::Cow::Owned(crop_decoded_image(
-                self.graph_images.get(&source_key)?,
-                source_region,
-            ))
+            std::borrow::Cow::Owned(crop_decoded_image(source_ref, source_region))
         };
 
         // sub_40A9E0: integer kernels of the target bitmap library. The
@@ -7970,36 +8509,24 @@ impl RuntimeTraceApi {
 
     fn update_transition_node_image(&mut self, node: i32) -> Option<String> {
         let transition = *self.graph_transition_nodes.get(&node)?;
-        let primary = self.graph_bitmap_image(transition.primary_resource)?;
-        let secondary = self.graph_bitmap_image(transition.secondary_resource)?;
-        if (primary.width, primary.height) != (secondary.width, secondary.height) {
-            // CDspObjSprite::ConfigureMode1 (sub_4274A0) rejects mismatched
-            // bitmap dimensions with 0x80000003.  Clipping to the common
-            // rectangle can turn a character sprite into a tiny/empty layer
-            // and hides a real script/resource error.
-            tracing::warn!(
-                node,
-                primary = ?(primary.width, primary.height),
-                secondary = ?(secondary.width, secondary.height),
-                "sprite mode-1 source dimensions do not match"
-            );
-            return None;
-        }
-        if !matches!(transition.blend_selector, -1..=3)
-            && std::env::var_os("TRACE_REVERSE_GAPS").is_some()
+        if let Some((pk, _)) = self
+            .resource_image_region(transition.primary_resource)
+            .map(|(k, r)| (k.to_string(), r))
         {
-            tracing::warn!(
-                node,
-                transition_mode = transition.blend_selector,
-                "sprite mode-1 transition selector is outside the recovered SetAlpha cases"
-            );
+            self.ensure_graph_image_materialized(&pk);
         }
-        // CDspObjSprite mode 1 stores the cross-fade control at +0x240
-        // (this[144]). The ordinary CDspObj alpha at +0xAC is a separate
-        // transparency gate applied after the two bitmaps are combined.
-        // The mode-1 draw (sub_4258D0 case 1) mixes through sub_40C0F0 with
-        // +0x240, the same integer kernel as the mode-5/6 cache. Bitmaps of
-        // an untracked format keep the portable mix.
+        if let Some((sk, _)) = self
+            .resource_image_region(transition.secondary_resource)
+            .map(|(k, r)| (k.to_string(), r))
+        {
+            self.ensure_graph_image_materialized(&sk);
+        }
+        let key = format!("runtime:transition:{node}");
+        let mut out_image = self.graph_images.remove(&key).unwrap_or(DecodedImage {
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+        });
         let format = self
             .bitmap_formats
             .get(&transition.primary_resource)
@@ -8007,21 +8534,44 @@ impl RuntimeTraceApi {
             .filter(|format| {
                 self.bitmap_formats.get(&transition.secondary_resource) == Some(format)
             });
-        let image = format
-            .and_then(|format| {
-                bitmap_blend::crossfade_cache(
+        let image = {
+            let primary = self.graph_bitmap_pixels(transition.primary_resource)?;
+            let secondary = self.graph_bitmap_pixels(transition.secondary_resource)?;
+            if (primary.width, primary.height) != (secondary.width, secondary.height) {
+                tracing::warn!(
+                    node,
+                    primary = ?(primary.width, primary.height),
+                    secondary = ?(secondary.width, secondary.height),
+                    "sprite mode-1 source dimensions do not match"
+                );
+                return None;
+            }
+            static TRACE_GAPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if !matches!(transition.blend_selector, -1..=3)
+                && *TRACE_GAPS.get_or_init(|| std::env::var_os("TRACE_REVERSE_GAPS").is_some())
+            {
+                tracing::warn!(
+                    node,
+                    transition_mode = transition.blend_selector,
+                    "sprite mode-1 transition selector is outside the recovered SetAlpha cases"
+                );
+            }
+            if let Some(fmt) = format
+                && bitmap_blend::crossfade_cache_into(
+                    &mut out_image,
                     &primary,
                     &secondary,
-                    format,
+                    fmt,
                     transition.alpha_multiplier.clamp(0, 256),
                 )
-            })
-            .unwrap_or_else(|| {
+            {
+                out_image
+            } else {
                 crossfade_decoded_images(&primary, &secondary, transition.alpha_multiplier)
-            });
+            }
+        };
         let width = image.width as f32;
         let height = image.height as f32;
-        let key = format!("runtime:transition:{node}");
         self.store_graph_image(key.clone(), image);
         if let Some(layer) = self.graph_layers.get_mut(&node) {
             layer.key = key.clone();
@@ -8318,94 +8868,49 @@ impl RuntimeTraceApi {
     }
 
     fn sync_display_tree_from_runtime(&mut self) {
-        let object_handles = self
-            .graph_object_enabled
+        let display_tree = &mut self.display_tree;
+        let graph_object_enabled = &self.graph_object_enabled;
+        for (&handle, &enabled) in graph_object_enabled {
+            display_tree.sync_object_enabled(handle, enabled);
+        }
+        for &handle in self
+            .graph_object_draw_enabled
             .keys()
-            .chain(self.graph_object_draw_enabled.keys())
             .chain(self.graph_object_properties.keys())
             .chain(self.graph_object_layers.keys())
-            .copied()
-            .collect::<BTreeSet<_>>();
-        for handle in object_handles {
-            self.display_tree.register_inferred(handle);
-            let enabled = self
-                .graph_object_enabled
-                .get(&handle)
-                .copied()
-                .unwrap_or(true);
-            self.display_tree.set_enabled(handle, enabled);
-        }
-
-        let layers = self
-            .graph_layers
-            .iter()
-            .map(|(&handle, layer)| {
-                (
-                    handle,
-                    layer.owner_object,
-                    layer.enabled,
-                    layer.z.saturating_add(layer.transform_z),
-                )
-            })
-            .collect::<Vec<_>>();
-        for (handle, owner, enabled, depth) in layers {
-            self.display_tree
-                .register(handle, NativeDisplayKind::Sprite);
-            self.display_tree.set_enabled(handle, enabled);
-            self.display_tree.set_chain_depth(handle, depth);
-            if let Some(owner) = owner.filter(|owner| *owner != handle) {
-                self.display_tree.register_inferred(owner);
-                let _ = self.display_tree.set_parent(handle, owner);
-            } else if owner.is_none() {
-                let _ = self.display_tree.set_parent(handle, 0);
+        {
+            if !graph_object_enabled.contains_key(&handle) {
+                display_tree.sync_object_enabled(handle, true);
             }
-            // A real CDspObjSprite mode-1 layer uses the native Sprite handle
-            // for both the display object and its portable layer key.  Its
-            // `owner_object == handle` relation describes ownership only; it
-            // is not a native parent/child edge.  Do not attempt
-            // set_parent(handle, handle), and—more importantly—do not replace
-            // an existing target group parent when synchronizing that layer.
         }
 
-        let surfaces = self
-            .graph_surfaces
-            .iter()
-            .map(|(&handle, surface)| {
-                (
-                    handle,
-                    surface.parent_surface,
-                    surface.local_x,
-                    surface.local_y,
-                    surface.x,
-                    surface.y,
-                    surface.enabled,
-                    surface.z,
-                )
-            })
-            .collect::<Vec<_>>();
-        for (handle, parent, local_x, local_y, absolute_x, absolute_y, enabled, depth) in surfaces {
-            self.display_tree
-                .register(handle, NativeDisplayKind::Window);
-            let (tree_x, tree_y) = if parent.is_some() {
-                (local_x, local_y)
+        for (&handle, layer) in &self.graph_layers {
+            display_tree.sync_layer(
+                handle,
+                layer.owner_object,
+                layer.enabled,
+                layer.z.saturating_add(layer.transform_z),
+            );
+        }
+
+        for (&handle, surface) in &self.graph_surfaces {
+            let (tree_x, tree_y) = if surface.parent_surface.is_some() {
+                (surface.local_x, surface.local_y)
             } else {
-                (absolute_x, absolute_y)
+                (surface.x, surface.y)
             };
-            self.display_tree.set_local_position(handle, tree_x, tree_y);
-            self.display_tree.set_enabled(handle, enabled);
-            self.display_tree.set_chain_depth(handle, depth);
-            if let Some(parent) = parent {
-                self.display_tree.register_inferred(parent);
-                let _ = self.display_tree.set_parent(handle, parent);
-            } else {
-                let _ = self.display_tree.set_parent(handle, 0);
-            }
+            display_tree.sync_surface(
+                handle,
+                surface.parent_surface,
+                tree_x,
+                tree_y,
+                surface.enabled,
+                surface.z,
+            );
         }
 
         for (child, parent) in self.graph_links.relations() {
-            self.display_tree.register_inferred(child);
-            self.display_tree.register_inferred(parent);
-            let _ = self.display_tree.set_parent(child, parent);
+            display_tree.sync_link_parent(child, parent);
         }
     }
 
@@ -10053,7 +10558,7 @@ impl RuntimeEngine {
                     .unwrap_or(ethornell_vm::DEFAULT_COOPERATIVE_WATCHDOG_STEPS),
                 trace,
                 fail_on_stub,
-                collect_diagnostics: trace || fail_on_stub,
+                collect_diagnostics: trace,
             },
             last_report: None,
             encoding,
@@ -10146,7 +10651,8 @@ impl RuntimeEngine {
         // Do not freeze the entire interpreter merely because a display object
         // is animating. Native CProcedure state blocks only the calling BP
         // thread; unrelated asynchronous threads and scheduler work continue.
-        // `Vm::run_loaded` already polls the pending native procedure.
+        // `Vm::run_loaded_trusted` already polls the pending native procedure
+        // and avoids re-cloning the full operand stack every frame.
         let report = self.vm.run_loaded(&mut self.api, &self.options);
         self.api
             .observe_running_program_for_title(report.program.as_str());
@@ -10244,6 +10750,10 @@ impl RuntimeEngine {
         // engine pause/jump filtering. Modal-host waits do not add records.
         self.api.native_system.frame_history.push_front(audio_elapsed_ms as u32 as i32);
         self.api.native_system.frame_history.truncate(600);
+        let prev_defer_backf = self.api.defer_backf_refresh;
+        let prev_defer_mode5 = self.api.defer_mode5_resync;
+        self.api.defer_backf_refresh = true;
+        self.api.defer_mode5_resync = true;
         let mut changes = self.api.display_changes;
         let mut report = self.run_native_pass(pacing, elapsed_ms);
         // Input edges are visible for one cooperative main-loop pass.
@@ -10278,7 +10788,12 @@ impl RuntimeEngine {
             report.last_report = pass.last_report;
             extra_passes += 1;
         }
+        self.api.defer_backf_refresh = prev_defer_backf;
+        self.api.defer_mode5_resync = prev_defer_mode5;
+        self.api.flush_deferred_backf();
+        self.api.flush_deferred_mode5();
         self.api.sync_display_tree_from_runtime();
+        self.api.materialize_active_draw_images();
         self.api.refresh_aux_masked_sprites();
         self.api.refresh_aux_masked_mode5_sprites();
         self.api.refresh_linked_sprite_masks();
@@ -18611,6 +19126,75 @@ mod input_tests {
     }
 
     #[test]
+    fn deferred_bitmap_crop_keeps_its_source_pixels_after_replacement_and_release() {
+        const ATLAS: &str = "ui.arc:sheet";
+        const RED: [u8; 4] = [255, 0, 0, 255];
+        const GREEN: [u8; 4] = [0, 255, 0, 255];
+        let root = std::env::temp_dir().join(format!("ethornell-lazy-crop-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut image = vec![0; 16];
+        image[0..2].copy_from_slice(&2u16.to_le_bytes());
+        image[2..4].copy_from_slice(&1u16.to_le_bytes());
+        image[4..6].copy_from_slice(&32u16.to_le_bytes());
+        image[8..10].copy_from_slice(&2u16.to_le_bytes());
+        image.extend([0, 0, 255, 255, 0, 255, 0, 255]);
+        let mut archive = b"PackFile    ".to_vec();
+        archive.extend(1u32.to_le_bytes());
+        let mut record = [0; 0x20];
+        record[..5].copy_from_slice(b"sheet");
+        record[0x14..0x18].copy_from_slice(&(image.len() as u32).to_le_bytes());
+        archive.extend(record);
+        archive.extend(image);
+        std::fs::write(root.join("ui.arc"), archive).unwrap();
+
+        let manager = ethornell_archive::ResourceManager::open_game(&root).unwrap();
+        let entry = manager.find_in_archive("ui.arc", "sheet").unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        assert!(api.load_graph_image_resource(101, "ui.arc", "sheet"));
+        // Exercise the deferred path on test hosts as well as Vita.
+        if api.graph_images.remove(ATLAS).is_some() {
+            #[cfg(target_os = "vita")]
+            api.immutable_archive_image_keys.remove(ATLAS);
+            api.lazy_graph_images.insert(
+                ATLAS.into(),
+                super::LazyGraphImage::Archive {
+                    entry,
+                    width: 2,
+                    height: 1,
+                },
+            );
+        }
+        let atlas_revision = api.graph_image_revisions[ATLAS];
+        assert_eq!(api.create_native_bitmap_region(102, 101, 0, 0, 1, 1), 0);
+        assert_eq!(api.create_native_bitmap_region(103, 102, 0, 0, 1, 1), 0);
+        assert_eq!(api.create_native_bitmap_region(104, 102, 0, 0, 1, 1), 0);
+        assert_eq!(api.create_native_bitmap_region(105, 101, 1, 0, 1, 1), 0);
+
+        api.recreate_native_bitmap(102, 1, 1, 2);
+        assert_eq!(api.graph_bitmap_image(103).unwrap().rgba, RED);
+        assert!(api.ensure_graph_image_materialized("runtime:bitmap:103"));
+        assert_eq!(api.graph_bitmap_image(103).unwrap().rgba, RED);
+        assert_eq!(api.graph_bitmap_image(102).unwrap().rgba, [0; 4]);
+
+        assert!(api.ensure_graph_image_materialized("runtime:bitmap:105"));
+        assert_eq!(api.graph_bitmap_image(105).unwrap().rgba, GREEN);
+        assert_eq!(api.graph_image_revisions[ATLAS], atlas_revision);
+
+        for bitmap in [101, 102] {
+            call_graph(&mut api, 0x90, 0x12, &mut vec![Value::Int(bitmap)]).unwrap();
+        }
+        assert!(api.ensure_graph_image_materialized("runtime:bitmap:104"));
+        assert_eq!(api.graph_bitmap_image(104).unwrap().rgba, RED);
+        for released in [ATLAS, "runtime:bitmap:102"] {
+            assert!(!api.graph_images.contains_key(released));
+            assert!(!api.lazy_graph_images.contains_key(released));
+        }
+        drop(api);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn cached_resource_load_preserves_recovered_native_bitmap_format() {
         let manager =
             ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
@@ -26656,7 +27240,7 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
     }
 
     fn read_bitmap_pixel(&mut self, bitmap: i32, x: i32, y: i32) -> Option<[u8; 4]> {
-        let image = self.graph_bitmap_image(bitmap)?;
+        let image = self.graph_bitmap_pixels(bitmap)?;
         if x < 0 || y < 0 || x as u32 >= image.width || y as u32 >= image.height {
             return None;
         }
@@ -27749,8 +28333,13 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 self.bitmap_dimensions.remove(&bitmap_id);
                 self.bitmap_formats.remove(&bitmap_id);
                 self.reset_bitmap_auxiliary_pair(bitmap_id);
+                let prev_res = self.graph_resources.remove(&bitmap_id);
                 let existed = self.graph_surfaces.remove(&bitmap_id).is_some()
-                    | self.graph_resources.remove(&bitmap_id).is_some();
+                    | prev_res.is_some();
+                if let Some(old) = prev_res {
+                    self.evict_graph_image_if_unreferenced(&old.key);
+                }
+                self.remove_bitmap_derived_images(bitmap_id);
                 tracing::debug!(bitmap_id, existed, "GraphReleaseBitmap");
                 return Ok(ethornell_vm::Value::Int(i32::from(existed)));
             }
@@ -27900,10 +28489,10 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                             _ => unreachable!("validated native bitmap status"),
                         }));
                     }
+                    let log_info = tracing::enabled!(tracing::Level::INFO);
                     let source_key = self.resolve_resource_key(source).map(str::to_owned);
                     let source_format = self.bitmap_formats.get(&source).copied();
                     let destination_format = self.bitmap_formats.get(&destination).copied();
-                    let log_info = tracing::enabled!(tracing::Level::INFO);
                     let source_stats = log_info
                         .then(|| self.graph_bitmap_pixel_stats(source))
                         .flatten();

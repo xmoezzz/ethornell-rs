@@ -950,8 +950,15 @@ impl<'w> Renderer<'w> {
                         handle
                     } else {
                         self.font_fallback.require_coverage(&self.font, &text)?;
-                        let mut image = rasterize_text(
-                            &self.font, &self.font_fallback, &text, size, line_height, color, &styles,
+                        let mut image = rasterize_text_with_cache(
+                            &self.font,
+                            &self.font_fallback,
+                            &text,
+                            size,
+                            line_height,
+                            color,
+                            &styles,
+                            None,
                         );
                         if let Some(glow) = glow {
                             image = apply_text_glow(&image, glow);

@@ -57,26 +57,32 @@ impl RuntimeTraceApi {
     /// slot through `sub_407CF0` before allocating the replacement storage.
     /// Keep this replacement operation centralized so stale resource bindings
     /// cannot survive a same-handle bitmap creation.
-    pub(crate) fn recreate_native_bitmap(
+    pub(crate) fn init_native_bitmap_slot_metadata(
         &mut self,
         bitmap: i32,
         width: u32,
         height: u32,
         format: i32,
-    ) {
+    ) -> String {
         self.clear_bitmap_text(bitmap);
         self.remove_surface_control_layers(bitmap);
         self.surface_text_states.remove(&bitmap);
         self.surface_text_buffers.remove(&bitmap);
         self.detach_graph_surface_relations(bitmap);
         self.effects.remove_bitmap(bitmap);
-        self.graph_resources.remove(&bitmap);
+        let prev_res = self.graph_resources.remove(&bitmap);
         self.graph_bindings.remove(&bitmap);
         self.graph_config.bitmap_priorities.remove(&bitmap);
         self.reset_bitmap_auxiliary_pair(bitmap);
 
         let key = format!("runtime:bitmap:{bitmap}");
+        if let Some(old) = prev_res {
+            if old.key != key {
+                self.evict_graph_image_if_unreferenced(&old.key);
+            }
+        }
         self.graph_images.remove(&key);
+        self.lazy_graph_images.remove(&key);
         self.graph_image_revisions.remove(&key);
 
         self.bitmap_dimensions.insert(bitmap, (width, height));
@@ -84,7 +90,17 @@ impl RuntimeTraceApi {
         let mut surface = RuntimeSurface::bitmap(bitmap, width as f32, height as f32);
         surface.resource_id = Some(bitmap);
         self.graph_surfaces.insert(bitmap, surface);
+        key
+    }
 
+    pub(crate) fn recreate_native_bitmap(
+        &mut self,
+        bitmap: i32,
+        width: u32,
+        height: u32,
+        format: i32,
+    ) {
+        let key = self.init_native_bitmap_slot_metadata(bitmap, width, height, format);
         self.store_graph_image(
             key.clone(),
             DecodedImage {
@@ -149,9 +165,48 @@ impl RuntimeTraceApi {
         else {
             return 1;
         };
-        let Some(source_image) = self.graph_bitmap_image(source) else {
-            return 2;
-        };
+        let format = source_info.format as i32;
+        if !matches!(format, 4 | 6)
+            && !self.surface_text_states.contains_key(&source)
+            && !self.surface_text_buffers.contains_key(&source)
+        {
+            if let Some((src_key, src_revision, src_lazy)) = self
+                .graph_resources
+                .get(&source)
+                .filter(|r| r.source_rect.is_none() && !self.graph_images.contains_key(&r.key))
+                .and_then(|r| {
+                    let revision = *self.graph_image_revisions.get(&r.key)?;
+                    self.lazy_graph_images
+                        .get(&r.key)
+                        .map(|lazy| (r.key.clone(), revision, lazy.clone()))
+                })
+            {
+                let key =
+                    self.init_native_bitmap_slot_metadata(destination, width, height, format);
+                let revision = self.next_graph_image_revision;
+                self.next_graph_image_revision =
+                    self.next_graph_image_revision.wrapping_add(1).max(1);
+                self.lazy_graph_images.insert(
+                    key.clone(),
+                    crate::LazyGraphImage::Crop {
+                        source: Box::new(src_lazy),
+                        source_key: src_key,
+                        source_revision: src_revision,
+                        x,
+                        y,
+                        width,
+                        height,
+                        format,
+                    },
+                );
+                self.graph_image_revisions.insert(key.clone(), revision);
+                self.graph_resources
+                    .insert(destination, RuntimeGraphResource::whole(key));
+                self.refresh_bitmap_nodes(destination);
+                return 0;
+            }
+        }
+
         let mut rgba = Vec::new();
         if rgba.try_reserve_exact(pixel_count).is_err() {
             return 1;
@@ -162,12 +217,43 @@ impl RuntimeTraceApi {
             height,
             rgba,
         };
-        // sub_4033A0 creates the destination in the source's format and
-        // copies with mode 0x80 at (-x, -y): a raw row copy (sub_40ADF0).
-        let format = source_info.format as i32;
-        crate::bitmap_blend::blit_copy(&mut destination_image, format, &source_image, format, -x, -y);
+        // Fast path: borrow whole source image directly from `self.graph_images`
+        // without cloning a multi-megabyte sheet on every cropped button.
+        let borrowed_copy = if let Some(src_res) = self
+            .resolve_graph_resource(source)
+            .filter(|r| r.source_rect.is_none())
+        {
+            if let Some(src_img) = self.graph_images.get(&src_res.key) {
+                crate::bitmap_blend::blit_copy(
+                    &mut destination_image,
+                    format,
+                    src_img,
+                    format,
+                    -x,
+                    -y,
+                );
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !borrowed_copy {
+            let Some(source_image) = self.graph_bitmap_image(source) else {
+                return 2;
+            };
+            crate::bitmap_blend::blit_copy(
+                &mut destination_image,
+                format,
+                &source_image,
+                format,
+                -x,
+                -y,
+            );
+        }
 
-        self.recreate_native_bitmap(destination, width, height, format);
+        let key = self.init_native_bitmap_slot_metadata(destination, width, height, format);
         // Formats 4 and 6 keep their samples in the effect maps; the raw copy
         // moves those samples as well.
         match format {
@@ -178,7 +264,6 @@ impl RuntimeTraceApi {
         if matches!(format, 4 | 6) {
             self.effects.copy_vector_map(destination, source, -x, -y);
         }
-        let key = format!("runtime:bitmap:{destination}");
         self.store_graph_image(key.clone(), destination_image);
         self.graph_resources
             .insert(destination, RuntimeGraphResource::whole(key));
