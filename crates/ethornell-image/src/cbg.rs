@@ -2,8 +2,12 @@ use crate::{DecodedImage, parse_cbg_metadata};
 use ethornell_core::{EthornellError, Result};
 
 pub(crate) mod bf_movie;
+mod mt;
 
 pub fn decode_cbg(data: &[u8]) -> Result<DecodedImage> {
+    if data.starts_with(b"CompressedBG_MT\0") {
+        return mt::decode_cbg_mt(data);
+    }
     let meta = parse_cbg_metadata(data)?;
     let version = meta.version.unwrap_or(0);
     if version > 2 {
@@ -28,6 +32,9 @@ pub fn decode_cbg(data: &[u8]) -> Result<DecodedImage> {
 /// followed by native BGR/word/gray bytes. This deliberately avoids a display
 /// RGBA round-trip for 16-bit data.
 pub fn decode_native_buffer(data: &[u8]) -> Result<Vec<u8>> {
+    if data.starts_with(b"CompressedBG_MT\0") {
+        return mt::decode_cbg_mt_native_buffer(data);
+    }
     let meta = parse_cbg_metadata(data)?;
     let mut decoder = CbgV2Decoder::new(data)?;
     let pixels = if meta.version.unwrap_or(0) < 2 {
@@ -70,6 +77,58 @@ pub fn decode_native_buffer(data: &[u8]) -> Result<Vec<u8>> {
         0,
     );
     Ok(output)
+}
+
+fn pixels_to_rgba(sampled: &[u8], width: u32, height: u32, bpp: u32) -> Result<DecodedImage> {
+    let mut rgba = vec![0u8; width as usize * height as usize * 4];
+    match bpp {
+        32 => {
+            for (src, dst) in sampled.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = src[3];
+            }
+        }
+        24 => {
+            for (src, dst) in sampled.chunks_exact(3).zip(rgba.chunks_exact_mut(4)) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = 0xff;
+            }
+        }
+        8 => {
+            for (src, dst) in sampled.iter().zip(rgba.chunks_exact_mut(4)) {
+                dst[0] = *src;
+                dst[1] = *src;
+                dst[2] = *src;
+                dst[3] = 0xff;
+            }
+        }
+        16 => {
+            for (src, dst) in sampled.chunks_exact(2).zip(rgba.chunks_exact_mut(4)) {
+                let pixel = u16::from_le_bytes([src[0], src[1]]);
+                let blue = ((pixel & 0x1f) as u32 * 255 / 31) as u8;
+                let green = (((pixel >> 5) & 0x3f) as u32 * 255 / 63) as u8;
+                let red = (((pixel >> 11) & 0x1f) as u32 * 255 / 31) as u8;
+                dst[0] = red;
+                dst[1] = green;
+                dst[2] = blue;
+                dst[3] = 0xff;
+            }
+        }
+        _ => {
+            return Err(EthornellError::UnsupportedFormat(format!(
+                "CBG bpp {bpp} is not supported"
+            )));
+        }
+    }
+    Ok(DecodedImage {
+        width,
+        height,
+        rgba,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -152,51 +211,12 @@ impl<'a> CbgV2Decoder<'a> {
 
     fn unpack_v1(&mut self) -> Result<DecodedImage> {
         let sampled = self.unpack_v1_pixels()?;
-        let mut rgba = vec![0u8; self.header.width as usize * self.header.height as usize * 4];
-        match self.header.bpp {
-            32 => {
-                for (src, dst) in sampled.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
-                    dst[0] = src[2];
-                    dst[1] = src[1];
-                    dst[2] = src[0];
-                    dst[3] = src[3];
-                }
-            }
-            24 => {
-                for (src, dst) in sampled.chunks_exact(3).zip(rgba.chunks_exact_mut(4)) {
-                    dst[0] = src[2];
-                    dst[1] = src[1];
-                    dst[2] = src[0];
-                    dst[3] = 0xff;
-                }
-            }
-            8 => {
-                for (src, dst) in sampled.iter().zip(rgba.chunks_exact_mut(4)) {
-                    dst[0] = *src;
-                    dst[1] = *src;
-                    dst[2] = *src;
-                    dst[3] = 0xff;
-                }
-            }
-            16 => {
-                for (src, dst) in sampled.chunks_exact(2).zip(rgba.chunks_exact_mut(4)) {
-                    let pixel = u16::from_le_bytes([src[0], src[1]]);
-                    let blue = ((pixel & 0x1f) as u32 * 255 / 31) as u8;
-                    let green = (((pixel >> 5) & 0x3f) as u32 * 255 / 63) as u8;
-                    let red = (((pixel >> 11) & 0x1f) as u32 * 255 / 31) as u8;
-                    dst[0] = red;
-                    dst[1] = green;
-                    dst[2] = blue;
-                    dst[3] = 0xff;
-                }
-            }
-            _ => unreachable!(),
-        }
-        Ok(DecodedImage {
-            width: self.header.width,
-            height: self.header.height,
-            rgba,
-        })
+        pixels_to_rgba(
+            &sampled,
+            self.header.width,
+            self.header.height,
+            self.header.bpp,
+        )
     }
 
     fn unpack_v2(&mut self) -> Result<DecodedImage> {
@@ -809,6 +829,10 @@ impl HuffmanTree {
     }
 
     fn decode_token(&self, stream: &mut MsbBitStream<'_>) -> Result<usize> {
+        self.decode_token_with(|| stream.get_next_bit())
+    }
+
+    fn decode_token_with(&self, mut next_bit: impl FnMut() -> Result<bool>) -> Result<usize> {
         let mut node_index = self.nodes.len().saturating_sub(1);
         loop {
             let node = self
@@ -818,7 +842,7 @@ impl HuffmanTree {
             if !node.is_parent {
                 return Ok(node_index);
             }
-            let bit = stream.get_next_bit()?;
+            let bit = next_bit()?;
             node_index = if bit {
                 node.right_index
             } else {
@@ -877,6 +901,11 @@ impl<'a> Reader<'a> {
     fn read_i32(&mut self) -> Result<i32> {
         let bytes = self.read_bytes(4)?;
         Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn read_u32(&mut self) -> Result<u32> {
+        let bytes = self.read_bytes(4)?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 }
 

@@ -330,6 +330,7 @@ impl RuntimeTraceApi {
                             self.replace_graph_bitmap_pixels(bitmap, pixels);
                         }
                         self.clear_bitmap_text(bitmap);
+                        self.refresh_aux_masked_mode5_sprites();
                         self.refresh_linked_sprite_masks();
                         self.refresh_native_sprite_filters();
                         self.refresh_native_filters();
@@ -600,7 +601,7 @@ impl RuntimeTraceApi {
                 if let [destination, source] = args.as_slice() {
                     // sub_4823D0 -> sub_403450: a missing source (2), a
                     // destination that cannot be created (1) are fatal.
-                    if self.graph_bitmap_image(*source).is_none() {
+                    if self.resource_image_region(*source).is_none() {
                         return Some(Err(ethornell_vm::VmError::Runtime(format!(
                             "指定された複写元ビットマップ [ {source} ] は無効です"
                         ))));
@@ -2770,6 +2771,7 @@ impl RuntimeTraceApi {
     /// sub_428320(-1): Sprite+0x154 = 0, +0x158 = -1; +0x160 stays.
     pub(super) fn graph91_clear_sprite_mask(&mut self, sprite: i32) {
         self.discard_linked_sprite_draw(sprite);
+        self.discard_aux_masked_mode5_draw(sprite);
         if let Some((key, _)) = self.aux_masked_sprites.remove(&sprite) {
             self.graph_images.remove(&key);
             self.graph_image_revisions.remove(&key);

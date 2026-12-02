@@ -1,5 +1,5 @@
 use byteorder::{LittleEndian, ReadBytesExt};
-use encoding_rs::SHIFT_JIS;
+use encoding_rs::{Encoding, SHIFT_JIS};
 use ethornell_core::{EthornellError, GameRoot, Result};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -15,6 +15,7 @@ pub const MAGIC_PACK_FILE: &[u8] = b"PackFile";
 pub const MAGIC_PACK_FILE_FULL: &[u8] = b"PackFile    ";
 pub const MAGIC_BURIKO_ARC20: &[u8] = b"BURIKO ARC20";
 pub const MAGIC_COMPRESSED_BG: &[u8] = b"CompressedBG___";
+pub const MAGIC_COMPRESSED_BG_MT: &[u8] = b"CompressedBG_MT\0";
 pub const MAGIC_DSC_FORMAT: &[u8] = b"DSC FORMAT 1.00";
 pub const MAGIC_COMPILED_SCRIPT: &[u8] = b"BurikoCompiledScriptVer1.00";
 
@@ -331,11 +332,20 @@ impl ResourceManager {
         files: Vec<(PathBuf, fs::File)>,
         limits: ResourceBudget,
     ) -> Result<Self> {
+        Self::from_authorized_files_with_encoding(root, files, limits, SHIFT_JIS)
+    }
+
+    pub fn from_authorized_files_with_encoding(
+        root: PathBuf,
+        files: Vec<(PathBuf, fs::File)>,
+        limits: ResourceBudget,
+        encoding: &'static Encoding,
+    ) -> Result<Self> {
         let sources = files
             .into_iter()
             .map(|(path, file)| (path, Box::new(file) as Box<dyn ArchiveSource>))
             .collect();
-        Self::from_authorized_sources_with_limits(root, sources, limits)
+        Self::from_authorized_sources_with_encoding(root, sources, limits, encoding)
     }
 
     /// Like `from_authorized_files_with_limits`, for archives that are not
@@ -344,6 +354,15 @@ impl ResourceManager {
         root: PathBuf,
         files: Vec<(PathBuf, Box<dyn ArchiveSource>)>,
         limits: ResourceBudget,
+    ) -> Result<Self> {
+        Self::from_authorized_sources_with_encoding(root, files, limits, SHIFT_JIS)
+    }
+
+    pub fn from_authorized_sources_with_encoding(
+        root: PathBuf,
+        files: Vec<(PathBuf, Box<dyn ArchiveSource>)>,
+        limits: ResourceBudget,
+        encoding: &'static Encoding,
     ) -> Result<Self> {
         check_limit(
             files.len() as u64,
@@ -364,7 +383,7 @@ impl ResourceManager {
             if format == ArchiveFormat::Unknown {
                 continue;
             }
-            let index = read_index_from_file(&path, file.as_mut(), format, &limits, &mut usage)?;
+            let index = read_index_from_file(&path, file.as_mut(), format, &limits, &mut usage, encoding)?;
             archives.push(index);
             archive_files.push(Mutex::new(file));
         }
@@ -389,6 +408,14 @@ impl ResourceManager {
     }
 
     pub fn open_game_with_limits(root: impl AsRef<Path>, limits: ResourceBudget) -> Result<Self> {
+        Self::open_game_with_encoding(root, limits, SHIFT_JIS)
+    }
+
+    pub fn open_game_with_encoding(
+        root: impl AsRef<Path>,
+        limits: ResourceBudget,
+        encoding: &'static Encoding,
+    ) -> Result<Self> {
         let game = GameRoot::new(root.as_ref().to_path_buf())?;
         let mut files = Vec::new();
         for path in archive_paths(&game)? {
@@ -400,7 +427,7 @@ impl ResourceManager {
             let file = fs::File::open(&path)?;
             files.push((path, file));
         }
-        Self::from_authorized_files_with_limits(game.path().to_path_buf(), files, limits)
+        Self::from_authorized_files_with_encoding(game.path().to_path_buf(), files, limits, encoding)
     }
 
     pub fn limits(&self) -> ResourceBudget {
@@ -1088,7 +1115,7 @@ pub fn detect_magic(buf: &[u8]) -> MagicKind {
         MagicKind::BurikoArc20
     } else if buf.starts_with(MAGIC_PACK_FILE) {
         MagicKind::PackFile
-    } else if buf.starts_with(MAGIC_COMPRESSED_BG) {
+    } else if buf.starts_with(MAGIC_COMPRESSED_BG) || buf.starts_with(MAGIC_COMPRESSED_BG_MT) {
         MagicKind::CompressedBg
     } else if buf.starts_with(MAGIC_DSC_FORMAT) {
         MagicKind::DscFormat
@@ -1145,7 +1172,7 @@ pub fn read_archive_index_with_limits(path: &Path, limits: ResourceBudget) -> Re
     let mut magic = [0u8; 12];
     file.read_exact(&mut magic)?;
     let format = detect_archive_format_from_bytes(&magic);
-    read_index_from_file(path, &mut file, format, &limits, &mut IndexUsage::default())
+    read_index_from_file(path, &mut file, format, &limits, &mut IndexUsage::default(), SHIFT_JIS)
 }
 
 fn read_index_from_file<R: ArchiveSource + ?Sized>(
@@ -1154,6 +1181,7 @@ fn read_index_from_file<R: ArchiveSource + ?Sized>(
     format: ArchiveFormat,
     limits: &ResourceBudget,
     usage: &mut IndexUsage,
+    encoding: &'static Encoding,
 ) -> Result<ArchiveIndex> {
     let (record_size, name_size) = match format {
         ArchiveFormat::PackFile => (0x20u64, 0x10usize),
@@ -1217,7 +1245,7 @@ fn read_index_from_file<R: ArchiveSource + ?Sized>(
         .try_reserve_exact(count as usize)
         .map_err(|err| EthornellError::Parse(format!("archive index allocation failed: {err}")))?;
     for _ in 0..count {
-        let name = read_name(file, name_size)?;
+        let name = read_name(file, name_size, encoding)?;
         let relative_offset = file.read_u32::<LittleEndian>()?;
         let size = file.read_u32::<LittleEndian>()?;
         let mut tail = [0u8; 24];
@@ -1244,11 +1272,11 @@ fn read_index_from_file<R: ArchiveSource + ?Sized>(
     })
 }
 
-fn read_name<R: ArchiveSource + ?Sized>(file: &mut R, len: usize) -> Result<String> {
+fn read_name<R: ArchiveSource + ?Sized>(file: &mut R, len: usize, encoding: &'static Encoding) -> Result<String> {
     let mut bytes = vec![0u8; len];
     file.read_exact(&mut bytes)?;
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    let (decoded, _, _) = SHIFT_JIS.decode(&bytes[..end]);
+    let (decoded, _) = encoding.decode_without_bom_handling(&bytes[..end]);
     Ok(decoded.trim_end_matches('\0').to_string())
 }
 
@@ -2143,6 +2171,7 @@ mod tests {
                 format,
                 &ResourceBudget::default(),
                 &mut usage,
+                SHIFT_JIS,
             )
             .unwrap();
             let mut files = fixture.files();

@@ -330,7 +330,10 @@ impl FilePolicy {
     pub fn validate_resource_tree(&self) -> io::Result<()> {
         Ok(())
     }
-    pub fn open_manager(&self) -> ethornell_core::Result<ethornell_archive::ResourceManager> {
+    pub fn open_manager_with_encoding(
+        &self,
+        encoding: &'static encoding_rs::Encoding,
+    ) -> ethornell_core::Result<ethornell_archive::ResourceManager> {
         use std::io::{Seek, SeekFrom};
         let mut files = Vec::new();
         for (actual, len) in self.hosted.resource_tree.files.values() {
@@ -349,10 +352,11 @@ impl FilePolicy {
             files.push((self.resource.join(actual), source));
         }
         files.sort_by(|a, b| a.0.cmp(&b.0));
-        ethornell_archive::ResourceManager::from_authorized_sources_with_limits(
+        ethornell_archive::ResourceManager::from_authorized_sources_with_encoding(
             self.resource.clone(),
             files,
             ethornell_archive::ResourceBudget::android(),
+            encoding,
         )
     }
     pub fn read_resource(&self, name: &str, limit: u64) -> io::Result<Vec<u8>> {

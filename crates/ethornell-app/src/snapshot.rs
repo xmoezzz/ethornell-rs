@@ -261,6 +261,21 @@ pub(crate) fn write_composed_runtime_snapshot(
             write_rgba_png(image, &directory.join(format!("{name}.png")))?;
         }
     }
+    for (idx, item) in api.graph_output_draw_items().iter().enumerate() {
+        tracing::debug!(
+            idx,
+            owner = ?item.owner_object,
+            key = %item.key,
+            x = item.x,
+            y = item.y,
+            w = item.width,
+            h = item.height,
+            z = item.z,
+            opacity = item.opacity,
+            blend_mode = item.blend_mode,
+            "SnapshotDrawItem"
+        );
+    }
     write_rgba_png(framebuffer, path)
 }
 
@@ -1486,22 +1501,37 @@ pub(crate) fn rasterize_styled_glyph_records(
             crate::bitmap_blend::blit_mode(&mut record, 2, &cell, 2, 0, 0, 0, 0);
         } else {
             let mut glow = record.clone();
+            let cw = cell.width as usize;
+            let ch = cell.height as usize;
+            let sat_w = cw + 1;
+            let mut sat = vec![0u32; sat_w * (ch + 1)];
+            for cy in 0..ch {
+                let mut row_sum = 0u32;
+                let src_row = cy * cw;
+                let prev_sat_row = cy * sat_w;
+                let curr_sat_row = (cy + 1) * sat_w;
+                for cx in 0..cw {
+                    row_sum += u32::from(cell.rgba[(src_row + cx) * 4 + 3]);
+                    sat[curr_sat_row + cx + 1] = sat[prev_sat_row + cx + 1] + row_sum;
+                }
+            }
+            let cw_i = cw as i32;
+            let ch_i = ch as i32;
             for y in 0..height as i32 {
+                let y0 = (y - 2 * dy).clamp(0, ch_i) as usize;
+                let y1 = (y + 1).clamp(0, ch_i) as usize;
+                let row_at = (y as usize * width as usize) * 4;
                 for x in 0..width as i32 {
-                    let mut sum = 0u32;
-                    for sy in (y - 2 * dy)..=y {
-                        for sx in (x - 2 * dx)..=x {
-                            if (0..cell.width as i32).contains(&sx)
-                                && (0..cell.height as i32).contains(&sy)
-                            {
-                                sum += u32::from(
-                                    cell.rgba
-                                        [((sy as u32 * cell.width + sx as u32) * 4 + 3) as usize],
-                                );
-                            }
-                        }
-                    }
-                    let at = ((y as u32 * width + x as u32) * 4) as usize;
+                    let x0 = (x - 2 * dx).clamp(0, cw_i) as usize;
+                    let x1 = (x + 1).clamp(0, cw_i) as usize;
+                    let sum = if x0 < x1 && y0 < y1 {
+                        sat[y1 * sat_w + x1] + sat[y0 * sat_w + x0]
+                            - sat[y0 * sat_w + x1]
+                            - sat[y1 * sat_w + x0]
+                    } else {
+                        0
+                    };
+                    let at = row_at + x as usize * 4;
                     glow.rgba[at..at + 4].copy_from_slice(&[
                         shadow_rgb[0],
                         shadow_rgb[1],
@@ -1849,38 +1879,67 @@ fn composite_affine_mode5(
     }
 
     let alpha_scale = opacity.clamp(0.0, 1.0);
-    for dy in y0..y1 {
-        for dx in x0..x1 {
-            let px = dx as f32 + 0.5 - top_left[0];
+    let dst_row_bytes = dst.width as usize * 4;
+    let total_rows = (y1 - y0) as usize;
+    let total_pixels = (x1 - x0) as usize * total_rows;
+    let render_rows = |row_start: i32, slice: &mut [u8]| {
+        for (local_y, dst_row) in slice.chunks_exact_mut(dst_row_bytes).enumerate() {
+            let dy = row_start + local_y as i32;
             let py = dy as f32 + 0.5 - top_left[1];
-            let u = (px * vy - py * vx) / determinant;
-            let v = (ux * py - uy * px) / determinant;
-            if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
-                continue;
+            for dx in x0..x1 {
+                let px = dx as f32 + 0.5 - top_left[0];
+                let u = (px * vy - py * vx) / determinant;
+                let v = (ux * py - uy * px) / determinant;
+                if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+                    continue;
+                }
+                // UV 0/1 represent source texel edges. Convert back to the native
+                // convention where integer source coordinates are texel centres.
+                let source_x = src_x + u * src_width - 0.5;
+                let source_y = src_y + v * src_height - 0.5;
+                let source = if linear_sampling {
+                    sample_mode5_bilinear(src, source_x, source_y)
+                } else {
+                    sample_mode5_nearest(src, source_x, source_y)
+                };
+                let Some(mut source) = source else {
+                    continue;
+                };
+                if ignore_source_alpha {
+                    source[3] = 255;
+                }
+                let dst_i = (dx as usize) * 4;
+                blend_pixel_native(
+                    &mut dst_row[dst_i..dst_i + 4],
+                    &source,
+                    alpha_scale,
+                    blend_mode,
+                );
             }
-            // UV 0/1 represent source texel edges. Convert back to the native
-            // convention where integer source coordinates are texel centres.
-            let source_x = src_x + u * src_width - 0.5;
-            let source_y = src_y + v * src_height - 0.5;
-            let source = if linear_sampling {
-                sample_mode5_bilinear(src, source_x, source_y)
-            } else {
-                sample_mode5_nearest(src, source_x, source_y)
-            };
-            let Some(mut source) = source else {
-                continue;
-            };
-            if ignore_source_alpha {
-                source[3] = 255;
-            }
-            let dst_i = ((dy as u32 * dst.width + dx as u32) * 4) as usize;
-            blend_pixel_native(
-                &mut dst.rgba[dst_i..dst_i + 4],
-                &source,
-                alpha_scale,
-                blend_mode,
-            );
         }
+    };
+    let slice_start = y0 as usize * dst_row_bytes;
+    let slice_end = y1 as usize * dst_row_bytes;
+    let dst_slice = &mut dst.rgba[slice_start..slice_end];
+    let threads = if total_pixels >= 65_536 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(total_rows)
+    } else {
+        1
+    };
+    if threads <= 1 {
+        render_rows(y0, dst_slice);
+    } else {
+        let rows_per_chunk = total_rows.div_ceil(threads);
+        let chunk_bytes = rows_per_chunk * dst_row_bytes;
+        std::thread::scope(|scope| {
+            for (idx, chunk) in dst_slice.chunks_mut(chunk_bytes).enumerate() {
+                let row_start = y0 + (idx * rows_per_chunk) as i32;
+                scope.spawn(move || render_rows(row_start, chunk));
+            }
+        });
     }
 }
 

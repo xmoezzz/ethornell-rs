@@ -36,7 +36,7 @@ impl RegionSpans {
         self.as_slice().last().map_or(0, |range| range[1])
     }
 
-    fn byte_len(&self) -> usize {
+    pub(crate) fn byte_len(&self) -> usize {
         self.as_slice()
             .iter()
             .map(|range| range[1] - range[0])
@@ -166,9 +166,32 @@ impl<I: std::slice::SliceIndex<[u8]>> std::ops::IndexMut<I> for VmMemory {
     }
 }
 impl VmMemory {
+    pub(crate) fn mark_written_range(&mut self, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        for region in 0..2 {
+            let base =
+                super::LOCAL_MEMORY_BASE as usize + if region == 0 { 0 } else { REGION_BYTES };
+            let limit = REGION_LIMITS[region];
+            if start < base + limit && end > base {
+                let from = start.saturating_sub(base).min(limit);
+                let to = end.saturating_sub(base).min(limit);
+                self.local_bounds[region] = self.local_bounds[region].max(to);
+                self.local_spans[region].insert(from, to, limit);
+            }
+        }
+    }
+    pub fn copy_within(&mut self, src: std::ops::Range<usize>, dest: usize) {
+        let len = src.end.saturating_sub(src.start);
+        self.bytes.copy_within(src, dest);
+        self.mark_written_range(dest, dest.saturating_add(len));
+    }
     pub fn resize(&mut self, len: usize, value: u8) {
         let old_len = self.bytes.len();
+        // Growing with zero bytes leaves every byte outside existing dirty spans zero.
         if len != old_len
+            && !(len > old_len && value == 0)
             && len.min(old_len) < super::HEAP_MEMORY_BASE
             && len.max(old_len) > super::LOCAL_MEMORY_BASE as usize
         {

@@ -10,7 +10,7 @@ impl Vm {
     fn native_bitmap_source_range(&self,source:u32,size:i32)->VmResult<std::ops::Range<usize>> {
         let prefix=self.resolve_range(source,16)?;
         let compressed=self.memory[prefix.clone()].starts_with(b"DSC FORMAT 1.00")
-            || self.memory[prefix.clone()].starts_with(b"CompressedBG___");
+            || ethornell_image::is_cbg_header(&self.memory[prefix.clone()]);
         if !compressed && size>0 {return self.resolve_range(source,size as usize)}
         let available=if let Some(buffer)=self.native_buffer(source) {Some(buffer.size as usize)}
             else if let Some((base,offset))=self.target_heap.translate(source) {

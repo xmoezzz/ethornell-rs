@@ -2452,6 +2452,9 @@ pub struct Vm {
     /// scheduler pass (the root and its children).
     pass_yields: usize,
     graph_text_encoding: Option<&'static encoding_rs::Encoding>,
+    game_encodings: Option<(&'static encoding_rs::Encoding, &'static encoding_rs::Encoding)>,
+    /// Guest address ranges of BCS strings, including the NUL terminator.
+    bcs_strings: BTreeMap<u32, u32>,
     pub stack: Vec<Value>,
     operand_slots: Vec<Value>,
     operand_slots_synced_len: usize,
@@ -2792,7 +2795,7 @@ impl Vm {
 
     /// The configured display-text code page, including the Shift-JIS default.
     pub fn graph_text_encoding(&self) -> &'static encoding_rs::Encoding {
-        self.graph_text_encoding.unwrap_or(encoding_rs::SHIFT_JIS)
+        self.graph_text_encoding.unwrap_or(self.system_encoding())
     }
 
     /// Select the code page of text passed to native graph drawing calls.
@@ -2802,6 +2805,28 @@ impl Vm {
         for task in &mut self.async_tasks {
             task.vm.set_graph_text_encoding(encoding);
         }
+    }
+
+    /// Configure the default game code page and the BCS string-pool code page.
+    pub fn set_game_encodings(
+        &mut self,
+        system: &'static encoding_rs::Encoding,
+        scenario: &'static encoding_rs::Encoding,
+    ) {
+        self.game_encodings = Some((system, scenario));
+        for task in &mut self.async_tasks {
+            task.vm.set_game_encodings(system, scenario);
+        }
+    }
+
+    pub fn system_encoding(&self) -> &'static encoding_rs::Encoding {
+        self.game_encodings
+            .map_or(encoding_rs::SHIFT_JIS, |(system, _)| system)
+    }
+
+    pub fn scenario_encoding(&self) -> &'static encoding_rs::Encoding {
+        self.game_encodings
+            .map_or(self.system_encoding(), |(_, scenario)| scenario)
     }
 
     pub fn run<A>(
@@ -6964,9 +6989,9 @@ impl Vm {
         // The handlers' `char *` arguments (sub_48EA40) reach the host as
         // text whatever produced the pointer.
         let encoding = if matches!(group, 0x90..=0x92) {
-            self.graph_text_encoding.unwrap_or(encoding_rs::SHIFT_JIS)
+            self.graph_text_encoding()
         } else {
-            encoding_rs::SHIFT_JIS
+            self.system_encoding()
         };
         let strings = native_strings::string_arguments(group, id);
         let pointers = native_strings::pointer_arguments(group, id);
@@ -8608,7 +8633,7 @@ impl Vm {
     }
 
     fn read_c_string(&self, ptr: u32) -> VmResult<String> {
-        self.read_c_string_with_encoding(ptr, encoding_rs::SHIFT_JIS)
+        self.read_c_string_with_encoding(ptr, self.system_encoding())
     }
 
     fn read_c_string_with_encoding(
@@ -8617,6 +8642,13 @@ impl Vm {
         encoding: &'static encoding_rs::Encoding,
     ) -> VmResult<String> {
         let bytes = self.read_c_string_bytes(ptr)?;
+        if self.bcs_string_end(ptr).is_some() {
+            return Ok(self
+                .scenario_encoding()
+                .decode_without_bom_handling(&bytes)
+                .0
+                .into_owned());
+        }
         // This confirmed native revision's81:21 and sentence-table lookup
         // produce UTF-8 buffers. Raw memcpy/strcpy may intentionally drop the
         // synthetic String shadow; preserve the actual native bytes rather
@@ -8629,7 +8661,7 @@ impl Vm {
         } else {
             Cow::Borrowed(bytes.as_slice())
         };
-        let (text, _, _) = encoding.decode(&bytes);
+        let (text, _) = encoding.decode_without_bom_handling(&bytes);
         Ok(text.into_owned())
     }
 
@@ -8707,10 +8739,15 @@ impl Vm {
     }
 
     fn copy_c_string_pointer(&mut self, dst: u32, src: u32) -> VmResult<()> {
-        // strcpy copies bytes, not the lossy scenario-text shadow. Preserve
-        // synthetic String overrides only when they differ from the buffer.
+        let is_bcs = self.bcs_string_end(src).is_some();
         let bytes = self.read_shadowed_c_string_bytes(src)?;
-        self.write_c_string_native_bytes(dst, &bytes)
+        if is_bcs {
+            self.write_raw_c_string_bytes(dst, &bytes)?;
+            self.remember_bcs_string(dst, bytes.len() + 1);
+            Ok(())
+        } else {
+            self.write_c_string_native_bytes(dst, &bytes)
+        }
     }
 
     /// Write native bytes, keeping the String path (and its script-record
@@ -8719,11 +8756,15 @@ impl Vm {
         let text = if self.native_utf8_enabled() {
             String::from_utf8_lossy(bytes)
         } else {
-            encoding_rs::SHIFT_JIS.decode(bytes).0
+            self.system_encoding().decode_without_bom_handling(bytes).0
         };
         if self.encode_native_string(&text).as_ref() == bytes {
             return self.write_c_string(ptr, &text);
         }
+        self.write_raw_c_string_bytes(ptr, bytes)
+    }
+
+    fn write_raw_c_string_bytes(&mut self, ptr: u32, bytes: &[u8]) -> VmResult<()> {
         let range = self.resolve_write_range(ptr, bytes.len().saturating_add(1))?;
         let start = range.start;
         self.memory[start..start + bytes.len()].copy_from_slice(bytes);
@@ -8740,6 +8781,7 @@ impl Vm {
         let start = range.start;
         self.memory[start..start + bytes.len()].copy_from_slice(bytes);
         self.memory[start + bytes.len()] = 0;
+        self.clear_bcs_strings(ptr, bytes.len().saturating_add(1));
         self.trace_watch_write(ptr, bytes.len().saturating_add(1), 0, "write_c_string");
         Ok(())
     }
@@ -8747,11 +8789,26 @@ impl Vm {
         if self.native_utf8_enabled() {
             Cow::Borrowed(text.as_bytes())
         } else {
-            let (encoded, _, unmappable) = encoding_rs::SHIFT_JIS.encode(text);
+            let encoding = self.system_encoding();
+            let (encoded, _, unmappable) = encoding.encode(text);
             if unmappable {
                 // WideCharToMultiByte(CP932) substitutes '?', whereas
                 // encoding_rs emits HTML numeric entities by default.
-                Cow::Owned(version_system::encode_cp932(text))
+                if encoding == encoding_rs::SHIFT_JIS {
+                    Cow::Owned(version_system::encode_cp932(text))
+                } else {
+                    let mut bytes = Vec::new();
+                    let mut scratch = [0u8; 4];
+                    for character in text.chars() {
+                        let (encoded, _, unmappable) = encoding.encode(character.encode_utf8(&mut scratch));
+                        if unmappable {
+                            bytes.push(b'?');
+                        } else {
+                            bytes.extend_from_slice(&encoded);
+                        }
+                    }
+                    Cow::Owned(bytes)
+                }
             } else {
                 encoded
             }
@@ -8761,7 +8818,7 @@ impl Vm {
         if self.native_utf8_enabled() {
             String::from_utf8_lossy(bytes).into_owned()
         } else {
-            encoding_rs::SHIFT_JIS.decode(bytes).0.into_owned()
+            self.system_encoding().decode_without_bom_handling(bytes).0.into_owned()
         }
     }
 
@@ -10944,7 +11001,7 @@ impl Vm {
                         if input.get(20..24).is_some_and(|v| u32::from_le_bytes(v.try_into().unwrap()) <= 0x400_0000) {
                             ethornell_archive::dsc_decode(input).unwrap_or_default()
                         } else { Vec::new() }
-                    } else if input.starts_with(b"CompressedBG___") {
+                    } else if ethornell_image::is_cbg_header(input) {
                         ethornell_image::decode_cbg_native_buffer(input).unwrap_or_default()
                     } else { input.to_vec() };
                     let count = decoded.len();
@@ -12162,9 +12219,9 @@ impl Vm {
                     | (0x92, 0x1C | 0x1D | 0x1E | 0x1F | 0x90 | 0x91 | 0x9C)
             );
             let encoding = if text_slot {
-                self.graph_text_encoding.unwrap_or(encoding_rs::SHIFT_JIS)
+                self.graph_text_encoding()
             } else {
-                encoding_rs::SHIFT_JIS
+                self.system_encoding()
             };
             // Every declared string slot holds a `char *`, including image
             // names. Preserve an integer-computed address of an empty string
@@ -12331,7 +12388,7 @@ impl Vm {
     }
 
     fn value_as_string_lossy(&self, value: Value) -> VmResult<String> {
-        self.value_as_string_with_encoding(value, encoding_rs::SHIFT_JIS)
+        self.value_as_string_with_encoding(value, self.system_encoding())
     }
 
     fn value_as_string_with_encoding(
@@ -12600,10 +12657,12 @@ impl Vm {
         }
     }
 
-    /// Shadows of loaded scenario text are decoded as Shift-JIS, which is
-    /// lossy for other encodings. Memory stays authoritative whenever the
-    /// shadow is just that decoding of it.
+    /// Read guest bytes, allowing synthetic string shadows to supply a value
+    /// where the guest buffer itself does not hold it.
     fn read_shadowed_c_string_bytes(&self, ptr: u32) -> VmResult<Vec<u8>> {
+        if self.bcs_string_end(ptr).is_some() {
+            return self.read_c_string_bytes(ptr);
+        }
         let Some(Value::Str(text)) = self.mem_values.get(&self.value_key(ptr)) else {
             return self.read_c_string_bytes(ptr);
         };
@@ -20253,6 +20312,67 @@ mod tests {
             api.calls,
             [("data01xxx.arc".to_string(), "StringsDB".to_string())]
         );
+    }
+
+    #[test]
+    fn sys80_30_reads_bcs_pool_in_its_configured_code_page() {
+        let instruction =
+            test_instruction(0, 0x80, "sys1", vec![0x80, 0x30], vec![BpOperand::U8(0x30)]);
+        let destination = 0x1800;
+        let pool = destination + 0x28 + 28;
+        let copied = 0x2000;
+        let bitmap = "\u{65e5}\u{672c}\u{8a9e}.bmp";
+        let dialogue = "\u{4f60}\u{597d}\u{4e16}\u{754c}";
+        for encoding in [encoding_rs::GBK, encoding_rs::UTF_8] {
+            let mut vm = Vm::new();
+            vm.set_game_encodings(encoding_rs::SHIFT_JIS, encoding);
+            let raw_dialogue = encoding.encode(dialogue).0;
+            let raw_bitmap = encoding.encode(bitmap).0;
+            let mut bytes = b"BurikoCompiledScriptVer1.00\0".to_vec();
+            let bitmap_offset = 28 + raw_dialogue.len() as u32 + 1;
+            for word in [12u32, 0, 0, 3, 28, 0x140, 3, bitmap_offset, 0x260, 0x1b] {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            bytes.extend_from_slice(&raw_dialogue);
+            bytes.push(0);
+            bytes.extend_from_slice(&raw_bitmap);
+            bytes.push(0);
+            let mut api = ArchiveBytesApi {
+                expected_archive: "data01000.arc".into(),
+                expected_file: "scene01".into(),
+                bytes,
+                calls: Vec::new(),
+            };
+            vm.stack.extend([
+                Value::Ptr(destination),
+                Value::Str("data01000.arc".into()),
+                Value::Str("scene01".into()),
+            ]);
+            vm.dispatch(&instruction, &mut api).unwrap();
+            assert_eq!(vm.read_shadowed_c_string(pool).unwrap(), dialogue);
+            assert_eq!(
+                vm.read_c_string(pool + raw_dialogue.len() as u32 + 1).unwrap(),
+                bitmap,
+            );
+            vm.copy_c_string_pointer(copied, pool).unwrap();
+            assert_eq!(vm.read_c_string_bytes(copied).unwrap(), raw_dialogue.as_ref());
+            assert_eq!(vm.read_c_string(copied).unwrap(), dialogue);
+
+            let block_copy = copied + 128;
+            let size = raw_dialogue.len() + 1;
+            let memcpy = test_instruction(0, 0x60, "memcpy", vec![0x60], Vec::new());
+            vm.stack.extend([Value::Ptr(block_copy), Value::Ptr(pool), Value::Int(size as i32)]);
+            vm.dispatch(&memcpy, &mut api).unwrap();
+            assert_eq!(vm.read_c_string(block_copy).unwrap(), dialogue);
+
+            vm.write_c_string(copied, bitmap).unwrap();
+            assert_eq!(vm.read_c_string(copied).unwrap(), bitmap);
+            assert_eq!(
+                vm.read_c_string_bytes(copied).unwrap(),
+                encoding_rs::SHIFT_JIS.encode(bitmap).0.as_ref(),
+            );
+            assert!(vm.bcs_string_end(copied).is_none());
+        }
     }
 
     #[test]
