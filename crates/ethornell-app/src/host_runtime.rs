@@ -1051,7 +1051,7 @@ impl RuntimeEngine {
                 let mut api = RuntimeTraceApi::new_with_native_root(manager, root);
                 api.configure_native_sound_channels(profile.se_channels);
                 api.bp_profile=profile.abi;
-                if let Some(sizes)=profile.display_modes {api.display_mode_sizes=sizes.map(Some);api.display_mode_limit=16;}
+                api.initialize_display_mode(profile.display_modes);
                 api.modern_gradient_blur = profile.modern_gradient_blur;
                 api
             },

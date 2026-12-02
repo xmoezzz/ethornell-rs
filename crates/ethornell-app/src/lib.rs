@@ -4592,6 +4592,16 @@ impl RuntimeTraceApi {
             .unwrap_or((self.screen_width, self.screen_height))
     }
 
+    fn initialize_display_mode(&mut self, sizes: Option<[(i32, i32); 16]>) {
+        if let Some(sizes) = sizes {
+            self.display_mode_sizes = sizes.map(Some);
+            self.display_mode_limit = self.display_mode_sizes.len();
+        }
+        let logical_size = self.display_mode_size();
+        (self.screen_width, self.screen_height) = logical_size;
+        self.object_cache_budget_size = logical_size;
+    }
+
     /// The windowed half of sub_461670: the client size is the mode's size
     /// while dword_507218 is set (and is remembered), otherwise the stored
     /// Sys81:64 size.
@@ -10549,7 +10559,7 @@ impl RuntimeEngine {
                 api.configure_native_sound_channels(profile.se_channels);
                 api.bp_profile=profile.abi;
                 api.modern_gradient_blur = profile.modern_gradient_blur;
-                if let Some(sizes)=profile.display_modes {api.display_mode_sizes=sizes.map(Some);api.display_mode_limit=16;}
+                api.initialize_display_mode(profile.display_modes);
                 api.native_dialog_presentation = native_dialog_presentation;
                 api
             },
@@ -18936,6 +18946,20 @@ mod input_tests {
             call_graph(&mut api, 0x92, 0x9d, &mut too_wide).unwrap(),
             Value::Int(3)
         );
+    }
+
+    #[test]
+    fn initial_logical_canvas_uses_active_display_mode() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.initialize_display_mode(None);
+        assert_eq!((api.screen_width, api.screen_height), (800, 600));
+
+        let sizes = [(640, 480); 16];
+        api.initialize_display_mode(Some(sizes));
+        assert_eq!((api.screen_width, api.screen_height), (640, 480));
+        assert_eq!(api.object_cache_budget_size, (640, 480));
     }
 
     #[test]
