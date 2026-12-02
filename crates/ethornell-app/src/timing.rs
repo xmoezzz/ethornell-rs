@@ -39,6 +39,19 @@ pub(crate) fn console_engine_elapsed_ms(elapsed_ms: u64, threshold_ms: u32) -> u
     elapsed_ms.min(u64::from(threshold_ms))
 }
 
+/// On PS Vita, motion managers (`mtnmngr._bp`) iterate once per 4 ms of
+/// `GetTickCount()` delta. Clamping a single frame's engine clock jump to at
+/// most 64 ms (4 native 16 ms ticks / 16 motion ticks) keeps normal 15–60 FPS
+/// playback 1:1 with wall time while preventing a one-off CG/audio load hitch
+/// from triggering a self-sustaining catch-up spiral on the 444 MHz CPU.
+#[cfg(any(test, target_os = "vita"))]
+pub(crate) const VITA_MAX_ENGINE_STEP_MS: u64 = 64;
+
+#[cfg(any(test, target_os = "vita"))]
+pub(crate) fn vita_engine_elapsed_ms(elapsed_ms: u64, threshold_ms: u32) -> u64 {
+    elapsed_ms.min(u64::from(threshold_ms)).min(VITA_MAX_ENGINE_STEP_MS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,5 +87,14 @@ mod tests {
             );
             assert_eq!(console_engine_elapsed_ms(16, threshold), 16);
         }
+    }
+
+    #[test]
+    fn vita_frame_step_caps_catchup_without_altering_normal_frames() {
+        assert_eq!(vita_engine_elapsed_ms(16, 500), 16);
+        assert_eq!(vita_engine_elapsed_ms(33, 500), 33);
+        assert_eq!(vita_engine_elapsed_ms(64, 500), 64);
+        assert_eq!(vita_engine_elapsed_ms(433, 500), 64);
+        assert_eq!(vita_engine_elapsed_ms(433, 50), 50);
     }
 }

@@ -132,6 +132,68 @@ pub fn raw_bgi_native_bitmap_format(buf: &[u8]) -> Option<i32> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FastRawBgiHeader {
+    pub width: u32,
+    pub height: u32,
+    pub native_bitmap_format: i32,
+    pub embedded_point: Option<[i32; 2]>,
+}
+
+/// Validate and extract the 16-byte Raw BGI header from a decoded prefix + known
+/// total uncompressed byte length without decompressing the pixel payload.
+pub fn probe_raw_bgi_header(prefix: &[u8], total_len: usize) -> Option<FastRawBgiHeader> {
+    if prefix.len() < 16
+        || prefix.starts_with(b"CompressedBG___")
+        || prefix.starts_with(b"\x89PNG\r\n\x1a\n")
+        || prefix.starts_with(b"\xff\xd8\xff")
+        || prefix.starts_with(b"BM")
+    {
+        return None;
+    }
+    let width = u16::from_le_bytes([prefix[0], prefix[1]]) as u32;
+    let height = u16::from_le_bytes([prefix[2], prefix[3]]) as u32;
+    let bpp = u16::from_le_bytes([prefix[4], prefix[5]]);
+    let flags = u16::from_le_bytes([prefix[6], prefix[7]]);
+    if width == 0 || height == 0 || width > 8192 || height > 8192 || flags > 1 {
+        return None;
+    }
+    let (pixel_bytes, native_bitmap_format) = match bpp {
+        8 => (1usize, 3),
+        24 => (3, 1),
+        32 => {
+            let subtype = u16::from_le_bytes([prefix[8], prefix[9]]);
+            let fmt = match subtype {
+                4 => 4,
+                5 => 5,
+                7 => 1,
+                _ => 2,
+            };
+            (4, fmt)
+        }
+        _ => return None,
+    };
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(pixel_bytes))
+        .and_then(|bytes| bytes.checked_add(16))?;
+    if expected != total_len {
+        return None;
+    }
+    let embedded_point = (u16::from_le_bytes([prefix[10], prefix[11]]) == 1).then(|| {
+        [
+            i32::from(u16::from_le_bytes([prefix[12], prefix[13]])),
+            i32::from(u16::from_le_bytes([prefix[14], prefix[15]])),
+        ]
+    });
+    Some(FastRawBgiHeader {
+        width,
+        height,
+        native_bitmap_format,
+        embedded_point,
+    })
+}
+
 /// sub_402730 passes these unsigned WORDs to the bitmap registry when
 /// header word +0x0a is 1. They are metadata, not mandatory zero padding.
 pub fn raw_bgi_embedded_point(buf: &[u8]) -> Option<[i32; 2]> {
@@ -223,7 +285,7 @@ pub fn bmp_native_bitmap_format(data: &[u8]) -> Result<i32> {
     let decoder = image::codecs::bmp::BmpDecoder::new(Cursor::new(data))
         .map_err(|err| EthornellError::UnsupportedFormat(format!("BMP header: {err}")))?;
     Ok(
-        if decoder.color_type().has_alpha() || decode_bmp_32bpp_rgb_with_alpha(data).is_some() {
+        if decoder.color_type().has_alpha() || bmp_32bpp_rgb_has_alpha(data) {
             2
         } else {
             1
@@ -305,11 +367,7 @@ impl<'a> BmpMask<'a> {
     }
 }
 
-/// BGI system graphics are 32-bpp `BI_RGB` BMPs whose fourth byte is a real
-/// alpha mask. Generic decoders treat that byte as padding, so read it here.
-/// A bitmap whose fourth byte is zero everywhere was written by a tool that
-/// leaves the byte unused, and stays opaque (`None`).
-fn decode_bmp_32bpp_rgb_with_alpha(data: &[u8]) -> Option<DecodedImage> {
+fn parse_bmp_32bpp_rgb_pixels(data: &[u8]) -> Option<(usize, usize, bool, &[u8])> {
     const BI_RGB: u32 = 0;
     let u16_at = |offset: usize| {
         Some(u16::from_le_bytes(
@@ -336,16 +394,40 @@ fn decode_bmp_32bpp_rgb_with_alpha(data: &[u8]) -> Option<DecodedImage> {
     let (width, rows) = (width as usize, height.unsigned_abs() as usize);
     let stride = width.checked_mul(4)?;
     let pixels = data.get(pixel_offset..pixel_offset.checked_add(stride.checked_mul(rows)?)?)?;
-    if pixels.chunks_exact(4).all(|pixel| pixel[3] == 0) {
+    Some((width, rows, height > 0, pixels))
+}
+
+fn bmp_32bpp_rgb_has_alpha(data: &[u8]) -> bool {
+    let Some((_, _, _, pixels)) = parse_bmp_32bpp_rgb_pixels(data) else {
+        return false;
+    };
+    pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0)
+}
+
+/// BGI system graphics are 32-bpp `BI_RGB` BMPs whose fourth byte is a real
+/// alpha mask. Generic decoders treat that byte as padding, so read it here.
+/// A bitmap whose fourth byte is zero everywhere was written by a tool that
+/// leaves the byte unused, and stays opaque (`None`).
+fn decode_bmp_32bpp_rgb_with_alpha(data: &[u8]) -> Option<DecodedImage> {
+    let (width, rows, bottom_up, pixels) = parse_bmp_32bpp_rgb_pixels(data)?;
+    if !pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0) {
         return None;
     }
+    let stride = width * 4;
     let mut rgba = vec![0u8; stride * rows];
-    for (row, source) in pixels.chunks_exact(stride).enumerate() {
-        // Positive heights store the bottom row first.
-        let target_row = if height > 0 { rows - 1 - row } else { row };
-        let target = &mut rgba[target_row * stride..(target_row + 1) * stride];
-        for (out, bgra) in target.chunks_exact_mut(4).zip(source.chunks_exact(4)) {
-            out.copy_from_slice(&[bgra[2], bgra[1], bgra[0], bgra[3]]);
+    let dst_rows = rgba.as_chunks_mut::<4>().0.chunks_exact_mut(width);
+    let src_rows = pixels.as_chunks::<4>().0.chunks_exact(width);
+    if bottom_up {
+        for (dst_row, src_row) in dst_rows.rev().zip(src_rows) {
+            for (out, bgra) in dst_row.iter_mut().zip(src_row.iter()) {
+                *out = [bgra[2], bgra[1], bgra[0], bgra[3]];
+            }
+        }
+    } else {
+        for (dst_row, src_row) in dst_rows.zip(src_rows) {
+            for (out, bgra) in dst_row.iter_mut().zip(src_row.iter()) {
+                *out = [bgra[2], bgra[1], bgra[0], bgra[3]];
+            }
         }
     }
     Some(DecodedImage {
@@ -434,19 +516,32 @@ fn decode_raw_bgi_image(data: &[u8]) -> Result<DecodedImage> {
     };
 
     let image_subtype = u16::from_le_bytes([data[8], data[9]]);
-    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-    for pixel in pixels.chunks_exact(pixel_bytes) {
-        match bpp {
-            8 => rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], 0xff]),
-            24 => rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 0xff]),
-            32 => rgba.extend_from_slice(&[
-                pixel[2],
-                pixel[1],
-                pixel[0],
-                if image_subtype == 7 { 0xff } else { pixel[3] },
-            ]),
-            _ => unreachable!("validated above"),
+    let pixel_count = width as usize * height as usize;
+    let mut rgba = vec![0u8; pixel_count * 4];
+    let dst_pixels = rgba.as_chunks_mut::<4>().0;
+    match bpp {
+        8 => {
+            for (out, &gray) in dst_pixels.iter_mut().zip(pixels.iter()) {
+                *out = [gray, gray, gray, 0xff];
+            }
         }
+        24 => {
+            for (out, bgr) in dst_pixels.iter_mut().zip(pixels.chunks_exact(3)) {
+                *out = [bgr[2], bgr[1], bgr[0], 0xff];
+            }
+        }
+        32 => {
+            if image_subtype == 7 {
+                for (out, bgra) in dst_pixels.iter_mut().zip(pixels.as_chunks::<4>().0.iter()) {
+                    *out = [bgra[2], bgra[1], bgra[0], 0xff];
+                }
+            } else {
+                for (out, bgra) in dst_pixels.iter_mut().zip(pixels.as_chunks::<4>().0.iter()) {
+                    *out = [bgra[2], bgra[1], bgra[0], bgra[3]];
+                }
+            }
+        }
+        _ => unreachable!("validated above"),
     }
     Ok(DecodedImage {
         width,

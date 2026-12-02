@@ -822,6 +822,31 @@ impl RuntimeTraceApi {
         true
     }
 
+    /// Read only enough header bytes from `archive:file` to classify the audio
+    /// container without reading the entire sound file twice from storage.
+    fn probe_native_audio_asset(&self, archive: &str, file: &str) -> Option<(ethornell_audio::AudioInfo, usize)> {
+        let entry = if archive.is_empty() {
+            self.manager.find(file)
+        } else {
+            find_runtime_resource(&self.manager, archive, file)
+        }?;
+        let (prefix, total_len) = self.manager.read_by_entry_decoded_prefix(&entry, 256).ok()?;
+        let info = ethornell_audio::probe_audio(&prefix);
+        if info.kind == ethornell_audio::AudioKind::BurikoWaveBoxUnknown
+            && let Some(payload_offset) = info.payload_offset
+            && payload_offset.saturating_add(4) > prefix.len()
+            && payload_offset.saturating_add(4) <= total_len
+        {
+            if let Ok((wider, wider_len)) = self
+                .manager
+                .read_by_entry_decoded_prefix(&entry, payload_offset.saturating_add(4))
+            {
+                return Some((ethornell_audio::probe_audio(&wider), wider_len));
+            }
+        }
+        Some((info, total_len))
+    }
+
     /// sub_4A4B00 / sub_4A40E0: a missing file throws 12 ("BWファイル ..
     /// は存在しません"); data no decoder takes throws 14 ("BWファイルではない").
     /// Ogg and RIFF payloads without a BW header stay accepted.
@@ -831,18 +856,17 @@ impl RuntimeTraceApi {
         label: &str,
     ) -> ethornell_vm::VmResult<()> {
         for &(archive, file) in files {
-            let Some(asset) = self.load_native_audio_asset(archive, file) else {
+            let Some((info, total_len)) = self.probe_native_audio_asset(archive, file) else {
                 return Err(ethornell_vm::VmError::Runtime(format!(
                     "指定されたBWファイル [ {label} ] は存在しません"
                 )));
             };
-            if asset.bytes.len() < 0x40
+            if total_len < 0x40
                 && !matches!(
-                    ethornell_audio::probe_audio(&asset.bytes).kind,
+                    info.kind,
                     ethornell_audio::AudioKind::Ogg | ethornell_audio::AudioKind::RiffWave
                 )
-                || ethornell_audio::probe_audio(&asset.bytes).kind
-                    == ethornell_audio::AudioKind::Unknown
+                || info.kind == ethornell_audio::AudioKind::Unknown
             {
                 return Err(ethornell_vm::VmError::Runtime(format!(
                     "指定されたファイル [ {label} ] はBWファイルではないようです"
@@ -855,10 +879,9 @@ impl RuntimeTraceApi {
     /// CProcLoadSound (sub_43A3C0): data that is not a BW wave is a script
     /// error. A missing file is the load procedure's own failure.
     fn native_se_asset_check(&self, archive: &str, file: &str) -> ethornell_vm::VmResult<()> {
-        let Some(asset) = self.load_native_audio_asset(archive, file) else {
+        let Some((info, _)) = self.probe_native_audio_asset(archive, file) else {
             return Ok(());
         };
-        let info = ethornell_audio::probe_audio(&asset.bytes);
         if info.kind == ethornell_audio::AudioKind::Unknown {
             return Err(ethornell_vm::VmError::Runtime(format!(
                 "指定されたファイル [ {archive} : {file} ] はBWファイルではないようです"

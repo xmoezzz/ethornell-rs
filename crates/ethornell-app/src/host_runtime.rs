@@ -125,6 +125,16 @@ impl HostServices {
         self.fatal.is_some()
     }
 
+    #[cfg(target_os = "vita")]
+    pub(super) fn log_diagnostic(&mut self, text: String) {
+        self.events.push_back(HostEvent {
+            kind: 4,
+            code: 0,
+            request_id: 0,
+            text,
+        });
+    }
+
     pub(super) fn input_gate(&mut self, values: [u32; 9]) {
         if !self.enabled || !self.input_trace || self.input_trace_count >= 64 {
             return;
@@ -218,6 +228,8 @@ pub struct HostRuntime {
     last_tick: Option<u64>,
     tick_remainder_ns: u64,
     engine_frames: u64,
+    #[cfg(target_os = "vita")]
+    last_slow_frame_log: u64,
     closed: bool,
     audio_suspended: bool,
     vm_budget: ethornell_vm::VmResourceBudget,
@@ -347,6 +359,8 @@ impl HostRuntime {
             last_tick: None,
             tick_remainder_ns: 0,
             engine_frames: 0,
+            #[cfg(target_os = "vita")]
+            last_slow_frame_log: 0,
             closed: false,
             audio_suspended: false,
             vm_budget: host_vm_budget(host_physical_memory()),
@@ -761,7 +775,10 @@ impl HostRuntime {
         };
         self.engine_frames += 1;
         let elapsed = raw_elapsed;
-        #[cfg(feature = "console")]
+        #[cfg(target_os = "vita")]
+        let elapsed =
+            timing::vita_engine_elapsed_ms(elapsed, self.runtime.vm.clock_jump_threshold_ms());
+        #[cfg(all(feature = "console", not(target_os = "vita")))]
         let elapsed =
             timing::console_engine_elapsed_ms(elapsed, self.runtime.vm.clock_jump_threshold_ms());
         self.runtime
@@ -769,6 +786,8 @@ impl HostRuntime {
             .check_resource_budget(self.vm_budget)
             .map_err(|e| EthornellError::Other(e.to_string()))?;
         let audio_required = self.audio.is_some();
+        #[cfg(target_os = "vita")]
+        let update_start = Instant::now();
         let report = runtime_frontend::drive_runtime_frame_checked(
             &mut self.runtime,
             &mut self.input_queue,
@@ -832,6 +851,8 @@ impl HostRuntime {
             self.runtime.api.screen_width.max(1) as f32,
             self.runtime.api.screen_height.max(1) as f32,
         );
+        #[cfg(target_os = "vita")]
+        let compose_start = Instant::now();
         self.runtime.api.performance_profile.begin();
         let commands = frame_presenter::prepare_frame(
             renderer, &mut self.runtime.api, &mut self.textures, &mut self.presenter,
@@ -841,7 +862,38 @@ impl HostRuntime {
             renderer.submit(&commands);
         }
         self.runtime.api.performance_profile.end(changed);
+        #[cfg(target_os = "vita")]
+        let render_start = Instant::now();
         renderer.render()?;
+        #[cfg(target_os = "vita")]
+        if update_start.elapsed() >= Duration::from_millis(80)
+            && (self.last_slow_frame_log == 0
+                || now.saturating_sub(self.last_slow_frame_log) >= 1_000_000_000)
+        {
+            self.last_slow_frame_log = now;
+            let last = self.runtime.last_report.as_ref();
+            let img_kb = self
+                .runtime
+                .api
+                .graph_images
+                .values()
+                .map(|i| i.rgba.len())
+                .sum::<usize>()
+                / 1024;
+            self.runtime.api.host.log_diagnostic(format!(
+                "slow_step frame={} update_ms={} compose_ms={} render_ms={} steps={} passes={} img_kb={} lazy={} program={:?} pc={:?}",
+                self.engine_frames,
+                compose_start.duration_since(update_start).as_millis(),
+                render_start.duration_since(compose_start).as_millis(),
+                render_start.elapsed().as_millis(),
+                report.total_steps,
+                report.scheduler_passes,
+                img_kb,
+                self.runtime.api.lazy_graph_images.len(),
+                last.map(|report| report.program.as_str()),
+                last.map(|report| report.pc),
+            ));
+        }
         self.runtime.api.presentation_state =
             self.runtime
                 .api
@@ -1007,7 +1059,7 @@ impl RuntimeEngine {
                 max_steps: ethornell_vm::DEFAULT_COOPERATIVE_WATCHDOG_STEPS,
                 trace,
                 fail_on_stub: strict,
-                collect_diagnostics: true,
+                collect_diagnostics: trace,
             },
             last_report: None,
             encoding,
@@ -1182,12 +1234,11 @@ mod tests {
                 trace: false,
                 silent: true,
             })?;
-            host.runtime.options.collect_diagnostics = true;
             host.scope(|host| -> Result<()> {
                 let mut input = HeadlessInputScript::from_env();
                 let frames = parse_usize_env("ETHORNELL_RESTRICTED_REPRO_FRAMES")
                     .unwrap_or(2000)
-                    .min(5000);
+                    .min(10000);
                 for frame in 0..frames {
                     let report = runtime_frontend::drive_runtime_frame_checked(
                         &mut host.runtime,
@@ -1287,7 +1338,7 @@ mod tests {
                 let mut peak_capacity=0;let mut peak_vms=0;
                 let mut input=HeadlessInputScript::from_env();
                 let measure_only=std::env::var_os("ETHORNELL_RESTRICTED_REPRO_MEASURE").is_some();
-                let frames=std::env::var("ETHORNELL_RESTRICTED_REPRO_FRAMES").ok().and_then(|v|v.parse::<usize>().ok()).unwrap_or(1200).min(5000);
+                let frames=std::env::var("ETHORNELL_RESTRICTED_REPRO_FRAMES").ok().and_then(|v|v.parse::<usize>().ok()).unwrap_or(1200).min(60000);
                 for frame in 0..frames {
                     if frame==1950 && std::env::var_os("ETHORNELL_RESTRICTED_INVOKE_SAVE").is_some(){
                         let bytes=host.runtime.api.manager.read_decoded_from_archive("sysprg.arc",if std::env::var_os("ETHORNELL_RESTRICTED_INVOKE_ENCODE").is_some(){"encdusdt._bp"}else{"usdtwnd._bp"})?;
@@ -1543,7 +1594,6 @@ mod tests {
     fn minimal_host(label: &str) -> (PathBuf, HostRuntime) {
         minimal_host_with(label, false, None)
     }
-
     #[test]
     #[cfg(unix)]
     fn host_loads_game_code_pages_and_preserves_them_on_restart() {
@@ -1668,4 +1718,5 @@ mod tests {
         api.native_system.native_close_mode = 1;
         assert!(api.handle_host_window_close("android-test"));
     }
+
 }

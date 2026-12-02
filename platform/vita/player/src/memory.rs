@@ -11,7 +11,14 @@ struct Header {
     base: *mut u8,
     size: usize,
     align: usize,
-    uid: i32,
+    backing: Backing,
+}
+
+#[derive(Clone, Copy)]
+enum Backing {
+    System,
+    CdramPool(usize),
+    CdramBlock(i32),
 }
 
 unsafe impl GlobalAlloc for VitaAllocator {
@@ -28,11 +35,11 @@ unsafe impl GlobalAlloc for VitaAllocator {
             return ptr::null_mut();
         };
         let mut base = unsafe { System.alloc(storage) };
-        let mut uid = -1;
+        let mut backing = Backing::System;
         if base.is_null() {
-            if let Some((address, pool)) = cdram_alloc(storage) {
+            if let Some((address, source)) = cdram_alloc(storage) {
                 base = address;
-                uid = pool;
+                backing = source;
             }
         }
         if base.is_null() {
@@ -47,7 +54,7 @@ unsafe impl GlobalAlloc for VitaAllocator {
                     base,
                     size,
                     align,
-                    uid,
+                    backing,
                 });
         }
         result
@@ -57,7 +64,7 @@ unsafe impl GlobalAlloc for VitaAllocator {
         let header_ptr = unsafe { address.sub(std::mem::size_of::<Header>()).cast::<Header>() };
         let header = unsafe { &*header_ptr };
         let prefix = address as usize - header.base as usize;
-        if header.uid < 0 {
+        if matches!(header.backing, Backing::System) {
             let Some(size) = prefix.checked_add(new_size) else {
                 return ptr::null_mut();
             };
@@ -77,7 +84,7 @@ unsafe impl GlobalAlloc for VitaAllocator {
                             base,
                             size,
                             align,
-                            uid: -1,
+                            backing: Backing::System,
                         });
                 }
                 return result;
@@ -105,17 +112,18 @@ unsafe impl GlobalAlloc for VitaAllocator {
                 .cast::<Header>()
                 .read()
         };
-        if header.uid >= 0 {
-            let storage = unsafe { Layout::from_size_align_unchecked(header.size, header.align) };
-            let mut pools = POOLS.lock();
-            unsafe {
-                pools[header.uid as usize]
-                    .deallocate(std::ptr::NonNull::new_unchecked(header.base), storage);
-            }
-        } else {
-            let layout = unsafe { Layout::from_size_align_unchecked(header.size, header.align) };
-            unsafe {
+        match header.backing {
+            Backing::System => unsafe {
+                let layout = Layout::from_size_align_unchecked(header.size, header.align);
                 System.dealloc(header.base, layout);
+            },
+            Backing::CdramPool(index) => unsafe {
+                let layout = Layout::from_size_align_unchecked(header.size, header.align);
+                POOLS.lock()[index]
+                    .deallocate(std::ptr::NonNull::new_unchecked(header.base), layout);
+            },
+            Backing::CdramBlock(uid) => unsafe {
+                sceKernelFreeMemBlock(uid);
             }
         }
     }
@@ -169,10 +177,50 @@ static POOLS: PoolLock = PoolLock {
     heaps: std::cell::UnsafeCell::new([const { linked_list_allocator::Heap::empty() }; 8]),
 };
 
-fn cdram_alloc(layout: Layout) -> Option<(*mut u8, i32)> {
+fn cdram_alloc(layout: Layout) -> Option<(*mut u8, Backing)> {
     const POOL_SIZE: usize = 16 * 1024 * 1024;
-    if layout.size().checked_add(layout.align())? > POOL_SIZE {
-        return None;
+    let required = layout.size().checked_add(layout.align() - 1)?;
+    if required > POOL_SIZE {
+        // A large bitmap can fit in global CDRAM without fitting in any pool.
+        // Release its block as soon as the bitmap drops.
+        let size = u32::try_from(required.checked_add(0x3ffff)? & !0x3ffff).ok()?;
+        let mut uid = unsafe {
+            sceKernelAllocMemBlock(
+                c"ethornell-heap-large".as_ptr(),
+                SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW,
+                size,
+                ptr::null_mut(),
+            )
+        };
+        if uid < 0 {
+            // Last resort when both newlib heap and CDRAM cannot satisfy a
+            // large transient allocation: try physically contiguous memory
+            // (1 MiB aligned) which is released immediately on drop.
+            if let Some(phy_size) = required
+                .checked_add(0xfffff)
+                .map(|n| n & !0xfffff)
+                .and_then(|n| u32::try_from(n).ok())
+            {
+                uid = unsafe {
+                    sceKernelAllocMemBlock(
+                        c"ethornell-heap-phy".as_ptr(),
+                        SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW,
+                        phy_size,
+                        ptr::null_mut(),
+                    )
+                };
+            }
+        }
+        if uid < 0 {
+            return None;
+        }
+        let mut address = ptr::null_mut();
+        if unsafe { sceKernelGetMemBlockBase(uid, &mut address) } < 0 || address.is_null() {
+            unsafe { sceKernelFreeMemBlock(uid) };
+            return None;
+        }
+        let base = address.cast::<u8>();
+        return Some((unsafe { base.add(base.align_offset(layout.align())) }, Backing::CdramBlock(uid)));
     }
     let mut pools = POOLS.lock();
     for (index, pool) in pools.iter_mut().enumerate() {
@@ -212,7 +260,7 @@ fn cdram_alloc(layout: Layout) -> Option<(*mut u8, i32)> {
             }
         }
         if let Ok(address) = pool.allocate_first_fit(layout) {
-            return Some((address.as_ptr(), index as i32));
+            return Some((address.as_ptr(), Backing::CdramPool(index)));
         }
     }
     None

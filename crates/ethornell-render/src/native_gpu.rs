@@ -57,6 +57,7 @@ pub struct Renderer<'w> {
     gpu: NativeGpu,
     textures: BTreeMap<TextureId, Texture>,
     text_cache: BTreeMap<TextKey, TextureHandle>,
+    glyph_cache: GlyphBitmapCache,
     next: TextureId,
     font: FontArc,
     commands: Vec<RenderCommand>,
@@ -165,6 +166,7 @@ impl Renderer<'static> {
             gpu,
             textures: BTreeMap::new(),
             text_cache: BTreeMap::new(),
+            glyph_cache: GlyphBitmapCache::default(),
             next: 1,
             font,
             commands: Vec::new(),
@@ -245,7 +247,7 @@ impl Renderer<'_> {
                 native,
                 width: image.width,
                 height: image.height,
-                opaque: image.rgba.chunks_exact(4).all(|p| p[3] == 255),
+                opaque: image.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
             },
         );
         Ok(TextureHandle {
@@ -295,7 +297,7 @@ impl Renderer<'_> {
                     unsafe { (self.gpu.update)(t.native, t.width, t.height, image.rgba.as_ptr()) },
                     "texture upload",
                 )?;
-                t.opaque = image.rgba.chunks_exact(4).all(|p| p[3] == 255);
+                t.opaque = image.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
                 return Ok(handle.clone());
             }
         }
@@ -486,8 +488,16 @@ impl Renderer<'_> {
                 let texture = if let Some(t) = self.text_cache.get(&key) {
                     t.clone()
                 } else {
-                    let mut img =
-                        rasterize_text(&self.font, &FontFallback::default(), &text, size, line_height, color, &styles);
+                    let mut img = rasterize_text_with_cache(
+                        &self.font,
+                        &FontFallback::default(),
+                        &text,
+                        size,
+                        line_height,
+                        color,
+                        &styles,
+                        Some(&mut self.glyph_cache),
+                    );
                     if let Some(glow) = glow {
                         img = apply_text_glow(&img, glow);
                     }

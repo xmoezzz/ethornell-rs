@@ -343,6 +343,132 @@ impl NativeDisplayTree {
         result
     }
 
+    /// Fast-path per-frame synchronization for an existing or new object's
+    /// enabled state without intermediate allocations or redundant lookups.
+    pub(crate) fn sync_object_enabled(&mut self, handle: i32, enabled: bool) {
+        if handle == -1 {
+            return;
+        }
+        if let Some(object) = self.objects.get_mut(&handle) {
+            object.enabled = enabled;
+            return;
+        }
+        self.register_inferred(handle);
+        if let Some(object) = self.objects.get_mut(&handle) {
+            object.enabled = enabled;
+        }
+    }
+
+    /// Fast-path per-frame synchronization for a layer entry. Avoids repeated
+    /// BTreeMap lookups and redundant parent-chain churn when unchanged.
+    pub(crate) fn sync_layer(
+        &mut self,
+        handle: i32,
+        owner: Option<i32>,
+        enabled: bool,
+        depth: i32,
+    ) {
+        if handle == -1 {
+            return;
+        }
+        let target_parent = match owner {
+            Some(owner) if owner != handle => Some(owner),
+            None => Some(0),
+            // Mode-1 sprite layer with owner == handle keeps its existing parent.
+            Some(_) => None,
+        };
+        let (needs_depth, needs_parent) = if let Some(object) = self.objects.get_mut(&handle) {
+            if object.kind == NativeDisplayKind::Generic {
+                object.kind = NativeDisplayKind::Sprite;
+            }
+            object.enabled = enabled;
+            let needs_depth = object.chain_depth != depth;
+            let needs_parent = target_parent.is_some_and(|p| {
+                let desired = (p != 0).then_some(p);
+                object.parent != desired
+            });
+            (needs_depth, needs_parent)
+        } else {
+            self.register(handle, NativeDisplayKind::Sprite);
+            if let Some(object) = self.objects.get_mut(&handle) {
+                object.enabled = enabled;
+            }
+            (depth != 0, target_parent.is_some_and(|p| p != 0))
+        };
+        if needs_depth {
+            self.insert_chain_after_equal_depth(handle, depth);
+        }
+        if needs_parent && let Some(parent) = target_parent {
+            if parent != 0 {
+                self.register_inferred(parent);
+            }
+            let _ = self.set_parent(handle, parent);
+        }
+    }
+
+    /// Fast-path per-frame synchronization for a surface entry. Avoids repeated
+    /// BTreeMap lookups and redundant parent-chain churn across hundreds of
+    /// unchanged surfaces.
+    pub(crate) fn sync_surface(
+        &mut self,
+        handle: i32,
+        parent: Option<i32>,
+        tree_x: f32,
+        tree_y: f32,
+        enabled: bool,
+        depth: i32,
+    ) {
+        if handle == -1 {
+            return;
+        }
+        let target_parent = parent.unwrap_or(0);
+        let desired_parent = (target_parent != 0).then_some(target_parent);
+        let (needs_depth, needs_parent) = if let Some(object) = self.objects.get_mut(&handle) {
+            if object.kind == NativeDisplayKind::Generic {
+                object.kind = NativeDisplayKind::Window;
+            }
+            object.local_x = tree_x;
+            object.local_y = tree_y;
+            object.enabled = enabled;
+            (object.chain_depth != depth, object.parent != desired_parent)
+        } else {
+            self.register(handle, NativeDisplayKind::Window);
+            if let Some(object) = self.objects.get_mut(&handle) {
+                object.local_x = tree_x;
+                object.local_y = tree_y;
+                object.enabled = enabled;
+            }
+            (depth != 0, desired_parent.is_some())
+        };
+        if needs_depth {
+            self.insert_chain_after_equal_depth(handle, depth);
+        }
+        if needs_parent {
+            if target_parent != 0 {
+                self.register_inferred(target_parent);
+            }
+            let _ = self.set_parent(handle, target_parent);
+        }
+    }
+
+    pub(crate) fn sync_link_parent(&mut self, child: i32, parent: i32) {
+        if child == -1 || parent == -1 {
+            return;
+        }
+        let desired = (parent != 0).then_some(parent);
+        if self
+            .objects
+            .get(&child)
+            .is_some_and(|object| object.parent == desired)
+            && (parent == 0 || self.objects.contains_key(&parent))
+        {
+            return;
+        }
+        self.register_inferred(child);
+        self.register_inferred(parent);
+        let _ = self.set_parent(child, parent);
+    }
+
     pub(crate) fn set_enabled(&mut self, handle: i32, enabled: bool) {
         self.register_inferred(handle);
         if let Some(object) = self.objects.get_mut(&handle) {
