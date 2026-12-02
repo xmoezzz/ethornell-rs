@@ -52,8 +52,10 @@ including the Android and iOS apps and the console ports.
 The window uses the game's icon from `icon.png`, an `.ico` file, or the icon
 resources embedded in its Windows executable, in that order.
 
-For a translation with GBK BCS strings and CP932 system files, add
-`config.toml` beside the game's archives:
+## Game configuration
+
+An optional `config.toml` sits in the game directory beside its ARC files.
+For a translation with GBK BCS strings and CP932 system files, use this example.
 
 ```toml
 [game]
@@ -61,10 +63,15 @@ system_nls = "sjis"
 nls = "gbk"
 ```
 
-`system_nls` defaults to `sjis` (CP932). An omitted `nls` uses the system
-code page. Each BCS string pool uses one code page. See the
-[encoding decision](src/adr/0009-game-text-encodings.md) for details.
+- `system_nls` is the default code page for system script strings and archive
+  entry names. It defaults to `sjis` (CP932).
+- `nls` is the code page for the BCS string pool. It inherits `system_nls` when
+  omitted. Use one encoding for the entire pool.
 
+Both keys accept `sjis`, `gbk`, and `utf8`. On Android and iOS, the launcher's
+GBK preference supplies a per-game fallback when `nls` is omitted. A value in
+`config.toml` takes precedence. See [ADR 0009](src/adr/0009-game-text-encodings.md)
+for details.
 
 ## Claims
 <p align="center">
