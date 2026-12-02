@@ -1159,6 +1159,27 @@ impl Vm {
         ids
     }
 
+    pub fn indexed_record_bytes(&self) -> usize {
+        let mut total = self
+            .indexed_record_tables
+            .values()
+            .flat_map(|t| t.records.iter())
+            .map(|r| r.bytes.heap_bytes())
+            .sum::<usize>();
+        for task in &self.async_tasks {
+            total = total.saturating_add(task.vm.indexed_record_bytes());
+        }
+        total
+    }
+
+    pub fn total_program_count(&self) -> usize {
+        let mut total = self.programs.len();
+        for task in &self.async_tasks {
+            total = total.saturating_add(task.vm.total_program_count());
+        }
+        total
+    }
+
     pub fn resource_usage(&self) -> VmResourceUsage {
         let mut usage = VmResourceUsage::default();
         self.add_private_usage(&mut usage);
@@ -1174,8 +1195,8 @@ impl Vm {
                 task.key().to_string(),
                 task.runnable,
                 task.completed,
-                task.vm.memory.len(),
-                task.vm.memory.capacity(),
+                task.vm.memory.allocated_len(),
+                task.vm.memory.allocated_capacity(),
             ));
             out.extend(task.vm.task_memory_breakdown());
         }
@@ -1184,10 +1205,10 @@ impl Vm {
 
     fn add_private_usage(&self, usage: &mut VmResourceUsage) {
         usage.vm_count += 1;
-        usage.memory_bytes = usage.memory_bytes.saturating_add(self.memory.len());
+        usage.memory_bytes = usage.memory_bytes.saturating_add(self.memory.allocated_len());
         usage.memory_capacity_bytes = usage
             .memory_capacity_bytes
-            .saturating_add(self.memory.capacity());
+            .saturating_add(self.memory.allocated_capacity());
         for task in &self.async_tasks {
             task.vm.add_private_usage(usage);
         }

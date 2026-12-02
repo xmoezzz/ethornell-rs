@@ -218,7 +218,7 @@ impl Vm {
                 let source_range = self.resolve_range(source, size)?;
                 let destination_range = self.resolve_write_range(destination, size)?;
                 self.memory
-                    .copy_within(source_range, destination_range.start);
+                    .copy_tracked_within(source_range, destination_range.start);
                 self.copy_shadow_values(source, destination, size);
             }
             code => return Err(VmError::UnsupportedInstruction(code)),

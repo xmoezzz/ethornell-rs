@@ -70,7 +70,20 @@ impl RegionSpans {
         }
         if first == last {
             if self.len == MAX_REGION_SPANS {
-                *self = Self::prefix(self.end().max(end));
+                // Keep distant stacks and code tables separate. Joining the
+                // closest pair covers the fewest extra bytes on each switch.
+                let mut ranges = [[0; 2]; MAX_REGION_SPANS + 1];
+                ranges[..first].copy_from_slice(&self.ranges[..first]);
+                ranges[first] = [start, end];
+                ranges[first + 1..].copy_from_slice(&self.ranges[first..]);
+                let (join, _) = ranges
+                    .windows(2)
+                    .enumerate()
+                    .min_by_key(|(_, pair)| pair[1][0] - pair[0][1])
+                    .expect("a full span table has adjacent ranges");
+                ranges[join][1] = ranges[join + 1][1];
+                ranges.copy_within(join + 2.., join + 1);
+                self.ranges.copy_from_slice(&ranges[..MAX_REGION_SPANS]);
                 return;
             }
             if first < self.len {
@@ -95,6 +108,7 @@ static ZERO_PAGE: [u8; 4096] = [0; 4096];
 #[derive(Debug, Default, Clone)]
 pub struct VmMemory {
     bytes: Vec<u8>,
+    heap_blocks: std::collections::BTreeMap<usize, Vec<u8>>,
     local_bounds: [usize; 2],
     local_spans: [RegionSpans; 2],
 }
@@ -103,6 +117,7 @@ impl From<Vec<u8>> for VmMemory {
     fn from(bytes: Vec<u8>) -> Self {
         Self {
             bytes,
+            heap_blocks: std::collections::BTreeMap::new(),
             local_bounds: REGION_LIMITS,
             local_spans: [
                 RegionSpans::full(REGION_BYTES),
@@ -113,13 +128,154 @@ impl From<Vec<u8>> for VmMemory {
 }
 
 impl VmMemory {
+    #[inline]
+    fn record_local_write(&mut self, start: usize, end: usize) {
+        if start >= super::HEAP_MEMORY_BASE || end <= super::LOCAL_MEMORY_BASE as usize {
+            return;
+        }
+        for region in 0..2 {
+            let base =
+                super::LOCAL_MEMORY_BASE as usize + if region == 0 { 0 } else { REGION_BYTES };
+            let limit = REGION_LIMITS[region];
+            if start < base + limit && end > base {
+                let from = start.saturating_sub(base).min(limit);
+                let to = end.saturating_sub(base).min(limit);
+                self.local_bounds[region] = self.local_bounds[region].max(to);
+                self.local_spans[region].insert(from, to, limit);
+            }
+        }
+    }
+
+    pub(crate) fn copy_tracked_within(&mut self, source: std::ops::Range<usize>, dest: usize) {
+        let len = source.len();
+        if len == 0 {
+            return;
+        }
+        let end = dest + len;
+        if source.end <= self.bytes.len() && end <= self.bytes.len() {
+            self.bytes.copy_within(source, dest);
+            // Record only the destination. Going through DerefMut makes both
+            // windows look dirty even when this copies a small frame local.
+            self.record_local_write(dest, end);
+            return;
+        }
+        if source.start >= self.bytes.len() && dest >= self.bytes.len() {
+            if let Some((&b_start, buf)) = self.heap_blocks.range_mut(..=source.start).next_back() {
+                if source.end <= b_start + buf.len()
+                    && dest >= b_start
+                    && end <= b_start + buf.len()
+                {
+                    buf.copy_within((source.start - b_start)..(source.end - b_start), dest - b_start);
+                    return;
+                }
+            }
+        }
+        let temp = self[source].to_vec();
+        self[dest..end].copy_from_slice(&temp);
+    }
+
     // The VM constructors pass only a zero-filled or empty process buffer.
     pub(crate) fn from_zeroed(bytes: Vec<u8>) -> Self {
         Self {
             bytes,
+            heap_blocks: std::collections::BTreeMap::new(),
             local_bounds: [0, 0],
             local_spans: [RegionSpans::default(); 2],
         }
+    }
+
+    pub(crate) fn alloc_heap_block(
+        &mut self,
+        start: usize,
+        size: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(size)?;
+        buf.resize(size, 0);
+        self.heap_blocks.insert(start, buf);
+        Ok(())
+    }
+
+    pub(crate) fn free_heap_block(&mut self, start: usize) -> bool {
+        self.heap_blocks.remove(&start).is_some()
+    }
+
+    #[inline]
+    pub(crate) fn first_heap_block_start(&self) -> Option<usize> {
+        self.heap_blocks.keys().next().copied()
+    }
+
+    #[inline]
+    pub(crate) fn contains_range(&self, start: usize, end: usize) -> bool {
+        if end <= self.bytes.len() {
+            return start <= end;
+        }
+        if start >= self.bytes.len() && start <= end {
+            if let Some((&b_start, buf)) = self.heap_blocks.range(..=start).next_back() {
+                return end <= b_start + buf.len();
+            }
+        }
+        false
+    }
+
+    #[inline]
+    pub(crate) fn readable_tail(&self, start: usize) -> Option<&[u8]> {
+        if start < self.bytes.len() {
+            return Some(&self.bytes[start..]);
+        }
+        let (&b_start, buf) = self.heap_blocks.range(..=start).next_back()?;
+        let rel = start - b_start;
+        (rel < buf.len()).then(|| &buf[rel..])
+    }
+
+    #[inline]
+    pub(crate) fn get_range(&self, start: usize, size: usize) -> Option<&[u8]> {
+        let tail = self.readable_tail(start)?;
+        Some(&tail[..size.min(tail.len())])
+    }
+
+    pub(crate) fn try_grow_bytes(
+        &mut self,
+        end: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        if end <= self.bytes.len() {
+            return Ok(());
+        }
+        const MIB: usize = 1024 * 1024;
+        let ceiling = self
+            .first_heap_block_start()
+            .unwrap_or(super::MAX_MEMORY_SIZE)
+            .min(super::MAX_MEMORY_SIZE);
+        let grown = if end - self.bytes.len() > 8 * MIB {
+            end.div_ceil(MIB) * MIB
+        } else {
+            end.next_power_of_two()
+        }
+        .max(super::INITIAL_MEMORY_SIZE.min(ceiling))
+        .min(ceiling);
+        if grown < end {
+            // Cannot grow `bytes` into a live external heap block; allocate a
+            // standalone block for this range if it starts past `bytes`.
+            if end > ceiling && self.bytes.len() <= ceiling {
+                return self.bytes.try_reserve_exact(usize::MAX);
+            }
+        }
+        let additional = grown - self.bytes.len();
+        self.bytes.try_reserve_exact(additional)?;
+        self.resize(grown, 0);
+        Ok(())
+    }
+
+    pub(crate) fn allocated_len(&self) -> usize {
+        self.heap_blocks
+            .values()
+            .fold(self.bytes.len(), |acc, b| acc.saturating_add(b.len()))
+    }
+
+    pub(crate) fn allocated_capacity(&self) -> usize {
+        self.heap_blocks
+            .values()
+            .fold(self.bytes.capacity(), |acc, b| acc.saturating_add(b.capacity()))
     }
 }
 
@@ -139,30 +295,141 @@ impl std::ops::DerefMut for VmMemory {
         &mut self.bytes
     }
 }
-impl<I: std::slice::SliceIndex<[u8]>> std::ops::Index<I> for VmMemory {
-    type Output = I::Output;
-    fn index(&self, index: I) -> &Self::Output {
+impl std::ops::Index<usize> for VmMemory {
+    type Output = u8;
+    #[inline]
+    fn index(&self, index: usize) -> &u8 {
+        if index < self.bytes.len() {
+            return &self.bytes[index];
+        }
+        let (&b_start, buf) = self
+            .heap_blocks
+            .range(..=index)
+            .next_back()
+            .expect("VM memory index out of bounds");
+        &buf[index - b_start]
+    }
+}
+impl std::ops::IndexMut<usize> for VmMemory {
+    #[inline]
+    fn index_mut(&mut self, index: usize) -> &mut u8 {
+        if index < self.bytes.len() {
+            self.record_local_write(index, index + 1);
+            return &mut self.bytes[index];
+        }
+        let (&b_start, buf) = self
+            .heap_blocks
+            .range_mut(..=index)
+            .next_back()
+            .expect("VM memory index_mut out of bounds");
+        &mut buf[index - b_start]
+    }
+}
+impl std::ops::Index<std::ops::Range<usize>> for VmMemory {
+    type Output = [u8];
+    #[inline]
+    fn index(&self, index: std::ops::Range<usize>) -> &[u8] {
+        if index.end <= self.bytes.len() {
+            return &self.bytes[index];
+        }
+        if index.start >= self.bytes.len() {
+            if let Some((&b_start, buf)) = self.heap_blocks.range(..=index.start).next_back() {
+                return &buf[(index.start - b_start)..(index.end - b_start)];
+            }
+        }
         &self.bytes[index]
     }
 }
-impl<I: std::slice::SliceIndex<[u8]>> std::ops::IndexMut<I> for VmMemory {
-    fn index_mut(&mut self, index: I) -> &mut Self::Output {
-        let base = self.bytes.as_ptr() as usize;
-        let output = &mut self.bytes[index];
-        let start = std::ptr::from_mut(output).cast::<u8>() as usize - base;
-        let end = start + std::mem::size_of_val(output);
-        for region in 0..2 {
-            let base =
-                super::LOCAL_MEMORY_BASE as usize + if region == 0 { 0 } else { REGION_BYTES };
-            let limit = REGION_LIMITS[region];
-            if start < base + limit && end > base {
-                let from = start.saturating_sub(base).min(limit);
-                let to = end.saturating_sub(base).min(limit);
-                self.local_bounds[region] = self.local_bounds[region].max(to);
-                self.local_spans[region].insert(from, to, limit);
+impl std::ops::IndexMut<std::ops::Range<usize>> for VmMemory {
+    #[inline]
+    fn index_mut(&mut self, index: std::ops::Range<usize>) -> &mut [u8] {
+        if index.end <= self.bytes.len() {
+            self.record_local_write(index.start, index.end);
+            return &mut self.bytes[index];
+        }
+        if index.start >= self.bytes.len() {
+            if let Some((&b_start, buf)) = self.heap_blocks.range_mut(..=index.start).next_back() {
+                return &mut buf[(index.start - b_start)..(index.end - b_start)];
             }
         }
-        output
+        &mut self.bytes[index]
+    }
+}
+impl std::ops::Index<std::ops::RangeInclusive<usize>> for VmMemory {
+    type Output = [u8];
+    #[inline]
+    fn index(&self, index: std::ops::RangeInclusive<usize>) -> &[u8] {
+        let start = *index.start();
+        let end = index.end().checked_add(1).expect("range overflow");
+        &self[start..end]
+    }
+}
+impl std::ops::IndexMut<std::ops::RangeInclusive<usize>> for VmMemory {
+    #[inline]
+    fn index_mut(&mut self, index: std::ops::RangeInclusive<usize>) -> &mut [u8] {
+        let start = *index.start();
+        let end = index.end().checked_add(1).expect("range overflow");
+        &mut self[start..end]
+    }
+}
+impl std::ops::Index<std::ops::RangeFrom<usize>> for VmMemory {
+    type Output = [u8];
+    #[inline]
+    fn index(&self, index: std::ops::RangeFrom<usize>) -> &[u8] {
+        if index.start <= self.bytes.len() {
+            return &self.bytes[index];
+        }
+        let (&b_start, buf) = self
+            .heap_blocks
+            .range(..=index.start)
+            .next_back()
+            .expect("VM memory range_from out of bounds");
+        &buf[(index.start - b_start)..]
+    }
+}
+impl std::ops::IndexMut<std::ops::RangeFrom<usize>> for VmMemory {
+    #[inline]
+    fn index_mut(&mut self, index: std::ops::RangeFrom<usize>) -> &mut [u8] {
+        if index.start <= self.bytes.len() {
+            let end = self.bytes.len();
+            self.record_local_write(index.start, end);
+            return &mut self.bytes[index];
+        }
+        let (&b_start, buf) = self
+            .heap_blocks
+            .range_mut(..=index.start)
+            .next_back()
+            .expect("VM memory range_from_mut out of bounds");
+        &mut buf[(index.start - b_start)..]
+    }
+}
+impl std::ops::Index<std::ops::RangeTo<usize>> for VmMemory {
+    type Output = [u8];
+    #[inline]
+    fn index(&self, index: std::ops::RangeTo<usize>) -> &[u8] {
+        &self.bytes[index]
+    }
+}
+impl std::ops::IndexMut<std::ops::RangeTo<usize>> for VmMemory {
+    #[inline]
+    fn index_mut(&mut self, index: std::ops::RangeTo<usize>) -> &mut [u8] {
+        self.record_local_write(0, index.end);
+        &mut self.bytes[index]
+    }
+}
+impl std::ops::Index<std::ops::RangeFull> for VmMemory {
+    type Output = [u8];
+    #[inline]
+    fn index(&self, _: std::ops::RangeFull) -> &[u8] {
+        &self.bytes[..]
+    }
+}
+impl std::ops::IndexMut<std::ops::RangeFull> for VmMemory {
+    #[inline]
+    fn index_mut(&mut self, _: std::ops::RangeFull) -> &mut [u8] {
+        let end = self.bytes.len();
+        self.record_local_write(0, end);
+        &mut self.bytes[..]
     }
 }
 impl VmMemory {
@@ -315,6 +582,37 @@ fn append_spans(target: &mut Vec<u8>, source: &[u8], spans: &RegionSpans) {
     }
 }
 
+/// Zeroes only the sub-ranges of `outgoing` not covered by `incoming`, avoiding
+/// redundant bzero passes over bytes that are about to be overwritten.
+fn zero_uncovered(live: &mut [u8], outgoing: &[[usize; 2]], incoming: &[[usize; 2]]) {
+    let mut j = 0usize;
+    for &[out_start, out_end] in outgoing {
+        let mut cur = out_start;
+        while j < incoming.len() && incoming[j][1] <= cur {
+            j += 1;
+        }
+        let mut k = j;
+        while k < incoming.len() && incoming[k][0] < out_end {
+            let in_start = incoming[k][0];
+            let in_end = incoming[k][1];
+            if in_start > cur {
+                live[cur..in_start].fill(0);
+            }
+            if in_end >= out_end {
+                cur = out_end;
+                break;
+            }
+            if in_end > cur {
+                cur = in_end;
+            }
+            k += 1;
+        }
+        if cur < out_end {
+            live[cur..out_end].fill(0);
+        }
+    }
+}
+
 fn restore_region(destination: &mut [u8], spans: &RegionSpans, packed: &[u8], cursor: &mut usize) {
     let mut position = 0;
     for &[start, end] in spans.as_slice() {
@@ -423,20 +721,33 @@ impl LocalWindow {
         &mut self,
         live: &mut [u8],
         scratch: &mut Vec<u8>,
-        outgoing: [RegionSpans; 2],
+        mut outgoing: [RegionSpans; 2],
     ) {
         debug_assert_eq!(live.len(), WINDOW_BYTES);
+        // Unrestricted writes can mark an entire region dirty even when
+        // most of it is zero. Compact it before allocating the snapshot.
+        if outgoing[0].as_slice() == [[0, REGION_BYTES]] {
+            outgoing[0] = nonzero_spans(&live[..REGION_BYTES]);
+        }
+        if outgoing[1].as_slice() == [[0, CODE_BYTES]] {
+            outgoing[1] = nonzero_spans(&live[REGION_BYTES..]);
+        }
         scratch.clear();
+        let data_len = outgoing[0].byte_len();
+        scratch.reserve_exact(data_len + outgoing[1].byte_len());
         append_spans(scratch, &live[..REGION_BYTES], &outgoing[0]);
-        let data_len = scratch.len();
         append_spans(scratch, &live[REGION_BYTES..], &outgoing[1]);
 
-        for &[start, end] in outgoing[0].as_slice() {
-            live[start..end].fill(0);
-        }
-        for &[start, end] in outgoing[1].as_slice() {
-            live[REGION_BYTES + start..REGION_BYTES + end].fill(0);
-        }
+        zero_uncovered(
+            &mut live[..REGION_BYTES],
+            outgoing[0].as_slice(),
+            self.data_spans.as_slice(),
+        );
+        zero_uncovered(
+            &mut live[REGION_BYTES..],
+            outgoing[1].as_slice(),
+            self.code_spans.as_slice(),
+        );
 
         let incoming_code_len = self.bytes.len() - self.data_len;
         let mut cursor = 0;
@@ -459,8 +770,9 @@ impl LocalWindow {
             assert_zero_outside_spans(&live[REGION_BYTES..], &self.code_spans);
         }
 
-        self.bytes.clear();
-        self.bytes.extend_from_slice(scratch);
+        // Keep the outgoing allocation and reuse the incoming buffer.
+        std::mem::swap(&mut self.bytes, scratch);
+        scratch.clear();
         self.data_len = data_len;
         self.data_spans = outgoing[0];
         self.code_spans = outgoing[1];
@@ -638,6 +950,33 @@ mod tests {
         assert_eq!(live[base + WINDOW_BYTES - 32], 0x22);
     }
     #[test]
+    fn full_dirty_ranges_keep_sparse_snapshots_compact() {
+        let mut live = vec![0; WINDOW_BYTES];
+        live[7] = 1;
+        live[REGION_BYTES - 1] = 2;
+        live[REGION_BYTES + 12] = 3;
+        live[WINDOW_BYTES - 1] = 4;
+        let original = live.clone();
+        let mut saved = LocalWindow::from_code(&[9]);
+        let mut scratch = Vec::new();
+
+        saved.exchange_spanned(
+            &mut live,
+            &mut scratch,
+            [RegionSpans::full(REGION_BYTES), RegionSpans::full(CODE_BYTES)],
+        );
+        assert_eq!(saved.bytes.len(), 4);
+        assert_eq!(saved.bytes, [1, 2, 3, 4]);
+        assert_eq!(live[REGION_BYTES], 9);
+        assert_eq!(live[WINDOW_BYTES - 1], 0);
+        assert!(scratch.is_empty());
+
+        saved.exchange_bounded(&mut live, &mut scratch, [0, 1]);
+        assert_eq!(live, original);
+        assert_eq!(saved.bytes, [9]);
+    }
+
+    #[test]
     fn word_scan_matches_byte_scan_for_unaligned_slices_and_partial_blocks() {
         let mut bytes = vec![0; 300];
         for offset in 0..8 {
@@ -666,12 +1005,15 @@ mod tests {
     }
 
     #[test]
-    fn span_overflow_falls_back_to_a_safe_prefix() {
+    fn span_overflow_joins_nearby_ranges_without_copying_large_zero_gaps() {
         let mut spans = RegionSpans::default();
-        for index in 0..=MAX_REGION_SPANS {
+        for index in 0..MAX_REGION_SPANS {
             spans.insert(index * 2, index * 2 + 1, REGION_BYTES);
         }
-        assert_eq!(spans.as_slice(), &[[0, MAX_REGION_SPANS * 2 + 1]]);
+        spans.insert(REGION_BYTES - 1, REGION_BYTES, REGION_BYTES);
+        assert_eq!(spans.byte_len(), MAX_REGION_SPANS + 2);
+        assert_eq!(spans.as_slice()[0], [0, 3]);
+        assert_eq!(spans.as_slice().last(), Some(&[REGION_BYTES - 1, REGION_BYTES]));
     }
     #[test]
     fn idle_window_keeps_both_regions_and_cleared_tails() {

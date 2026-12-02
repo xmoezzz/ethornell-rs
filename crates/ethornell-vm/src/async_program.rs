@@ -5,7 +5,17 @@ use crate::{
     VmRunOptions, VmStopReason,
 };
 use ethornell_script::BpProgram;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+fn trace_async_programs_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("TRACE_ASYNC_PROGRAMS").is_some())
+}
+
+fn trace_async_records_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("TRACE_ASYNC_RECORDS").is_some())
+}
 
 #[derive(Debug)]
 pub(crate) struct AsyncProgramTask {
@@ -81,38 +91,31 @@ impl Vm {
         };
         let key = program_key(&program);
 
-        // The new thread gets the globals and heap when it first runs (see
-        // `hand_over_memory`); until then it owns only its local region.
-        // Global user data follows the active process buffer during handover;
-        // an idle thread must not keep another 1 MiB snapshot of it.
+        // The new thread gets the globals, heap, and process-global tables
+        // (record tables, indexed records, script records, string hash tables,
+        // read flags, BCS ranges, mediation programs, resource roots) via
+        // `transfer_async_shared_state` when it runs; an idle thread must not
+        // clone or pin stale snapshots of them.
         let mut vm = Vm::with_buffers(Vec::new(), Vec::new());
         vm.native_abi_profile = self.native_abi_profile;
         vm.modern_pointer_tags = self.modern_pointer_tags;
         vm.graph_text_encoding = self.graph_text_encoding;
         vm.game_encodings = self.game_encodings;
+        vm.fatal_only_diagnostics = self.fatal_only_diagnostics;
         vm.system80_shared = Arc::clone(&self.system80_shared);
         vm.system81_shared = Arc::clone(&self.system81_shared);
+        vm.memory_guard_enabled = Arc::clone(&self.memory_guard_enabled);
+        vm.native_call_counts = Arc::clone(&self.native_call_counts);
         vm.heap_ptr = self.heap_ptr;
-        vm.record_tables = self.record_tables.clone();
         vm.next_record_table_handle = self.next_record_table_handle;
-        vm.indexed_record_tables = self.indexed_record_tables.clone();
         vm.next_indexed_record_handle = self.next_indexed_record_handle;
-        vm.script_records = self.script_records.clone();
-        vm.string_hash_tables = self.string_hash_tables.clone();
-        vm.read_flags = self.read_flags.clone();
         vm.save_data_integrity_enabled = self.save_data_integrity_enabled;
         vm.next_binary_or_bmv_async = self.next_binary_or_bmv_async;
         vm.exclusive_thread_id = self.exclusive_thread_id;
         vm.global_size = self.global_size;
-        vm.loaded_bcs_ranges = self.loaded_bcs_ranges.clone();
         vm.timing = self.timing.clone();
         vm.rng_seed = self.rng_seed;
         vm.additional_resource_search_enabled = self.additional_resource_search_enabled;
-        vm.additional_resource_paths = self.additional_resource_paths.clone();
-        vm.composite_archives = self.composite_archives.clone();
-        vm.primary_resource_root = self.primary_resource_root.clone();
-        vm.secondary_resource_root = self.secondary_resource_root.clone();
-        vm.validated_file_root = self.validated_file_root.clone();
         vm.system_wait_state = self.system_wait_state;
         vm.start_execution(&program, false);
         vm.parked_local = Some(LocalWindow::from_code(&program.code));
@@ -124,7 +127,6 @@ impl Vm {
         vm.next_thread_id = self.next_thread_id;
         vm.thread.set_thread_id(thread_id);
         vm.thread.set_root_thread_id(Some(self.thread.thread_id()));
-        vm.mediation_programs = self.mediation_programs.clone();
         if !args.is_empty() {
             vm.thread.extend_messages(args);
         }
@@ -342,7 +344,7 @@ impl Vm {
         };
         task.runnable = true;
         let thread_id = task.vm.thread.thread_id();
-        if trace_events || std::env::var_os("TRACE_ASYNC_PROGRAMS").is_some() {
+        if trace_events || trace_async_programs_enabled() {
             tracing::info!(program = key, thread_id, "VM async program activated");
         }
         (true, Some(thread_id))
@@ -357,7 +359,7 @@ impl Vm {
     where
         A: SysApi + GraphApi + SoundApi,
     {
-        let trace_async = trace_events || std::env::var_os("TRACE_ASYNC_PROGRAMS").is_some();
+        let trace_async = trace_events || trace_async_programs_enabled();
 
         // Native `sub_48CD70` walks one flat CThread list. Status 3 replaces
         // the current iterator with the requested thread immediately; status
@@ -392,16 +394,77 @@ impl Vm {
             };
         let mut scheduler_hops = 0usize;
         const MAX_SCHEDULER_HOPS_PER_PASS: usize = 4096;
+        // Track which child task currently owns the live shared memory buffer
+        // so consecutive active children hand memory directly to each other
+        // instead of bouncing back through the root thread on every slice.
+        let mut active_holder: Option<usize> = None;
 
         while cursor < self.async_tasks.len() && scheduler_hops < MAX_SCHEDULER_HOPS_PER_PASS {
             if self.async_tasks[cursor].completed || !self.async_tasks[cursor].runnable {
                 cursor += 1;
                 continue;
             }
-            if let Some(exclusive_thread_id) = self.exclusive_thread_id {
+            let current_exclusive = active_holder
+                .map(|idx| self.async_tasks[idx].vm.exclusive_thread_id)
+                .unwrap_or(self.exclusive_thread_id);
+            if let Some(exclusive_thread_id) = current_exclusive {
                 if self.async_tasks[cursor].vm.thread.thread_id() != exclusive_thread_id {
                     cursor += 1;
                     continue;
+                }
+            }
+
+            // Fast path for sleeping async threads: polling an installed
+            // CProcedure or an unsettled host wait never touches process
+            // memory, local windows, or shadow values. Avoid swapping megabytes
+            // of local-window state in and back out when the thread stays
+            // suspended for this frame.
+            if !trace_async && active_holder != Some(cursor) {
+                let can_poll_parked = {
+                    let vm = &self.async_tasks[cursor].vm;
+                    !vm.halted
+                        && vm.fatal_async_report.is_none()
+                        && vm.async_tasks.is_empty()
+                        && vm.ready_host_response.is_none()
+                        && (vm.pending_host_request.is_some()
+                            || vm.thread.current_procedure().is_some())
+                };
+                if can_poll_parked {
+                    let (timing, wait_state) = match active_holder {
+                        Some(idx) => (
+                            self.async_tasks[idx].vm.timing.clone(),
+                            self.async_tasks[idx].vm.system_wait_state,
+                        ),
+                        None => (self.timing.clone(), self.system_wait_state),
+                    };
+                    let vm = &mut self.async_tasks[cursor].vm;
+                    vm.timing = timing;
+                    vm.system_wait_state = wait_state;
+                    vm.collect_diagnostics = run_options.collect_diagnostics;
+                    let wait_reason = if vm.pending_host_request.is_some() {
+                        Some(VmStopReason::WaitingForHost)
+                    } else {
+                        vm.poll_current_procedure(api, trace_events)
+                    };
+                    if let Some(reason) = wait_reason {
+                        if run_options.collect_diagnostics || reason.is_fatal() {
+                            let report =
+                                vm.build_run_report(0, reason, run_options.collect_diagnostics);
+                            self.async_reports.push(report.clone());
+                            if reason.is_fatal() {
+                                if let Some(idx) = active_holder.take() {
+                                    let mut holder = self.async_tasks.remove(idx);
+                                    transfer_async_shared_state(&mut holder.vm, self);
+                                    self.async_tasks.insert(idx, holder);
+                                }
+                                self.refresh_thread_links();
+                                return Some(report);
+                            }
+                        }
+                        scheduler_hops += 1;
+                        cursor += 1;
+                        continue;
+                    }
                 }
             }
 
@@ -409,7 +472,14 @@ impl Vm {
                 ..run_options.clone()
             };
             let mut task = self.async_tasks.remove(cursor);
-            transfer_async_shared_state(self, &mut task.vm);
+            match active_holder.take() {
+                None => transfer_async_shared_state(self, &mut task.vm),
+                Some(idx) if idx == cursor => {}
+                Some(idx) => {
+                    let adjusted = if idx > cursor { idx - 1 } else { idx };
+                    transfer_async_shared_state(&mut self.async_tasks[adjusted].vm, &mut task.vm);
+                }
+            }
             let mut others = std::mem::take(&mut self.async_tasks);
             lend_owner_window(self, &mut others, &mut task.vm);
             self.async_tasks = others;
@@ -485,13 +555,22 @@ impl Vm {
             }
             let mut scheduler_tasks = std::mem::take(&mut task.vm.async_tasks);
             lend_owner_window(self, &mut scheduler_tasks, &mut task.vm);
-            transfer_async_shared_state(&mut task.vm, self);
+            let must_return_to_root = task.completed
+                || report.stop_reason.is_fatal()
+                || report.stop_reason == VmStopReason::InterpreterTerminated;
+            if must_return_to_root {
+                transfer_async_shared_state(&mut task.vm, self);
+            }
             self.thread.extend_messages(root_messages);
             for callback in root_callbacks {
                 self.enqueue_native_callback(callback, trace_events);
             }
-            scheduler_tasks.insert(cursor.min(scheduler_tasks.len()), task);
+            let inserted_index = cursor.min(scheduler_tasks.len());
+            scheduler_tasks.insert(inserted_index, task);
             self.async_tasks = scheduler_tasks;
+            if !must_return_to_root {
+                active_holder = Some(inserted_index);
+            }
             scheduler_hops += 1;
             if report.stop_reason.is_fatal()
                 || report.stop_reason == VmStopReason::InterpreterTerminated
@@ -529,6 +608,12 @@ impl Vm {
             cursor += 1;
         }
 
+        if let Some(idx) = active_holder.take() {
+            let mut holder = self.async_tasks.remove(idx);
+            transfer_async_shared_state(&mut holder.vm, self);
+            self.async_tasks.insert(idx, holder);
+        }
+
         if scheduler_hops == MAX_SCHEDULER_HOPS_PER_PASS {
             tracing::warn!(
                 scheduler_hops,
@@ -541,20 +626,16 @@ impl Vm {
     }
 
     pub(super) fn refresh_thread_links(&mut self) {
-        let thread_ids = self
-            .async_tasks
-            .iter()
-            .filter(|task| !task.completed)
-            .map(|task| task.vm.thread.thread_id())
-            .collect::<Vec<_>>();
-        self.thread.set_next_thread_id(thread_ids.first().copied());
         let root_thread_id = self.thread.thread_id();
-        for (index, task) in self.async_tasks.iter_mut().enumerate() {
+        let mut next_thread_id = None;
+        for task in self.async_tasks.iter_mut().rev() {
             task.vm.thread.set_root_thread_id(Some(root_thread_id));
-            task.vm
-                .thread
-                .set_next_thread_id(thread_ids.get(index + 1).copied());
+            task.vm.thread.set_next_thread_id(next_thread_id);
+            if !task.completed {
+                next_thread_id = Some(task.vm.thread.thread_id());
+            }
         }
+        self.thread.set_next_thread_id(next_thread_id);
     }
 
     fn async_program_key(&self, value: &Value) -> Option<String> {
@@ -661,16 +742,31 @@ fn exchange_memory_shadows<T>(
     destination: &mut std::collections::BTreeMap<u32, T>,
 ) {
     let local_keys = LOCAL_MEMORY_BASE..HEAP_MEMORY_BASE as u32;
-    let source_locals = source
-        .extract_if(local_keys.clone(), |_, _| true)
-        .collect::<Vec<_>>();
-    let destination_locals = destination
-        .extract_if(local_keys, |_, _| true)
-        .collect::<Vec<_>>();
-    std::mem::swap(source, destination);
-    destination.extend(destination_locals);
-    source.clear();
-    source.extend(source_locals);
+    let source_has_locals = source.range(local_keys.clone()).next().is_some();
+    let destination_has_locals = destination.range(local_keys).next().is_some();
+    if !source_has_locals && !destination_has_locals {
+        std::mem::swap(source, destination);
+        source.clear();
+    } else {
+        let mut source_locals = source.split_off(&LOCAL_MEMORY_BASE);
+        let mut source_heap = source_locals.split_off(&(HEAP_MEMORY_BASE as u32));
+        let mut destination_locals = if destination_has_locals {
+            let mut locals = destination.split_off(&LOCAL_MEMORY_BASE);
+            let _ = locals.split_off(&(HEAP_MEMORY_BASE as u32));
+            locals
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        destination.clear();
+        std::mem::swap(source, destination);
+        *source = source_locals;
+        if !destination_locals.is_empty() {
+            destination.append(&mut destination_locals);
+        }
+        if !source_heap.is_empty() {
+            destination.append(&mut source_heap);
+        }
+    }
 }
 
 /// A thread's own local region, out of its parked copy or its buffer (a new
@@ -732,7 +828,7 @@ pub(crate) fn local_window_mut(vm: &mut Vm) -> &mut [u8] {
 }
 
 pub(crate) fn transfer_async_shared_state(source: &mut Vm, destination: &mut Vm) {
-    let trace_records = std::env::var_os("TRACE_ASYNC_RECORDS").is_some();
+    let trace_records = trace_async_records_enabled();
     if trace_records {
         tracing::info!(
             source_thread = source.thread.thread_id(),
@@ -1115,5 +1211,35 @@ mod tests {
         assert!(child.global_user_data.is_empty());
         assert_eq!(root.global_user_data.as_ptr(), allocation);
         assert_eq!(root.global_user_data[last], 0x56);
+    }
+
+    #[test]
+    fn shared_record_tables_move_without_cloning_into_idle_async_threads() {
+        let mut root = Vm::new();
+        let slot = root.alloc_heap(4);
+        assert_eq!(root.sys_indexed_record_open(slot, 4, 8192).unwrap(), 0);
+        let handle = root.read_int(slot, 2).unwrap();
+        let src = root.alloc_heap(8192);
+        root.write_int(src, 2, 0x1234_5678).unwrap();
+        assert_eq!(root.sys_indexed_record_push(handle, src).unwrap(), 0);
+
+        let program = ethornell_script::parse_bp_program(None, &[0x17]);
+        root.start_async_program_with_args(Value::Program(Arc::new(program)), Vec::new(), false)
+            .unwrap();
+        let mut child = root.async_tasks.pop().unwrap().vm;
+        assert!(child.indexed_record_tables.is_empty());
+        assert_eq!(root.indexed_record_tables.len(), 1);
+
+        transfer_async_shared_state(&mut root, &mut child);
+        assert!(root.indexed_record_tables.is_empty());
+        assert_eq!(child.indexed_record_tables.len(), 1);
+
+        let dst = child.alloc_heap(8192);
+        assert_eq!(child.sys_indexed_record_load(dst, handle, 0).unwrap(), 0);
+        assert_eq!(child.read_int(dst, 2).unwrap(), 0x1234_5678);
+
+        transfer_async_shared_state(&mut child, &mut root);
+        assert!(child.indexed_record_tables.is_empty());
+        assert_eq!(root.indexed_record_tables.len(), 1);
     }
 }

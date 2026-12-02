@@ -49,7 +49,11 @@ impl Vm {
         start: u32,
         size: usize,
     ) {
-        if size == 0 {
+        if size == 0
+            || !self
+                .memory_guard_enabled
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
             return;
         }
         let warning = {

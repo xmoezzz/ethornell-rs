@@ -17,6 +17,11 @@ pub(crate) struct LoadedBcsRange {
     total_len: u32,
 }
 
+fn scenario_debug_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("DEBUG").is_some())
+}
+
 impl Vm {
     pub(crate) fn scenario_loaded_file_preprocess(
         &mut self,
@@ -100,8 +105,26 @@ impl Vm {
         Ok(())
     }
 
+    #[inline]
     pub(crate) fn scenario_guarded_read_int(&self, ptr: u32, width: u8) -> Option<u32> {
         if width < 2 || self.loaded_bcs_ranges.is_empty() {
+            return None;
+        }
+        self.scenario_guarded_read_int_slow(ptr)
+    }
+
+    #[cold]
+    fn scenario_guarded_read_int_slow(&self, ptr: u32) -> Option<u32> {
+        // Frame reads are the overwhelming majority of VM reads and never land
+        // inside a heap/global BCS image unless a range actually lives in the
+        // local window.
+        let is_frame = ptr >> 26 == 2 || (self.modern_pointer_tags && ptr >> 28 == 2);
+        if is_frame
+            && !self.loaded_bcs_ranges.iter().any(|range| {
+                range.base >= crate::LOCAL_MEMORY_BASE
+                    && range.base < crate::HEAP_MEMORY_BASE as u32
+            })
+        {
             return None;
         }
 
@@ -125,7 +148,7 @@ impl Vm {
                 && code_base_addr < range.base.saturating_add(range.total_len)
         })?;
 
-        if std::env::var_os("DEBUG").is_some() {
+        if scenario_debug_enabled() {
             tracing::warn!(
                 script_name = range.script_name.as_str(),
                 ptr = format_args!("0x{ptr:08X}"),

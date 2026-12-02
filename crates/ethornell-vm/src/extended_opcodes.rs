@@ -125,6 +125,7 @@ impl Vm {
     pub(super) fn execute_set_memory_mode(&mut self) -> VmResult<()> {
         let enabled=self.pop_int()?!=0;
         self.system81_shared.lock().expect("system81 state poisoned").memory_guard.enabled=enabled;
+        self.memory_guard_enabled.store(enabled, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 

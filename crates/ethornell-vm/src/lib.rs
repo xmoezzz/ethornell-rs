@@ -2465,6 +2465,12 @@ pub struct Vm {
     /// the BP file header before appending code to CThread+0x2C, while the
     /// parser retains file offsets; this table bridges those two address spaces.
     program_code_bases: Vec<u32>,
+    /// True when `programs[i].instructions` offsets are strictly ascending and
+    /// match `programs[i].labels`, enabling hash-free binary search on jumps.
+    program_sorted_offsets: Vec<bool>,
+    /// Lazily populated per-instruction resolved `pc` for inline `Offset`
+    /// branch/jump targets (`u32::MAX` when unresolved or not an inline jump).
+    program_inline_targets: Vec<Vec<u32>>,
     /// Whether a program still occupies the target thread's append-only code
     /// region. Freed modules remain in `programs` only for stable Rust indices.
     program_active: Vec<bool>,
@@ -2511,6 +2517,10 @@ pub struct Vm {
     system80_shared: Arc<Mutex<system80_state::System80SharedState>>,
     /// Process-global state owned by the target System81 extended dispatcher.
     system81_shared: Arc<Mutex<system81_state::System81SharedState>>,
+    /// Lock-free mirror of `system81_shared.memory_guard.enabled` so normal
+    /// stores avoid locking `system81_shared` on every write instruction.
+    memory_guard_enabled: Arc<std::sync::atomic::AtomicBool>,
+    native_call_counts: Arc<native_diagnostics::NativeCallCounters>,
     script_records: BTreeMap<u32, String>,
     /// Target System80:0x84/0x85 resource-name namespace.
     ///
@@ -2551,9 +2561,11 @@ pub struct Vm {
     timing: time::VmTime,
     rng_seed: u32,
     recent_trace: VecDeque<String>,
-    /// The last instructions run, as (program, pc, offset); formatted into
-    /// the report only when the slice stops fatally.
-    recent_steps: VecDeque<(usize, usize, u64)>,
+    /// Fixed ring of the last 32 instructions run, as (program, pc, offset);
+    /// formatted into the report only when the slice stops fatally.
+    recent_steps: [(usize, usize, u64); 32],
+    recent_steps_pos: usize,
+    recent_steps_len: usize,
     scheduler_signal: Option<SchedulerSignal>,
     /// Target thread selected by native status 3 (`Sys80:5E`). The value is
     /// consumed by the flat cooperative scheduler, not persisted in CThread.
@@ -2574,6 +2586,7 @@ pub struct Vm {
     /// child threads start at 1, matching the target constructor counter.
     next_thread_id: i32,
     collect_diagnostics: bool,
+    fatal_only_diagnostics: bool,
     extended_opcodes: extended_opcodes::ExtendedOpcodeState,
     logic: logic::LogicState,
 }
@@ -2829,6 +2842,12 @@ impl Vm {
             .map_or(self.system_encoding(), |(_, scenario)| scenario)
     }
 
+    pub fn set_fatal_only_diagnostics(&mut self, enabled: bool) {
+        self.fatal_only_diagnostics = enabled;
+        for task in &mut self.async_tasks {
+            task.vm.set_fatal_only_diagnostics(enabled);
+        }
+    }
     pub fn run<A>(
         &mut self,
         program: &BpProgram,
@@ -2858,6 +2877,10 @@ impl Vm {
         self.programs.push(program.clone());
         self.program_code_bases.clear();
         self.program_code_bases.push(0);
+        self.program_sorted_offsets.clear();
+        self.program_sorted_offsets
+            .push(Self::program_offsets_match_labels(program));
+        self.program_inline_targets.clear();
         if install_code {
             self.install_module_code(0, &program.code);
         }
@@ -2902,6 +2925,16 @@ impl Vm {
         self.run_loaded_internal(api, options, true)
     }
 
+    /// Entry point for embedders (like `RuntimeEngine`) that never mutate
+    /// `self.stack` directly between frames, avoiding cloning the full operand
+    /// stack into `operand_slots` on every frame.
+    pub fn run_loaded_trusted<A>(&mut self, api: &mut A, options: &VmRunOptions) -> VmRunReport
+    where
+        A: SysApi + GraphApi + SoundApi,
+    {
+        self.run_loaded_internal(api, options, false)
+    }
+
     fn run_loaded_internal<A>(
         &mut self,
         api: &mut A,
@@ -2927,19 +2960,17 @@ impl Vm {
         let mut steps = 0usize;
         let step_limit = options.max_steps.min(TARGET_COOPERATIVE_QUANTUM_STEPS);
         let mut stop_reason = VmStopReason::Completed;
-        let trace_stack = std::env::var_os("TRACE_STACK").is_some();
-        let trace_stack_vm = std::env::var("TRACE_STACK_VM")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok());
-        let trace_stack_program = std::env::var("TRACE_STACK_PROGRAM").ok();
-        let trace_stack_offset_min = trace_u32_env("TRACE_STACK_OFFSET_MIN");
-        let trace_stack_offset_max = trace_u32_env("TRACE_STACK_OFFSET_MAX");
+        let stack_trace_cfg = trace_stack_config();
+        let trace_stack = stack_trace_cfg.enabled;
+        let trace_stack_vm = stack_trace_cfg.vm_id;
+        let trace_stack_program = stack_trace_cfg.program.as_deref();
+        let trace_stack_offset_min = stack_trace_cfg.offset_min;
+        let trace_stack_offset_max = stack_trace_cfg.offset_max;
         let mut instruction_profile = debug::InstructionProfile::from_env(self.trace_id);
         let profile_instructions = instruction_profile.is_enabled();
         let trace_motion = debug::debug_enabled();
         let trace_message_loop = debug::trace_msgwnd_enabled();
-        let trace_events =
-            std::env::var_os("TRACE_VM_EVENTS").is_some() || std::env::var_os("DEBUG").is_some();
+        let trace_events = trace_vm_events_enabled();
         if !self.halted && !std::mem::take(&mut self.suppress_async_pump_once) {
             if let Some(report) = self.pump_async_programs(api, trace_events, options) {
                 self.halted = true;
@@ -2965,28 +2996,24 @@ impl Vm {
         if let Some(reason) = procedure_wait {
             stop_reason = reason;
         }
-        while steps < step_limit
-            && procedure_wait.is_none()
-            && !self.halted
-            && self
-                .programs
-                .get(self.current_program)
-                .and_then(|program| program.instructions.get(self.pc))
-                .is_some()
-        {
+        while steps < step_limit && procedure_wait.is_none() && !self.halted {
             let program_index = self.current_program;
-            let inst_ptr =
-                &self.programs[program_index].instructions[self.pc] as *const BpInstruction;
+            let Some(instructions) = self.programs.get(program_index).map(|p| p.instructions.as_slice()) else {
+                break;
+            };
+            let Some(inst_ref) = instructions.get(self.pc) else {
+                break;
+            };
+            let inst_ptr = inst_ref as *const BpInstruction;
+            let next_instruction_ip = instructions
+                .get(self.pc + 1)
+                .map(|next| next.offset as u32)
+                .unwrap_or(inst_ref.offset as u32);
             // Dispatch may append to `programs`, but it never mutates or removes
-            // an existing program's instruction buffer. The boxed Vec storage
+            // the active program's instruction buffer. The Arc<Vec> storage
             // containing this instruction therefore remains stable for the
             // duration of this iteration.
             let inst = unsafe { &*inst_ptr };
-            let next_instruction_ip = self.programs[program_index]
-                .instructions
-                .get(self.pc + 1)
-                .map(|next| next.offset as u32)
-                .unwrap_or(inst.offset as u32);
             self.thread
                 .set_instruction_ips(inst.offset as u32, next_instruction_ip);
             let stack_before = self.stack.len();
@@ -3015,15 +3042,18 @@ impl Vm {
                 ));
             } else if options.fail_on_stub {
                 // Formatting a trace line per instruction was half of a
-                // console frame; keep the position and format on failure.
-                if self.recent_steps.len() >= 30 {
-                    self.recent_steps.pop_front();
+                // console frame; keep the position in a fixed ring and format
+                // only on failure.
+                self.recent_steps[self.recent_steps_pos] = (program_index, self.pc, inst.offset);
+                self.recent_steps_pos = (self.recent_steps_pos + 1) & 31;
+                if self.recent_steps_len < 32 {
+                    self.recent_steps_len += 1;
                 }
-                self.recent_steps.push_back((program_index, self.pc, inst.offset));
             }
             if trace_motion {
                 self.trace_mtn_body_dispatch(inst.offset);
             }
+            let opcode_code = inst.opcode.code();
             match self.dispatch_program(
                 program_index,
                 inst,
@@ -3041,7 +3071,6 @@ impl Vm {
                             .and_then(|program| program.script_name.as_deref())
                             .unwrap_or("<unknown>");
                         let program_matches = trace_stack_program
-                            .as_deref()
                             .is_none_or(|filter| program_name.contains(filter));
                         let offset_matches = trace_stack_offset_min
                             .is_none_or(|minimum| inst.offset >= minimum)
@@ -3105,7 +3134,7 @@ impl Vm {
                         stop_reason = signal.stop_reason();
                         break;
                     }
-                    if api.take_frame_yield() {
+                    if opcode_code >= 0x80 && opcode_code <= 0xd3 && api.take_frame_yield() {
                         stop_reason = VmStopReason::Yielded;
                         break;
                     }
@@ -3169,6 +3198,15 @@ impl Vm {
         if stop_reason == VmStopReason::Yielded {
             self.pass_yields += 1;
         }
+        self.build_run_report(steps, stop_reason, options.collect_diagnostics)
+    }
+
+    pub(crate) fn build_run_report(
+        &self,
+        steps: usize,
+        stop_reason: VmStopReason,
+        collect_diagnostics: bool,
+    ) -> VmRunReport {
         VmRunReport {
             steps,
             pc: self.pc,
@@ -3262,20 +3300,20 @@ impl Vm {
                         },
                     }),
             },
-            calls: options
-                .collect_diagnostics
+            calls: collect_diagnostics
                 .then(|| self.calls.clone())
                 .unwrap_or_default(),
-            stubs: options
-                .collect_diagnostics
+            stubs: (collect_diagnostics || (self.fatal_only_diagnostics && stop_reason.is_fatal()))
                 .then(|| self.stubs.clone())
                 .unwrap_or_default(),
-            recent_trace: options
-                .collect_diagnostics
+            recent_trace: (collect_diagnostics
+                || (self.fatal_only_diagnostics && stop_reason.is_fatal()))
                 .then(|| {
                     let mut trace = Vec::new();
-                    if stop_reason.is_fatal() {
-                        trace.extend(self.recent_steps.iter().map(|&(program_index, pc, offset)| {
+                    if stop_reason.is_fatal() && self.recent_steps_len > 0 {
+                        let start = (self.recent_steps_pos + 32 - self.recent_steps_len) & 31;
+                        trace.extend((0..self.recent_steps_len).map(|i| {
+                            let (program_index, pc, offset) = self.recent_steps[(start + i) & 31];
                             let program = &self.programs[program_index.min(self.programs.len().saturating_sub(1))];
                             let (name, operands) = program
                                 .instructions
@@ -3317,6 +3355,7 @@ impl Vm {
         self.pc = 0;
         let result = self.dispatch_program(self.current_program, instruction, api, false, false);
         self.programs.pop();
+        self.program_inline_targets.truncate(self.programs.len());
         self.current_program = old_program;
         self.pc = old_pc;
         result
@@ -3390,26 +3429,26 @@ impl Vm {
             }
             BpOpcode::Known { code: 0xd4..=0xd8 | 0xda..=0xdf | 0xe2 | 0xe8..=0xea | 0xf0..=0xf2 | 0xf4..=0xf5 | 0xf7..=0xfb, .. } => {
                 if let Some(target) = self.execute_fused_bp(instruction)? {
-                    let dest = self.code_offset_of(program_index, target);
-                    let (target_program, parser_offset) = self.resolve_code_target(program_index, dest);
+                    let (target_program, target_pc) =
+                        self.resolve_inline_branch_pc(program_index, self.pc, target)?;
                     self.current_program = target_program;
-                    next_pc = self.jump_target_index(target_program, parser_offset)?;
+                    next_pc = target_pc;
                 }
             }
             BpOpcode::Known { code: 0x03 | 0x0d | 0x0e | 0x13 | 0x36 | 0x37 | 0x3e | 0x3f | 0x45..=0x47 | 0x55 | 0xe3..=0xe7 | 0xec | 0xed, .. } => {
                 if let Some(target) = self.execute_modern_bp(instruction)? {
-                    let dest = self.code_offset_of(program_index, target);
-                    let (target_program, parser_offset) = self.resolve_code_target(program_index, dest);
+                    let (target_program, target_pc) =
+                        self.resolve_inline_branch_pc(program_index, self.pc, target)?;
                     self.current_program = target_program;
-                    next_pc = self.jump_target_index(target_program, parser_offset)?;
+                    next_pc = target_pc;
                 }
             }
             BpOpcode::Known { code: 0x0f | 0x12 | 0x18..=0x1f | 0x2c..=0x2f | 0x3b | 0x3c, .. } => {
                 if let Some(target) = self.execute_compact_bp(instruction)? {
-                    let dest = self.code_offset_of(program_index, target);
-                    let (target_program, parser_offset) = self.resolve_code_target(program_index, dest);
+                    let (target_program, target_pc) =
+                        self.resolve_inline_branch_pc(program_index, self.pc, target)?;
                     self.current_program = target_program;
-                    next_pc = self.jump_target_index(target_program, parser_offset)?;
+                    next_pc = target_pc;
                 }
             }
             BpOpcode::Known { code: 0x10, .. } => {
@@ -3483,7 +3522,7 @@ impl Vm {
                     value = %value_summary(&value),
                     "VM move_arg"
                 );
-                if std::env::var_os("TRACE_SCRMAIN_DISPATCH").is_some()
+                if trace_scrmain_dispatch_enabled()
                     && instruction.offset == 0x3f4
                     && self.program_name(program_index).contains("scrmain._bp")
                 {
@@ -3549,14 +3588,24 @@ impl Vm {
                         self.program_name(program_index)
                     )));
                 }
-                let (target_program, parser_offset) = self.resolve_code_target(program_index, dest);
+                let (target_program, target_pc) = self.resolve_code_target_pc(program_index, dest)?;
                 self.current_program = target_program;
-                next_pc = self.jump_target_index(target_program, parser_offset)?;
+                next_pc = target_pc;
             }
             BpOpcode::Known { code: 0x15, .. } => {
                 let kind = read_op_u8(instruction);
-                let dest = if kind & 8 != 0 {
-                    self.code_offset_of(program_index, compact_bp::inline_target(instruction)?)
+                let inline = kind & 8 != 0;
+                let inline_parser_target = if inline {
+                    Some(compact_bp::inline_target(instruction)?)
+                } else {
+                    None
+                };
+                let dest = if let Some(target) = inline_parser_target {
+                    if trace_vm_branches_enabled() {
+                        self.code_offset_of(program_index, target)
+                    } else {
+                        0
+                    }
                 } else {
                     self.pop_int()? as u32
                 };
@@ -3587,9 +3636,13 @@ impl Vm {
                     );
                 }
                 if take {
-                    let (target_program, parser_offset) = self.resolve_code_target(program_index, dest);
+                    let (target_program, target_pc) = if let Some(target) = inline_parser_target {
+                        self.resolve_inline_branch_pc(program_index, self.pc, target)?
+                    } else {
+                        self.resolve_code_target_pc(program_index, dest)?
+                    };
                     self.current_program = target_program;
-                    next_pc = self.jump_target_index(target_program, parser_offset)?;
+                    next_pc = target_pc;
                 }
             }
             BpOpcode::Known { code: 0x16 | 0xee | 0xef, .. } => match {
@@ -3599,7 +3652,7 @@ impl Vm {
                     let packed = read_op_u32(instruction);
                     self.read_value(packed & 0x3fff_ffff, compact_bp::width(packed >> 30))?
                 } else { self.pop_value()? };
-                if std::env::var_os("TRACE_SCRMAIN_DISPATCH").is_some()
+                if trace_scrmain_dispatch_enabled()
                     && instruction.offset == 0x3f0
                     && self.program_name(program_index).contains("scrmain._bp")
                 {
@@ -3752,48 +3805,26 @@ impl Vm {
                     self.halted = true;
                 }
             }
-            BpOpcode::Known { name, .. } if matches!(name, "eq" | "neq") => {
+            BpOpcode::Known { code: 0x30 | 0x31, .. } => {
                 let right = self.pop_value()?;
                 let left = self.pop_value()?;
                 let equal = self.values_equal(&left, &right)?;
-                let value = match name {
-                    "eq" => equal as i32,
-                    "neq" => (!equal) as i32,
-                    _ => 0,
-                };
+                let value = if code == 0x30 { equal as i32 } else { (!equal) as i32 };
                 self.push_value(Value::Int(value));
             }
-            BpOpcode::Known { name, .. }
-                if matches!(
-                    name,
-                    "add"
-                        | "sub"
-                        | "mul"
-                        | "div"
-                        | "mod"
-                        | "and"
-                        | "or"
-                        | "xor"
-                        | "leq"
-                        | "geq"
-                        | "lt"
-                        | "gt"
-                        | "boolean_and"
-                        | "boolean_or"
-                        | "shl"
-                        | "shr"
-                        | "sar"
-                ) =>
-            {
+            BpOpcode::Known {
+                code: 0x20..=0x27 | 0x29..=0x2b | 0x32..=0x35 | 0x38 | 0x39,
+                ..
+            } => {
                 let right = self.pop_value()?;
                 let left = self.pop_value()?;
                 let right = self.value_as_numeric_operand(right)?;
                 let left = self.value_as_numeric_operand(left)?;
-                let value = match name {
-                    "add" => left.wrapping_add(right),
-                    "sub" => left.wrapping_sub(right),
-                    "mul" => left.wrapping_mul(right),
-                    "div" => {
+                let value = match code {
+                    0x20 => left.wrapping_add(right),
+                    0x21 => left.wrapping_sub(right),
+                    0x22 => left.wrapping_mul(right),
+                    0x23 => {
                         if right == 0 {
                             -1
                         } else {
@@ -3801,25 +3832,25 @@ impl Vm {
                             left.wrapping_div(right)
                         }
                     }
-                    "mod" => {
+                    0x24 => {
                         if right == 0 {
                             -1
                         } else {
                             left.wrapping_rem(right)
                         }
                     }
-                    "and" => left & right,
-                    "or" => left | right,
-                    "xor" => left ^ right,
-                    "shl" => left.wrapping_shl((right & 0x1f) as u32),
-                    "shr" => ((left as u32) >> (right & 0x1f)) as i32,
-                    "sar" => left >> (right & 0x1f),
-                    "leq" => (left <= right) as i32,
-                    "geq" => (left >= right) as i32,
-                    "lt" => (left < right) as i32,
-                    "gt" => (left > right) as i32,
-                    "boolean_and" => ((left != 0) && (right != 0)) as i32,
-                    "boolean_or" => ((left != 0) || (right != 0)) as i32,
+                    0x25 => left & right,
+                    0x26 => left | right,
+                    0x27 => left ^ right,
+                    0x29 => left.wrapping_shl((right & 0x1f) as u32),
+                    0x2a => ((left as u32) >> (right & 0x1f)) as i32,
+                    0x2b => left >> (right & 0x1f),
+                    0x32 => (left <= right) as i32,
+                    0x33 => (left >= right) as i32,
+                    0x34 => (left < right) as i32,
+                    0x35 => (left > right) as i32,
+                    0x38 => ((left != 0) && (right != 0)) as i32,
+                    0x39 => ((left != 0) || (right != 0)) as i32,
                     _ => 0,
                 };
                 self.push_value(Value::Int(value));
@@ -4520,7 +4551,7 @@ impl Vm {
                     });
                 };
                 let dest_program_index = self.program_index_for_loaded_program(program);
-                if std::env::var_os("TRACE_MEDIATION_ARGS").is_some() {
+                if trace_mediation_args_enabled() {
                     tracing::warn!(
                         vm = self.trace_id,
                         caller = self.program_name(self.current_program),
@@ -6274,7 +6305,11 @@ impl Vm {
                 return Err(VmError::UnsupportedInstruction(code));
             }
         }
-        self.trim_operand_stack();
+        if self.stack.len() >= OPERAND_STACK_CAPACITY
+            || self.operand_slots.len() != OPERAND_STACK_CAPACITY
+        {
+            self.trim_operand_stack();
+        }
         self.pc = next_pc;
         Ok(())
     }
@@ -6485,7 +6520,11 @@ impl Vm {
     /// `CProcedure` subclass installed in this one field.  Keeping the portable
     /// runtime identical at this boundary prevents unrelated wait states from
     /// overwriting or auto-completing one another.
-    fn poll_current_procedure<A>(&mut self, api: &mut A, trace_events: bool) -> Option<VmStopReason>
+    pub(crate) fn poll_current_procedure<A>(
+        &mut self,
+        api: &mut A,
+        trace_events: bool,
+    ) -> Option<VmStopReason>
     where
         A: SysApi + GraphApi + SoundApi,
     {
@@ -7297,6 +7336,37 @@ impl Vm {
         self.sync_region_reservations(code_used_end);
     }
 
+    pub(crate) fn program_offsets_match_labels(program: &BpProgram) -> bool {
+        if program.labels.len() != program.instructions.len() {
+            return false;
+        }
+        let mut prev: Option<u64> = None;
+        for (idx, inst) in program.instructions.iter().enumerate() {
+            if let Some(p) = prev
+                && inst.offset <= p
+            {
+                return false;
+            }
+            if program.labels.get(&(inst.offset as u32)).copied() != Some(idx) {
+                return false;
+            }
+            prev = Some(inst.offset);
+        }
+        true
+    }
+
+    #[inline]
+    fn lookup_program_label(&self, program_index: usize, program: &BpProgram, target: u32) -> Option<usize> {
+        if self.program_sorted_offsets.get(program_index).copied().unwrap_or(false) {
+            program
+                .instructions
+                .binary_search_by_key(&(target as u64), |inst| inst.offset)
+                .ok()
+        } else {
+            program.labels.get(&target).copied()
+        }
+    }
+
     fn resolve_target_code_offset(&self, target_offset: u32) -> Option<(usize, u32)> {
         // The newest module covering the offset owns those code bytes. Freeing
         // a module only rewinds the chain (sub_444D80), so its code stays
@@ -7311,7 +7381,7 @@ impl Vm {
             }
             let parser_offset = Self::program_parser_code_start(program)
                 .saturating_add(target_offset.saturating_sub(base));
-            if program.labels.contains_key(&parser_offset) {
+            if self.lookup_program_label(index, program, parser_offset).is_some() {
                 return Some((index, parser_offset));
             }
         }
@@ -7336,6 +7406,77 @@ impl Vm {
             let base = self.program_code_bases.get(program_index).copied().unwrap_or_default();
             (program_index, code_offset.wrapping_sub(base).wrapping_add(Self::program_parser_code_start(program)))
         })
+    }
+
+    /// Resolve a code-region offset directly to `(module_index, pc)` in a
+    /// single label lookup (avoiding the double binary search of
+    /// `resolve_code_target` + `jump_target_index`).
+    #[inline]
+    fn resolve_code_target_pc(&self, program_index: usize, code_offset: u32) -> VmResult<(usize, usize)> {
+        for index in (0..self.programs.len()).rev() {
+            let Some(base) = self.program_code_bases.get(index).copied() else {
+                continue;
+            };
+            let Some(program) = self.programs.get(index) else {
+                continue;
+            };
+            let size = Self::program_target_code_size(program);
+            if code_offset < base || code_offset >= base.saturating_add(size.max(1)) {
+                continue;
+            }
+            let parser_offset = Self::program_parser_code_start(program)
+                .saturating_add(code_offset.saturating_sub(base));
+            if let Some(pc) = self.lookup_program_label(index, program, parser_offset) {
+                return Ok((index, pc));
+            }
+        }
+        let program = &self.programs[program_index];
+        let base = self.program_code_bases.get(program_index).copied().unwrap_or_default();
+        let parser_offset = code_offset
+            .wrapping_sub(base)
+            .wrapping_add(Self::program_parser_code_start(program));
+        let pc = self.jump_target_index(program_index, parser_offset)?;
+        Ok((program_index, pc))
+    }
+
+    /// O(1) cached resolution for inline parser-relative jumps/branches when
+    /// `program_index` is the newest loaded module (so no newer module can
+    /// shadow its code-region addresses).
+    #[inline]
+    fn resolve_inline_branch_pc(
+        &mut self,
+        program_index: usize,
+        pc: usize,
+        parser_target: u32,
+    ) -> VmResult<(usize, usize)> {
+        if program_index + 1 == self.programs.len() {
+            if let Some(&cached) = self
+                .program_inline_targets
+                .get(program_index)
+                .and_then(|table| table.get(pc))
+                && cached != u32::MAX
+            {
+                return Ok((program_index, cached as usize));
+            }
+            let dest = self.code_offset_of(program_index, parser_target);
+            let (target_program, target_pc) = self.resolve_code_target_pc(program_index, dest)?;
+            if target_program == program_index && target_pc < u32::MAX as usize {
+                if self.program_inline_targets.len() <= program_index {
+                    self.program_inline_targets.resize_with(program_index + 1, Vec::new);
+                }
+                let table = &mut self.program_inline_targets[program_index];
+                let count = self.programs[program_index].instructions.len();
+                if table.len() < count {
+                    table.resize(count, u32::MAX);
+                }
+                if pc < table.len() {
+                    table[pc] = target_pc as u32;
+                }
+            }
+            return Ok((target_program, target_pc));
+        }
+        let dest = self.code_offset_of(program_index, parser_target);
+        self.resolve_code_target_pc(program_index, dest)
     }
 
     fn resolve_indirect_call_target(
@@ -7366,7 +7507,12 @@ impl Vm {
             return;
         }
         if self.memory.len() < end {
-            self.memory.resize(end.next_power_of_two().max(INITIAL_MEMORY_SIZE).min(MAX_MEMORY_SIZE), 0);
+            self.memory.resize(
+                end.next_power_of_two()
+                    .max(HEAP_MEMORY_BASE)
+                    .min(MAX_MEMORY_SIZE),
+                0,
+            );
         }
         self.memory[start..end].copy_from_slice(&code[..end - start]);
     }
@@ -7378,8 +7524,10 @@ impl Vm {
         if let Some(name) = program.script_name.clone() {
             self.program_cache.insert(name, index);
         }
+        let sorted_offsets = Self::program_offsets_match_labels(&program);
         self.programs.push(program);
         self.program_code_bases.push(code_base);
+        self.program_sorted_offsets.push(sorted_offsets);
         self.program_active.push(true);
         self.target_loaded_programs.push(index);
         self.sync_thread_program_region();
@@ -7440,8 +7588,10 @@ impl Vm {
             self.program_cache.insert(name, index);
         }
         self.install_module_code(code_base, &program.code);
+        let sorted_offsets = Self::program_offsets_match_labels(&program);
         self.programs.push(program);
         self.program_code_bases.push(code_base);
+        self.program_sorted_offsets.push(sorted_offsets);
         self.program_active.push(true);
         self.sync_thread_program_region();
         index
@@ -7549,29 +7699,54 @@ impl Vm {
             .find_map(|(index, loaded)| (loaded == program).then_some(index))
     }
 
+    #[inline]
     fn push_value(&mut self, value: Value) {
+        let sp = self.stack.len();
+        if sp + 1 < OPERAND_STACK_CAPACITY {
+            self.stack.push(value);
+            self.thread.sync_operand_index(sp + 1);
+            return;
+        }
+        self.push_value_wrap(value);
+    }
+
+    #[cold]
+    fn push_value_wrap(&mut self, value: Value) {
         if self.operand_slots.len() != OPERAND_STACK_CAPACITY {
             self.operand_slots = vec![Value::Int(0); OPERAND_STACK_CAPACITY];
             self.operand_slots_synced_len = 0;
         }
         let sp = self.stack.len();
-        self.operand_slots[sp] = value.clone();
         if sp + 1 == OPERAND_STACK_CAPACITY {
+            let start = self.operand_slots_synced_len.min(sp);
+            for index in start..sp {
+                self.operand_slots[index] = self.stack[index].clone();
+            }
+            self.operand_slots[sp] = value;
             self.stack.clear();
             self.operand_slots_synced_len = 0;
         } else {
             self.stack.push(value);
-            self.operand_slots_synced_len = self.stack.len();
+            self.trim_operand_stack();
         }
         self.thread.sync_operand_index(self.stack.len());
     }
 
+    #[inline]
     fn pop_value(&mut self) -> VmResult<Value> {
         if let Some(value) = self.stack.pop() {
-            self.operand_slots_synced_len = self.operand_slots_synced_len.min(self.stack.len());
-            self.thread.sync_operand_index(self.stack.len());
+            let len = self.stack.len();
+            if self.operand_slots_synced_len > len {
+                self.operand_slots_synced_len = len;
+            }
+            self.thread.sync_operand_index(len);
             return Ok(value);
         }
+        self.pop_value_underflow()
+    }
+
+    #[cold]
+    fn pop_value_underflow(&mut self) -> VmResult<Value> {
         if self.operand_slots.len() != OPERAND_STACK_CAPACITY {
             self.operand_slots = vec![Value::Int(0); OPERAND_STACK_CAPACITY];
             self.operand_slots_synced_len = 0;
@@ -7602,10 +7777,9 @@ impl Vm {
     }
 
     fn replace_stack_value(&mut self, index: usize, value: Value) {
-        self.stack[index] = value.clone();
-        if index < OPERAND_STACK_CAPACITY {
-            self.operand_slots[index] = value;
-            self.operand_slots_synced_len = self.operand_slots_synced_len.max(index + 1);
+        self.stack[index] = value;
+        if self.operand_slots_synced_len > index {
+            self.operand_slots_synced_len = index;
         }
     }
 
@@ -7723,7 +7897,7 @@ impl Vm {
         let end = start
             .checked_add(size)
             .ok_or(VmError::MemoryOutOfBounds { addr, size })?;
-        if end > self.memory.len() {
+        if !self.memory.contains_range(start, end) {
             return Err(VmError::MemoryOutOfBounds { addr, size });
         }
         Ok(start..end)
@@ -7746,12 +7920,10 @@ impl Vm {
         if end > MAX_MEMORY_SIZE {
             return Err(VmError::MemoryOutOfBounds { addr, size });
         }
-        if end > self.memory.len() {
-            let grown = end
-                .next_power_of_two()
-                .max(INITIAL_MEMORY_SIZE)
-                .min(MAX_MEMORY_SIZE);
-            self.memory.resize(grown, 0);
+        if !self.memory.contains_range(start, end) {
+            self.memory
+                .try_grow_bytes(end)
+                .map_err(|_| VmError::MemoryOutOfBounds { addr, size })?;
         }
         Ok(start..end)
     }
@@ -7866,9 +8038,10 @@ impl Vm {
         self.read_int(FRAME_SEGMENT | self.mem_ptr, 2)
     }
 
+    #[inline]
     fn read_value(&self, ptr: u32, width: u8) -> VmResult<Value> {
-        let addr = self.value_key(ptr);
-        if width >= 2 {
+        if width >= 2 && !self.mem_values.is_empty() {
+            let addr = self.value_key(ptr);
             if let Some(value) = self.mem_values.get(&addr) {
                 let size = 1usize << width.min(2);
                 self.trace_watch_read(ptr, size, value, "read_value_tagged");
@@ -8361,36 +8534,42 @@ impl Vm {
             .unwrap_or(self.native_abi_profile == NativeAbiProfile::Amachoco)
     }
 
+    #[inline]
     fn write_value(&mut self, ptr: u32, width: u8, value: &Value) -> VmResult<()> {
-        let addr = self.value_key(ptr);
         // A native string value is still a non-NULL char pointer when its
         // DWORD is read by native code, exported in a structure, or copied
         // without typed shadows. Keep those bytes consistent with load2.
-        let raw = if matches!(value, Value::Str(_)) {
-            self.value_as_numeric_operand(value.clone())? as u32
-        } else {
-            value.as_i32() as u32
-        };
-        self.write_int(ptr, width, raw)?;
-        if width >= 2 {
-            match value {
-                // Pointers and code offsets are raw cells like the target's;
-                // strings retain a decoded shadow over their guest pointer.
-                Value::Int(_) | Value::None | Value::Ptr(_) | Value::Func { .. } => {
-                    self.mem_values.remove(&addr);
-                }
-                Value::Str(_) | Value::Program(_) => {
+        match value {
+            Value::Str(_) => {
+                let raw = self.value_as_numeric_operand(value.clone())? as u32;
+                self.write_int(ptr, width, raw)?;
+                if width >= 2 {
+                    let addr = self.value_key(ptr);
                     self.mem_values.insert(addr, value.clone());
                 }
             }
-        } else {
-            self.mem_values.remove(&addr);
+            Value::Program(_) => {
+                self.write_int(ptr, width, value.as_i32() as u32)?;
+                if width >= 2 {
+                    let addr = self.value_key(ptr);
+                    self.mem_values.insert(addr, value.clone());
+                }
+            }
+            // Pointers and code offsets are raw cells like the target's;
+            // `write_int` already cleared any shadow values overlapping `ptr`.
+            Value::Int(_) | Value::None | Value::Ptr(_) | Value::Func { .. } => {
+                self.write_int(ptr, width, value.as_i32() as u32)?;
+            }
         }
         Ok(())
     }
 
+    #[inline(always)]
     fn trace_watch_write(&self, ptr: u32, size: usize, value: u32, source: &'static str) {
-        self.trace_watch_access(
+        if trace_watch_addresses().is_empty() {
+            return;
+        }
+        self.trace_watch_access_cold(
             ptr,
             size,
             Some(value),
@@ -8400,8 +8579,12 @@ impl Vm {
         );
     }
 
+    #[inline(always)]
     fn trace_watch_read(&self, ptr: u32, size: usize, value: &Value, source: &'static str) {
-        self.trace_watch_access(
+        if trace_watch_addresses().is_empty() {
+            return;
+        }
+        self.trace_watch_access_cold(
             ptr,
             size,
             None,
@@ -8411,7 +8594,9 @@ impl Vm {
         );
     }
 
-    fn trace_watch_access(
+    #[cold]
+    #[inline(never)]
+    fn trace_watch_access_cold(
         &self,
         ptr: u32,
         size: usize,
@@ -8517,13 +8702,35 @@ impl Vm {
             .target_heap
             .alloc(requested, offset)
             .expect("checked by TargetHeap::has_room");
-        let Ok(range) = self.resolve_write_range(ptr, size as usize) else {
-            return 0;
-        };
-        self.memory[range].fill(0);
+        const EXTERNAL_HEAP_THRESHOLD: u32 = 1024 * 1024;
+        let physical_start = (LOCAL_MEMORY_BASE + offset) as usize;
+        let physical_end = physical_start + size as usize;
+        let use_external = physical_start >= self.memory.len()
+            && (size >= EXTERNAL_HEAP_THRESHOLD
+                || physical_end - self.memory.len() > EXTERNAL_HEAP_THRESHOLD as usize
+                || self
+                    .memory
+                    .first_heap_block_start()
+                    .is_some_and(|first| physical_end > first));
+        if use_external {
+            if self
+                .memory
+                .alloc_heap_block(physical_start, size as usize)
+                .is_err()
+            {
+                self.target_heap.free(ptr);
+                return 0;
+            }
+        } else {
+            let Ok(range) = self.resolve_write_range(ptr, size as usize) else {
+                self.target_heap.free(ptr);
+                return 0;
+            };
+            self.memory[range].fill(0);
+        }
         self.clear_shadow_values(ptr, size as usize);
         self.heap_allocations.insert(offset, size);
-        if std::env::var_os("TRACE_HEAP").is_some() {
+        if trace_heap_enabled() {
             tracing::info!(
                 thread = self.thread.thread_id(),
                 requested = size,
@@ -8548,6 +8755,8 @@ impl Vm {
         let Some(size) = self.heap_allocations.remove(&offset) else {
             return false;
         };
+        self.memory
+            .free_heap_block((LOCAL_MEMORY_BASE + offset) as usize);
         self.clear_shadow_values(ptr, size as usize);
         self.target_heap.free(ptr);
         self.heap_free_blocks.push((offset, size));
@@ -8568,7 +8777,7 @@ impl Vm {
             merged.push((offset, size));
         }
         self.heap_free_blocks = merged;
-        if std::env::var_os("TRACE_HEAP").is_some() {
+        if trace_heap_enabled() {
             tracing::info!(
                 thread = self.thread.thread_id(),
                 ptr = format_args!("0x{ptr:08X}"),
@@ -8667,26 +8876,22 @@ impl Vm {
 
     fn read_c_string_bytes(&self, ptr: u32) -> VmResult<Vec<u8>> {
         let start = self.memory_addr(ptr) as usize;
-        if start >= self.memory.len() {
+        let Some(tail) = self.memory.readable_tail(start) else {
             return Err(VmError::MemoryOutOfBounds { addr: ptr, size: 1 });
-        }
-        let end = self.memory[start..]
-            .iter()
-            .position(|byte| *byte == 0)
-            .map(|offset| start + offset)
-            .unwrap_or(self.memory.len());
-        Ok(self.memory[start..end].to_vec())
+        };
+        let len = tail.iter().position(|byte| *byte == 0).unwrap_or(tail.len());
+        Ok(tail[..len].to_vec())
     }
 
     fn read_wide_c_string(&self, ptr: u32) -> VmResult<Vec<u16>> {
         let start = self.memory_addr(ptr) as usize;
-        if start >= self.memory.len() {
+        let Some(tail) = self.memory.readable_tail(start) else {
             return Err(VmError::MemoryOutOfBounds { addr: ptr, size: 2 });
-        }
+        };
         let mut values = Vec::new();
-        let mut cursor = start;
-        while cursor.saturating_add(2) <= self.memory.len() {
-            let value = u16::from_le_bytes([self.memory[cursor], self.memory[cursor + 1]]);
+        let mut cursor = 0usize;
+        while cursor.saturating_add(2) <= tail.len() {
+            let value = u16::from_le_bytes([tail[cursor], tail[cursor + 1]]);
             if value == 0 {
                 return Ok(values);
             }
@@ -8694,20 +8899,17 @@ impl Vm {
             cursor += 2;
         }
         Err(VmError::MemoryOutOfBounds {
-            addr: ptr.wrapping_add((cursor.saturating_sub(start)) as u32),
+            addr: ptr.wrapping_add(cursor as u32),
             size: 2,
         })
     }
 
     fn c_string_byte_len(&self, ptr: u32) -> VmResult<usize> {
         let start = self.memory_addr(ptr) as usize;
-        if start >= self.memory.len() {
+        let Some(tail) = self.memory.readable_tail(start) else {
             return Err(VmError::MemoryOutOfBounds { addr: ptr, size: 1 });
-        }
-        Ok(self.memory[start..]
-            .iter()
-            .position(|byte| *byte == 0)
-            .unwrap_or(self.memory.len() - start))
+        };
+        Ok(tail.iter().position(|byte| *byte == 0).unwrap_or(tail.len()))
     }
 
     fn write_c_string(&mut self, ptr: u32, text: &str) -> VmResult<()> {
@@ -10841,13 +11043,13 @@ impl Vm {
                 let mut total = 0i32;
                 if descriptors != 0 {
                     let start = self.memory_addr(descriptors) as usize;
-                    if start >= self.memory.len() {
+                    let Some(tail) = self.memory.readable_tail(start) else {
                         return Err(VmError::MemoryOutOfBounds {
                             addr: self.memory_addr(descriptors),
                             size: 4,
                         });
-                    }
-                    let max_entries = (self.memory.len() - start) / 4;
+                    };
+                    let max_entries = tail.len() / 4;
                     let mut terminated = false;
                     for index in 0..max_entries {
                         let descriptor = self
@@ -12076,7 +12278,7 @@ impl Vm {
             let Some(operand) = self.operand_from_top(from_top) else {
                 continue;
             };
-            if std::env::var_os("TRACE_SOUND_ARGS").is_some() {
+            if trace_sound_args_enabled() {
                 self.trace_sound_arg(group, id, from_top, self.operand_value(operand));
             }
             let text = if matches!(
@@ -12269,7 +12471,7 @@ impl Vm {
                 }
                 _ => self.value_as_text_descriptor_string(original.clone(), encoding)?,
             };
-            if std::env::var_os("TRACE_RESOURCE_ARGS").is_some() {
+            if trace_resource_args_enabled() {
                 let ptr = match original {
                     Value::Int(value) if value != 0 => Some(value as u32),
                     Value::Ptr(ptr) if ptr != 0 => Some(ptr),
@@ -12344,10 +12546,7 @@ impl Vm {
 
     fn memory_preview(&self, ptr: u32, size: usize) -> String {
         let addr = self.memory_addr(ptr) as usize;
-        let Some(bytes) = self
-            .memory
-            .get(addr..addr.saturating_add(size).min(self.memory.len()))
-        else {
+        let Some(bytes) = self.memory.get_range(addr, size) else {
             return String::new();
         };
         bytes
@@ -12568,7 +12767,7 @@ impl Vm {
         text: &str,
         source: &'static str,
     ) {
-        if std::env::var_os("TRACE_TEXT_ARGS").is_some() {
+        if trace_text_args_enabled() {
             tracing::debug!(
                 ptr = format_args!("0x{ptr:08X}"),
                 offset,
@@ -12835,11 +13034,16 @@ impl Vm {
             .programs
             .get(program_index)
             .ok_or_else(|| VmError::Runtime(format!("program #{program_index} is not loaded")))?;
-        self.jump_target(program, target)
+        self.lookup_program_label(program_index, program, target)
+            .ok_or_else(|| {
+                VmError::Runtime(format!("jump target 0x{target:08X} is not an instruction"))
+            })
     }
 
+    #[inline]
     fn note_call(&mut self, kind: &str, group: u8, id: u16) {
-        self.system81_shared.lock().expect("system81 state poisoned").diagnostics.count(self.native_abi_profile,group,id);
+        self.native_call_counts
+            .count(self.native_abi_profile, group, id);
         if !self.collect_diagnostics {
             return;
         }
@@ -13023,6 +13227,76 @@ fn is_named_archive_argument(archive: &str) -> bool {
         && !archive.contains('/')
         && !archive.contains('\\')
         && archive.to_ascii_lowercase().ends_with(".arc")
+}
+
+struct TraceStackConfig {
+    enabled: bool,
+    vm_id: Option<u64>,
+    program: Option<String>,
+    offset_min: Option<u64>,
+    offset_max: Option<u64>,
+}
+
+fn trace_stack_config() -> &'static TraceStackConfig {
+    static CONFIG: OnceLock<TraceStackConfig> = OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let enabled = std::env::var_os("TRACE_STACK").is_some();
+        if !enabled {
+            return TraceStackConfig {
+                enabled: false,
+                vm_id: None,
+                program: None,
+                offset_min: None,
+                offset_max: None,
+            };
+        }
+        TraceStackConfig {
+            enabled: true,
+            vm_id: std::env::var("TRACE_STACK_VM")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok()),
+            program: std::env::var("TRACE_STACK_PROGRAM").ok(),
+            offset_min: trace_u32_env("TRACE_STACK_OFFSET_MIN"),
+            offset_max: trace_u32_env("TRACE_STACK_OFFSET_MAX"),
+        }
+    })
+}
+
+fn trace_vm_events_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("TRACE_VM_EVENTS").is_some() || std::env::var_os("DEBUG").is_some()
+    })
+}
+
+fn trace_scrmain_dispatch_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("TRACE_SCRMAIN_DISPATCH").is_some())
+}
+
+fn trace_mediation_args_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("TRACE_MEDIATION_ARGS").is_some())
+}
+
+fn trace_heap_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("TRACE_HEAP").is_some())
+}
+
+fn trace_sound_args_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("TRACE_SOUND_ARGS").is_some())
+}
+
+fn trace_resource_args_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("TRACE_RESOURCE_ARGS").is_some())
+}
+
+fn trace_text_args_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("TRACE_TEXT_ARGS").is_some())
 }
 
 fn trace_u32_env(key: &str) -> Option<u64> {

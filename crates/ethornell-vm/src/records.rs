@@ -1,4 +1,61 @@
 use crate::{Value, Vm, VmResult};
+use std::borrow::Cow;
+use std::sync::OnceLock;
+
+fn records_debug_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("DEBUG").is_some())
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum RecordBytes {
+    Raw(Vec<u8>),
+    /// Transparently zero-RLE packed raw payload; `raw_len` preserves the
+    /// exact uncompressed length for mode-change and size checks.
+    ZeroPacked { raw_len: usize, packed: Vec<u8> },
+}
+
+impl RecordBytes {
+    pub(crate) fn from_uncompressed(slice: &[u8]) -> Self {
+        if slice.len() >= 4096 {
+            let packed = encode_indexed_record(slice);
+            if packed.len() < slice.len() {
+                return Self::ZeroPacked {
+                    raw_len: slice.len(),
+                    packed,
+                };
+            }
+        }
+        Self::Raw(slice.to_vec())
+    }
+
+    pub(crate) fn from_raw_vec(bytes: Vec<u8>) -> Self {
+        Self::Raw(bytes)
+    }
+
+    pub(crate) fn logical_len(&self) -> usize {
+        match self {
+            Self::Raw(v) => v.len(),
+            Self::ZeroPacked { raw_len, .. } => *raw_len,
+        }
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Raw(v) => v.len(),
+            Self::ZeroPacked { packed, .. } => packed.len(),
+        }
+    }
+
+    pub(crate) fn materialize(&self) -> VmResult<Cow<'_, [u8]>> {
+        match self {
+            Self::Raw(v) => Ok(Cow::Borrowed(v)),
+            Self::ZeroPacked { raw_len, packed } => {
+                Ok(Cow::Owned(decode_indexed_record(packed, *raw_len)?))
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct RecordTableState {
@@ -12,7 +69,7 @@ pub(crate) struct RecordTableState {
 
 #[derive(Debug, Clone)]
 pub(crate) struct IndexedRecordEntry {
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) bytes: RecordBytes,
     pub(crate) shadow_values: std::collections::BTreeMap<u32, Value>,
 }
 
@@ -42,17 +99,29 @@ impl Vm {
         self.bcs_strings.insert(start, end);
     }
 
+    #[inline]
     pub(crate) fn clear_shadow_values(&mut self, ptr: u32, size: usize) {
         if size == 0 {
             return;
         }
         self.trace_watch_write(ptr, size, 0, "clear_shadow_values");
+        if self.mem_values.is_empty() && self.bcs_strings.is_empty() {
+            return;
+        }
+        self.clear_shadow_values_nonempty(ptr, size);
+    }
+
+    fn clear_shadow_values_nonempty(&mut self, ptr: u32, size: usize) {
         let start = self.value_key(ptr);
         let end = start.saturating_add(size as u32);
-        self.mem_values
-            .extract_if(start..end, |_, _| true)
-            .for_each(drop);
-        self.clear_bcs_strings(ptr, size);
+        if self.mem_values.range(start..end).next().is_some() {
+            self.mem_values
+                .extract_if(start..end, |_, _| true)
+                .for_each(drop);
+        }
+        if !self.bcs_strings.is_empty() {
+            self.clear_bcs_strings(ptr, size);
+        }
     }
 
     pub(crate) fn clear_bcs_strings(&mut self, ptr: u32, size: usize) {
@@ -69,10 +138,19 @@ impl Vm {
         }
     }
 
+    #[inline]
     pub(crate) fn copy_shadow_values(&mut self, src: u32, dst: u32, size: usize) {
         if size == 0 {
             return;
         }
+        if self.mem_values.is_empty() && self.bcs_strings.is_empty() {
+            self.trace_watch_write(dst, size, 0, "clear_shadow_values");
+            return;
+        }
+        self.copy_shadow_values_nonempty(src, dst, size);
+    }
+
+    fn copy_shadow_values_nonempty(&mut self, src: u32, dst: u32, size: usize) {
         let src_start = self.value_key(src);
         let dst_start = self.value_key(dst);
         let end = src_start.saturating_add(size as u32);
@@ -96,7 +174,9 @@ impl Vm {
         // Capture first: memcpy to the same address (or an overlapping
         // destination) must not erase its own typed BP source values.
         self.clear_shadow_values(dst, size);
-        self.mem_values.extend(copied);
+        if !copied.is_empty() {
+            self.mem_values.extend(copied);
+        }
         for (start, end) in bcs {
             self.remember_bcs_string(dst.wrapping_add(start - src_start), (end - start) as usize);
         }
@@ -419,28 +499,36 @@ impl Vm {
         let range = self.resolve_range(src, size as usize)?;
         let start = self.value_key(src);
         let end = start.saturating_add(size);
-        Ok(IndexedRecordEntry {
-            bytes: self.memory[range].to_vec(),
-            shadow_values: self
-                .mem_values
+        let shadow_values = if self.mem_values.is_empty() {
+            std::collections::BTreeMap::new()
+        } else {
+            self.mem_values
                 .range(start..end)
                 .map(|(addr, value)| (*addr - start, value.clone()))
-                .collect(),
+                .collect()
+        };
+        Ok(IndexedRecordEntry {
+            bytes: RecordBytes::from_uncompressed(&self.memory[range]),
+            shadow_values,
         })
     }
 
     /// memcpy back into VM memory with the record's shadow values.
     fn restore_record(&mut self, dst: u32, entry: &IndexedRecordEntry) -> VmResult<()> {
-        let range = self.resolve_write_range(dst, entry.bytes.len())?;
-        self.memory[range].copy_from_slice(&entry.bytes);
-        self.clear_shadow_values(dst, entry.bytes.len());
-        let start = self.value_key(dst);
-        self.mem_values.extend(
-            entry
-                .shadow_values
-                .iter()
-                .map(|(offset, value)| (start.saturating_add(*offset), value.clone())),
-        );
+        let bytes = entry.bytes.materialize()?;
+        let len = bytes.len();
+        let range = self.resolve_write_range(dst, len)?;
+        self.memory[range].copy_from_slice(&bytes);
+        self.clear_shadow_values(dst, len);
+        if !entry.shadow_values.is_empty() {
+            let start = self.value_key(dst);
+            self.mem_values.extend(
+                entry
+                    .shadow_values
+                    .iter()
+                    .map(|(offset, value)| (start.saturating_add(*offset), value.clone())),
+            );
+        }
         Ok(())
     }
 
@@ -661,7 +749,7 @@ impl Vm {
         );
 
 
-        if std::env::var_os("DEBUG").is_some() {
+        if records_debug_enabled() {
             tracing::info!(
                 thread_id = self.thread.thread_id(),
                 slot = format_args!("0x{slot:08X}"),
@@ -677,7 +765,7 @@ impl Vm {
 
     pub(crate) fn sys_indexed_record_close(&mut self, handle: u32) -> i32 {
         if let Some(state) = self.indexed_record_tables.remove(&self.value_key(handle)) {
-            if std::env::var_os("DEBUG").is_some() {
+            if records_debug_enabled() {
                 tracing::info!(
                     thread_id = self.thread.thread_id(),
                     handle = format_args!("0x{handle:08X}"),
@@ -696,7 +784,7 @@ impl Vm {
 
     pub(crate) fn sys_indexed_record_count(&mut self, dst: u32, handle: u32) -> VmResult<i32> {
         let Some(state) = self.indexed_record_tables.get(&self.value_key(handle)) else {
-            if std::env::var_os("DEBUG").is_some() {
+            if records_debug_enabled() {
                 tracing::info!(
                     thread_id = self.thread.thread_id(),
                     dst = format_args!("0x{dst:08X}"),
@@ -710,7 +798,7 @@ impl Vm {
         let count = state.records.len() as u32;
         let slot = state.slot;
         self.write_int(dst, 2, count)?;
-        if std::env::var_os("DEBUG").is_some() {
+        if records_debug_enabled() {
             tracing::info!(
                 thread_id = self.thread.thread_id(),
                 dst = format_args!("0x{dst:08X}"),
@@ -726,7 +814,7 @@ impl Vm {
     pub(crate) fn sys_indexed_record_push(&mut self, handle: u32, src: u32) -> VmResult<i32> {
         let key = self.value_key(handle);
         let Some(state) = self.indexed_record_tables.get(&key) else {
-            if std::env::var_os("DEBUG").is_some() {
+            if records_debug_enabled() {
                 tracing::info!(
                     thread_id = self.thread.thread_id(),
                     handle = format_args!("0x{handle:08X}"),
@@ -742,22 +830,29 @@ impl Vm {
         let compressed = state.compression_mode == 1;
         let slot = state.slot;
         let src_range = self.resolve_range(src, size)?;
-        let src_start = self.value_key(src);
-        let src_end = src_start.saturating_add(state.record_size);
-        let shadow_values = self
-            .mem_values
-            .range(src_start..src_end)
-            .map(|(addr, value)| (*addr - src_start, value.clone()))
-            .collect();
+        let shadow_values = if self.mem_values.is_empty() {
+            std::collections::BTreeMap::new()
+        } else {
+            let src_start = self.value_key(src);
+            let src_end = src_start.saturating_add(state.record_size);
+            self.mem_values
+                .range(src_start..src_end)
+                .map(|(addr, value)| (*addr - src_start, value.clone()))
+                .collect()
+        };
         let entry = IndexedRecordEntry {
-            bytes: if compressed { encode_indexed_record(&self.memory[src_range]) } else { self.memory[src_range].to_vec() },
+            bytes: if compressed {
+                RecordBytes::from_raw_vec(encode_indexed_record(&self.memory[src_range]))
+            } else {
+                RecordBytes::from_uncompressed(&self.memory[src_range])
+            },
             shadow_values,
         };
         let state = self.indexed_record_tables.get_mut(&key).unwrap();
         state.records.push_front(entry);
         state.records.truncate(capacity);
         let count = state.records.len();
-        if std::env::var_os("DEBUG").is_some() {
+        if records_debug_enabled() {
             tracing::info!(
                 thread_id = self.thread.thread_id(),
                 handle = format_args!("0x{handle:08X}"),
@@ -782,29 +877,39 @@ impl Vm {
         let Some(entry) = usize::try_from(index)
             .ok()
             .and_then(|index| state.records.get(index))
-            .cloned()
         else {
             return Ok(2);
         };
         // 476090 deliberately consults the table mode, not the saved entry mode.
         let size = state.record_size as usize;
-        let bytes = if state.compression_mode == 1 { decode_indexed_record(&entry.bytes, size)? } else {
-            entry.bytes.get(..size).ok_or_else(|| crate::VmError::Runtime("indexed record mode changed: raw read exceeds stored record".into()))?.to_vec()
+        let bytes = if state.compression_mode == 1 {
+            let stored = entry.bytes.materialize()?;
+            decode_indexed_record(&stored, size)?
+        } else {
+            if entry.bytes.logical_len() < size {
+                return Err(crate::VmError::Runtime(
+                    "indexed record mode changed: raw read exceeds stored record".into(),
+                ));
+            }
+            let stored = entry.bytes.materialize()?;
+            stored[..size].to_vec()
         };
+        let shadow_values = entry.shadow_values.clone();
         let record_size = state.record_size;
         let capacity = state.capacity;
         let range = self.resolve_write_range(dst, size)?;
         self.memory[range].copy_from_slice(&bytes);
         self.clear_shadow_values(dst, size);
-        let dst_start = self.value_key(dst);
-        self.mem_values.extend(
-            entry
-                .shadow_values
-                .into_iter()
-                .map(|(offset, value)| (dst_start.saturating_add(offset), value)),
-        );
+        if !shadow_values.is_empty() {
+            let dst_start = self.value_key(dst);
+            self.mem_values.extend(
+                shadow_values
+                    .into_iter()
+                    .map(|(offset, value)| (dst_start.saturating_add(offset), value)),
+            );
+        }
 
-        if std::env::var_os("DEBUG").is_some() {
+        if records_debug_enabled() {
             let msg_base = dst.saturating_add(286_276);
             let msg_valid = self
                 .read_int(msg_base.saturating_add(12), 2)

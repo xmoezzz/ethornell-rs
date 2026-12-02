@@ -18,16 +18,32 @@ pub(crate) struct InstructionProfile {
     counts: HashMap<(usize, usize), usize>,
 }
 
-impl InstructionProfile {
-    pub(crate) fn from_env(trace_id: u64) -> Self {
-        let enabled = std::env::var_os("PROFILE_VM").is_some()
-            && std::env::var("PROFILE_VM_ID")
+struct InstructionProfileConfig {
+    enabled: bool,
+    vm_id: Option<u64>,
+    target_program: Option<String>,
+    min_steps: usize,
+    skip_matches: usize,
+}
+
+fn instruction_profile_config() -> &'static InstructionProfileConfig {
+    static CONFIG: OnceLock<InstructionProfileConfig> = OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let enabled = std::env::var_os("PROFILE_VM").is_some();
+        if !enabled {
+            return InstructionProfileConfig {
+                enabled: false,
+                vm_id: None,
+                target_program: None,
+                min_steps: 0,
+                skip_matches: 0,
+            };
+        }
+        InstructionProfileConfig {
+            enabled: true,
+            vm_id: std::env::var("PROFILE_VM_ID")
                 .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .is_none_or(|filter| filter == trace_id)
-            && !INSTRUCTION_PROFILE_REPORTED.load(Ordering::Relaxed);
-        Self {
-            enabled,
+                .and_then(|value| value.parse::<u64>().ok()),
             target_program: std::env::var("PROFILE_VM_PROGRAM").ok(),
             min_steps: std::env::var("PROFILE_VM_MIN_STEPS")
                 .ok()
@@ -37,6 +53,21 @@ impl InstructionProfile {
                 .ok()
                 .and_then(|value| value.parse().ok())
                 .unwrap_or_default(),
+        }
+    })
+}
+
+impl InstructionProfile {
+    pub(crate) fn from_env(trace_id: u64) -> Self {
+        let config = instruction_profile_config();
+        let enabled = config.enabled
+            && config.vm_id.is_none_or(|filter| filter == trace_id)
+            && !INSTRUCTION_PROFILE_REPORTED.load(Ordering::Relaxed);
+        Self {
+            enabled,
+            target_program: enabled.then(|| config.target_program.clone()).flatten(),
+            min_steps: config.min_steps,
+            skip_matches: config.skip_matches,
             counts: HashMap::new(),
         }
     }

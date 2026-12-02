@@ -24,7 +24,12 @@ impl Vm {
         // A static/unallocated input still has a checked code/data region.
         // Locate its readable extent without crossing a segment or exposing
         // the next heap allocation. Failed decoders retain native failure.
-        let mut low=16usize;let mut high=(self.memory.len()-prefix.start).min(0x04000000);
+        let mut low = 16usize;
+        let mut high = self
+            .memory
+            .readable_tail(prefix.start)
+            .map_or(16, <[u8]>::len)
+            .min(0x04000000);
         while low<high {
             let mid=low+(high-low).div_ceil(2);
             if self.resolve_range(source,mid).is_ok() {low=mid} else {high=mid-1}

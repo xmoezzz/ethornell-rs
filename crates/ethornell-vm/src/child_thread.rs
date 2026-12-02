@@ -198,6 +198,7 @@ impl Vm {
         let child = &mut task.vm;
         child.programs = self.programs.clone();
         child.program_code_bases = self.program_code_bases.clone();
+        child.program_sorted_offsets = self.program_sorted_offsets.clone();
         child.program_active = vec![false; self.programs.len()];
         child.target_loaded_programs.clear();
         child.program_cache = self.program_cache.clone();

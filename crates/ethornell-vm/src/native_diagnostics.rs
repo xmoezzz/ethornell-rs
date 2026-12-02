@@ -1,11 +1,82 @@
 //! E0 usage counters and allocation reports, 464C50..4652B0 / AA830..AAF60.
 //! These are independent of the optional developer trace collector.
 use crate::{NativeAbiProfile, SysApi, Value, Vm, VmResult};
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+};
+
+const REGISTERED_GROUPS: [u8; 10] = [0x7f, 0x80, 0x81, 0x90, 0x91, 0x92, 0xa0, 0xb0, 0xc0, 0xd0];
+
+#[derive(Debug)]
+pub(crate) struct NativeCallCounters {
+    counts: [[AtomicU32; 256]; 10],
+    pub(crate) allocation_logging_enabled: AtomicBool,
+}
+
+impl Default for NativeCallCounters {
+    fn default() -> Self {
+        Self {
+            counts: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
+            allocation_logging_enabled: AtomicBool::new(false),
+        }
+    }
+}
+
+#[inline]
+fn group_index(profile: NativeAbiProfile, group: u8) -> Option<usize> {
+    match group {
+        0x7f if profile == NativeAbiProfile::ModernFused => Some(0),
+        0x80 => Some(1),
+        0x81 => Some(2),
+        0x90 => Some(3),
+        0x91 => Some(4),
+        0x92 => Some(5),
+        0xa0 => Some(6),
+        0xb0 => Some(7),
+        0xc0 => Some(8),
+        0xd0 => Some(9),
+        _ => None,
+    }
+}
+
+impl NativeCallCounters {
+    #[inline]
+    pub(crate) fn count(&self, profile: NativeAbiProfile, group: u8, id: u16) {
+        if id < 256 {
+            if let Some(slot) = group_index(profile, group) {
+                self.counts[slot][id as usize].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn clear(&self) {
+        for group in &self.counts {
+            for cell in group {
+                cell.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn visible_counts(&self, flags: &BTreeMap<u16, u32>) -> Vec<(u16, u32)> {
+        let mut out = Vec::new();
+        for (slot_idx, &group) in REGISTERED_GROUPS.iter().enumerate() {
+            for (id, cell) in self.counts[slot_idx].iter().enumerate() {
+                let n = cell.load(Ordering::Relaxed);
+                if n != 0 {
+                    let key = ((group as u16) << 8) | (id as u16);
+                    if flags.get(&key).copied().unwrap_or(0) & 1 == 0 {
+                        out.push((key, n));
+                    }
+                }
+            }
+        }
+        out
+    }
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct NativeDiagnostics {
-    counts: BTreeMap<u16, u32>,
     flags: BTreeMap<u16, u32>,
     allocation_logging: bool,
     allocations: BTreeMap<u32, (u64, String)>,
@@ -13,28 +84,21 @@ pub(crate) struct NativeDiagnostics {
 }
 
 fn registered(profile: NativeAbiProfile, group: u16) -> bool {
-    matches!(
-        group,
-        0x80 | 0x81 | 0x90 | 0x91 | 0x92 | 0xa0 | 0xb0 | 0xc0 | 0xd0
-    ) || profile == NativeAbiProfile::ModernFused && group == 0x7f
-}
-impl NativeDiagnostics {
-    pub(crate) fn count(&mut self, profile: NativeAbiProfile, group: u8, id: u16) {
-        if id < 256 && registered(profile, group as u16) {
-            let count = self.counts.entry((group as u16) << 8 | id).or_default();
-            *count = count.wrapping_add(1);
-        }
-    }
-    fn visible_counts(&self) -> Vec<(u16, u32)> {
-        self.counts
-            .iter()
-            .filter(|(id, n)| **n != 0 && self.flags.get(id).copied().unwrap_or(0) & 1 == 0)
-            .map(|(id, n)| (*id, *n))
-            .collect()
-    }
+    u8::try_from(group)
+        .ok()
+        .and_then(|g| group_index(profile, g))
+        .is_some()
 }
 impl Vm {
+    #[inline]
     pub(super) fn record_native_allocation(&mut self, pointer: u32, size: u32) {
+        if !self
+            .native_call_counts
+            .allocation_logging_enabled
+            .load(Ordering::Relaxed)
+        {
+            return;
+        }
         let mut state = self
             .system81_shared
             .lock()
@@ -55,7 +119,15 @@ impl Vm {
                 .insert(pointer, (sequence, line));
         }
     }
+    #[inline]
     pub(super) fn forget_native_allocation(&mut self, pointer: u32) {
+        if !self
+            .native_call_counts
+            .allocation_logging_enabled
+            .load(Ordering::Relaxed)
+        {
+            return;
+        }
         self.system81_shared
             .lock()
             .expect("system81 state poisoned")
@@ -159,20 +231,17 @@ impl Vm {
             let result = self.export_native_input_descriptor(output, descriptor)?;
             self.push_value(Value::Int(result));
         } else if id == clear {
-            self.system81_shared
-                .lock()
-                .expect("system81 state poisoned")
-                .diagnostics
-                .counts
-                .clear();
+            self.native_call_counts.clear();
         } else if id == export {
             let output = self.pop_ptr()?;
-            let counts = self
-                .system81_shared
-                .lock()
-                .expect("system81 state poisoned")
-                .diagnostics
-                .visible_counts();
+            let counts = {
+                let state = self
+                    .system81_shared
+                    .lock()
+                    .expect("system81 state poisoned");
+                self.native_call_counts
+                    .visible_counts(&state.diagnostics.flags)
+            };
             if output != 0 {
                 self.resolve_write_range(output, counts.len() * 8)?;
                 for (n, (key, count)) in counts.iter().enumerate() {
@@ -198,6 +267,11 @@ impl Vm {
             self.push_value(Value::Int(status));
         } else if id == 0xc0 {
             let enabled = self.pop_int()? != 0;
+            if enabled {
+                self.native_call_counts
+                    .allocation_logging_enabled
+                    .store(true, Ordering::Relaxed);
+            }
             self.system81_shared
                 .lock()
                 .expect("system81 state poisoned")
@@ -216,9 +290,8 @@ impl Vm {
                     .lock()
                     .expect("system81 state poisoned");
                 if id == report {
-                    state
-                        .diagnostics
-                        .visible_counts()
+                    self.native_call_counts
+                        .visible_counts(&state.diagnostics.flags)
                         .iter()
                         .map(|(id, n)| format!("0x{id:04X} : {}\n", *n as i32))
                         .collect::<String>()
