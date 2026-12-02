@@ -208,7 +208,7 @@ impl Vm {
                     .get(string_ref.offset as usize..)
                     .and_then(|tail| tail.iter().position(|byte| *byte == 0))
                 {
-                    self.remember_bcs_string(addr, len + 1);
+                    self.remember_guest_string(addr, len + 1, self.scenario_encoding());
                 }
                 if !string_ref.text.is_empty() {
                     self.mem_values

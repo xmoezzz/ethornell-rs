@@ -8,9 +8,9 @@ pub(crate) const NATIVE_UNAVAILABLE: i32 = i32::MIN + 4;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct StructuredHistoryRecord {
     pub(crate) values: [i32; 9],
-    pub(crate) short_text: [String; 3],
-    pub(crate) text: String,
-    pub(crate) extended_text: String,
+    pub(crate) short_text: [super::version_system::GuestStringBytes; 3],
+    pub(crate) text: super::version_system::GuestStringBytes,
+    pub(crate) extended_text: super::version_system::GuestStringBytes,
 }
 
 #[derive(Debug, Default)]

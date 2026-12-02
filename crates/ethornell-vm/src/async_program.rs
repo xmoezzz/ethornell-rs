@@ -653,7 +653,7 @@ fn hand_over_memory(source: &mut Vm, destination: &mut Vm) {
     destination.local_window_scratch = scratch;
 
     exchange_memory_shadows(&mut source.mem_values, &mut destination.mem_values);
-    exchange_memory_shadows(&mut source.bcs_strings, &mut destination.bcs_strings);
+    exchange_memory_shadows(&mut source.guest_strings, &mut destination.guest_strings);
 }
 
 fn exchange_memory_shadows<T>(

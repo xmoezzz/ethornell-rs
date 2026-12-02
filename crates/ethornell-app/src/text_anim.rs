@@ -60,6 +60,7 @@ pub(crate) struct RuntimeLinkSpan {
     /// Raw message text between the tags (markup included), cut to the
     /// target's 95-byte record limit.
     pub(crate) text: String,
+    pub(crate) encoding: Option<&'static encoding_rs::Encoding>,
 }
 
 /// Side-band records `sub_435290` appends to the glyph chain without drawing
@@ -493,14 +494,17 @@ fn leading_number(text: &str) -> Option<i32> {
     })
 }
 
-fn truncate_to_target_bytes(text: &str, max_bytes: usize) -> String {
+fn truncate_to_target_bytes(
+    text: &str,
+    max_bytes: usize,
+    encoding: &'static encoding_rs::Encoding,
+) -> String {
     let mut bytes = 0usize;
     let mut out = String::new();
     for ch in text.chars() {
-        let width = encoding_rs::SHIFT_JIS
-            .encode(ch.encode_utf8(&mut [0; 4]))
-            .0
-            .len();
+        let mut buffer = [0; 4];
+        let (encoded, _, errors) = encoding.encode(ch.encode_utf8(&mut buffer));
+        let width = if errors { 1 } else { encoded.len() };
         if bytes + width > max_bytes {
             break;
         }
@@ -535,12 +539,26 @@ pub(crate) fn parse_message_markup_with(
 }
 
 pub(crate) fn parse_message_markup_with_version(text:&str,registry:&mut RubyRegistry,link_color:Option<u32>,modern:bool)->ParsedMessageMarkup {
+    parse_message_markup_for_encoding(text, registry, link_color, modern, None)
+}
+
+pub(crate) fn parse_message_markup_for_encoding(
+    text: &str,
+    registry: &mut RubyRegistry,
+    link_color: Option<u32>,
+    modern: bool,
+    encoding: Option<&'static encoding_rs::Encoding>,
+) -> ParsedMessageMarkup {
     let mut parser = MarkupParser::new(text);
-    parser.modern=modern;parser.run(registry,link_color);parser.finish()
+    parser.modern = modern;
+    parser.encoding = encoding;
+    parser.run(registry, link_color);
+    parser.finish()
 }
 
 struct MarkupParser<'t> {
     modern:bool,
+    encoding: Option<&'static encoding_rs::Encoding>,
     text: &'t str,
     chars: Vec<char>,
     byte_offsets: Vec<usize>,
@@ -563,6 +581,7 @@ impl<'t> MarkupParser<'t> {
         byte_offsets.push(text.len());
         Self {
             modern:false,
+            encoding: None,
             text,
             chars: text.chars().collect(),
             byte_offsets,
@@ -790,7 +809,10 @@ impl<'t> MarkupParser<'t> {
                         self.parsed.link_spans.push(RuntimeLinkSpan {
                             start_char: link.start_char,
                             end_char: self.out_chars,
-                            text: truncate_to_target_bytes(raw, LINK_TEXT_MAX_BYTES),
+                            text: truncate_to_target_bytes(
+                                raw, LINK_TEXT_MAX_BYTES, self.encoding.unwrap_or(encoding_rs::SHIFT_JIS),
+                            ),
+                            encoding: self.encoding,
                         });
                     }
                     if let Some(previous) = self.color_stack.pop() {
@@ -1079,6 +1101,19 @@ mod tests {
     }
 
     #[test]
+    fn link_fragments_count_bytes_in_the_message_code_page() {
+        let text = format!("<l>{}</l>", "简".repeat(60));
+        for (encoding, expected) in [(encoding_rs::GBK, 47), (encoding_rs::UTF_8, 31)] {
+            let parsed = super::parse_message_markup_for_encoding(
+                &text, &mut RubyRegistry::default(), None, true, Some(encoding),
+            );
+            assert_eq!(parsed.text.chars().count(), 60);
+            assert_eq!(parsed.link_spans[0].text, "简".repeat(expected));
+            assert_eq!(parsed.link_spans[0].encoding, Some(encoding));
+        }
+    }
+
+    #[test]
     fn link_tags_record_a_fragment_and_share_the_colour_stack() {
         let mut registry = RubyRegistry::default();
         let parsed = parse_message_markup_with(
@@ -1093,6 +1128,7 @@ mod tests {
                 start_char: 1,
                 end_char: 3,
                 text: "b<b>c</b>".to_string(),
+                encoding: None,
             }]
         );
         let color_at = |index: usize| {

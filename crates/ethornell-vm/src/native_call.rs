@@ -39386,6 +39386,7 @@ pub fn scheduling_effect(opcode: NativeOpcode) -> NativeSchedulingEffect {
 pub struct NativeCallFrame {
     opcode: NativeOpcode,
     args: Vec<Value>,
+    text_encoding: Option<&'static encoding_rs::Encoding>,
     procedure_completion: Option<NativeProcedureCompletion>,
     procedure_start: Option<NativeProcedureStart>,
 }
@@ -39503,9 +39504,19 @@ impl NativeCallFrame {
         Self {
             opcode,
             args,
+            text_encoding: None,
             procedure_completion: None,
             procedure_start: None,
         }
+    }
+
+    pub(crate) fn set_text_encoding(&mut self, encoding: Option<&'static encoding_rs::Encoding>) {
+        self.text_encoding = encoding;
+    }
+
+    /// Code page used by the guest message before it was normalized to Unicode.
+    pub fn text_encoding(&self) -> Option<&'static encoding_rs::Encoding> {
+        self.text_encoding
     }
 
     pub fn opcode(&self) -> NativeOpcode {

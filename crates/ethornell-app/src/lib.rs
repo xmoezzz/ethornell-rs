@@ -17158,7 +17158,7 @@ mod input_tests {
         let Value::Int(window) = call_graph(&mut api, 0x90, 0x80, &mut create).unwrap() else {
             panic!("window");
         };
-        api.draw_window_text_at_once(window, "kept");
+        api.draw_window_text_at_once(window, "kept", None);
         let mut fill = vec![Value::Int(window), Value::Int(0x80123456_u32 as i32)];
         call_graph(&mut api, 0x92, 0x8a, &mut fill).unwrap();
         assert_eq!(
@@ -26910,6 +26910,7 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
             _ => {}
         }
         let (group, id) = (call.group(), call.id());
+        let text_encoding = call.text_encoding();
         let stack = call.args_mut();
         match (group, id) {
             (0x90, 0xf0) => {
@@ -29005,7 +29006,7 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 self.surface_text_states.entry(target).or_default().alignment_reserve_cell =
                     args.get(5).map(value_to_i32).unwrap_or_default() != 0;
                 if let Some(text) = text.as_deref() {
-                    self.draw_formatted_window_text(target, text);
+                    self.draw_formatted_window_text(target, text, text_encoding);
                 }
                 tracing::debug!(
                     target,
@@ -29080,7 +29081,7 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                     // CDspObjWindow. The target has no title-departure or
                     // preselected-message-surface gate here.
                     self.native_message_surface_target = Some(target);
-                    self.start_native_message(text.clone(), Some(target));
+                    self.start_native_message_with_encoding(text.clone(), Some(target), text_encoding);
                     let class = if self
                         .graph_surfaces
                         .get(&target)
@@ -29226,6 +29227,7 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                             color,
                             shadow,
                             font,
+                            text_encoding,
                         )
                         .unwrap_or((1, (x, y))),
                     None => (1, (x, y)),

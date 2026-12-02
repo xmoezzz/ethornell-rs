@@ -378,12 +378,13 @@ impl RuntimeTraceApi {
         color: [f32; 4],
         shadow: Option<crate::snapshot::TextShadow>,
         font: i32,
+        encoding: Option<&'static encoding_rs::Encoding>,
     ) -> Option<(i32, (i32, i32))> {
         let link_color = (self.system92_text_render_override != -1)
             .then(|| (self.system92_text_render_override as u32) & 0x00ff_ffff);
-        let parsed = crate::text_anim::parse_message_markup_with_version(
+        let parsed = crate::text_anim::parse_message_markup_for_encoding(
             raw_text,&mut self.graph_defaults.ruby_registry,link_color,
-            self.bp_profile==ethornell_vm::NativeAbiProfile::ModernFused,
+            self.bp_profile==ethornell_vm::NativeAbiProfile::ModernFused, encoding,
         );
         let mut image = self.graph_bitmap_image(bitmap)?;
         let params = crate::text_layout::LayoutParams {
@@ -443,6 +444,7 @@ impl RuntimeTraceApi {
                 let first = layout.glyphs.iter().find(|g| g.index >= link.start_char)?;
                 Some(ethornell_vm::System92TextFragmentRecord {
                     text: link.text.clone(),
+                    encoding: link.encoding,
                     x: first.x.round() as i32,
                     y: first.y.round() as i32,
                 })
@@ -522,6 +524,7 @@ impl RuntimeTraceApi {
                     color,
                     None,
                     font,
+                    None,
                 )
                 .map_or(x, |(_, (end_x, _))| end_x),
             None => x,
@@ -1205,6 +1208,7 @@ impl RuntimeTraceApi {
         &mut self,
         window: i32,
         text: &str,
+        encoding: Option<&'static encoding_rs::Encoding>,
     ) -> (TextState, ParsedMessageMarkup, usize) {
         let text = match text.rfind('\x0c') {
             Some(page_feed) => {
@@ -1217,7 +1221,10 @@ impl RuntimeTraceApi {
         // `92:9F` stores dword_507650; -1 leaves link glyphs uncoloured.
         let link_color = (self.system92_text_render_override != -1)
             .then(|| (self.system92_text_render_override as u32) & 0x00ff_ffff);
-        let next = crate::text_anim::parse_message_markup_with_version(text,&mut self.graph_defaults.ruby_registry,link_color,self.bp_profile==ethornell_vm::NativeAbiProfile::ModernFused);
+        let next = crate::text_anim::parse_message_markup_for_encoding(
+            text, &mut self.graph_defaults.ruby_registry, link_color,
+            self.bp_profile == ethornell_vm::NativeAbiProfile::ModernFused, encoding,
+        );
         let (page_chars, markup) = match self.message_pages.get(&window) {
             Some(page) => {
                 // window_text_state measured the room from the cursor; the
@@ -1418,8 +1425,13 @@ impl RuntimeTraceApi {
     /// are. So it joins the window's page: a message or another draw after
     /// it continues after it, and Graph92:8E or a page feed clears it with
     /// the rest of the page. Returns the text drawn, as laid out on the page.
-    pub(crate) fn draw_window_text_at_once(&mut self, window: i32, text: &str) -> String {
-        let (state, parsed, committed_chars) = self.continue_message_page(window, text);
+    pub(crate) fn draw_window_text_at_once(
+        &mut self,
+        window: i32,
+        text: &str,
+        encoding: Option<&'static encoding_rs::Encoding>,
+    ) -> String {
+        let (state, parsed, committed_chars) = self.continue_message_page(window, text, encoding);
         let drawn = parsed.text.chars().skip(committed_chars).collect();
         let page_chars = parsed.text.chars().count();
         self.native_message_surface_target = Some(window);
@@ -1436,7 +1448,12 @@ impl RuntimeTraceApi {
     /// Immediate window text shared by Graph91:91/93 and Graph92:91. A
     /// control-only string still belongs to the window page and advances its
     /// cursor; it must never replace the page with a screen-space text node.
-    pub(crate) fn draw_formatted_window_text(&mut self, target: i32, text: &str) {
+    pub(crate) fn draw_formatted_window_text(
+        &mut self,
+        target: i32,
+        text: &str,
+        encoding: Option<&'static encoding_rs::Encoding>,
+    ) {
         let state = self.window_text_state(Some(target));
         if !text.is_empty() {
             // sub_486500 and the message procedure both enter
@@ -1449,7 +1466,7 @@ impl RuntimeTraceApi {
                 // a message draws. It is laid out on the window's
                 // page: from a cursor in mid-line it goes on to the
                 // window's right edge and wraps to its left edge.
-                let drawn = self.draw_window_text_at_once(target, text);
+                let drawn = self.draw_window_text_at_once(target, text, encoding);
                 self.surface_text_buffers
                     .entry(target)
                     .or_default()
@@ -1521,7 +1538,7 @@ impl RuntimeTraceApi {
             .message_style = Some(crate::graph_defaults::MessageTextStyle::from_operands(
             rgb, style, size,
         ));
-        self.draw_formatted_window_text(target, text);
+        self.draw_formatted_window_text(target, text, None);
     }
 
     pub(crate) fn start_native_message(
@@ -1529,8 +1546,17 @@ impl RuntimeTraceApi {
         text: String,
         target_surface: Option<i32>,
     ) -> i32 {
+        self.start_native_message_with_encoding(text, target_surface, None)
+    }
+
+    pub(crate) fn start_native_message_with_encoding(
+        &mut self,
+        text: String,
+        target_surface: Option<i32>,
+        encoding: Option<&'static encoding_rs::Encoding>,
+    ) -> i32 {
         let (state, parsed, committed_chars) = match target_surface {
-            Some(window) => self.continue_message_page(window, &text),
+            Some(window) => self.continue_message_page(window, &text, encoding),
             None => {
                 let state = self.window_text_state(None);
                 let parsed = self.parse_message_with_registry(&text, &state);
@@ -2505,6 +2531,7 @@ fn wrap_parsed_message(
                 start_char: *map.get(span.start_char)?,
                 end_char: *map.get(span.end_char)?,
                 text: span.text,
+                encoding: span.encoding,
             })
         })
         .collect();
@@ -2573,6 +2600,7 @@ fn append_message_markup(
             start_char: span.start_char + offset,
             end_char: span.end_char + offset,
             text: span.text,
+            encoding: span.encoding,
         }));
     out.timeline = next
         .timeline
@@ -2635,6 +2663,7 @@ fn link_fragment_records(
                 .sum();
             ethornell_vm::System92TextFragmentRecord {
                 text: span.text.clone(),
+                encoding: span.encoding,
                 x: (state.x + advance).round() as i32,
                 y: (state.y + row as f32 * state.line_height).round() as i32,
             }
