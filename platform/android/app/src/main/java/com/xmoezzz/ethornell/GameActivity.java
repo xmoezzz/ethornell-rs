@@ -114,6 +114,10 @@ public final class GameActivity extends Activity
         engineThread.start();
         engine = new Handler(engineThread.getLooper());
         engine.post(() -> {
+            if (library.isLinked(game) && !root.isDirectory()) {
+                fail(getString(R.string.link_folder_unavailable));
+                return;
+            }
             NativeEngine.nativeInit(getApplicationContext());
             handle = NativeEngine.nativeCreate(
                     root.getAbsolutePath(), user.getAbsolutePath(), "", encoding, 0);
