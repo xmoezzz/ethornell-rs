@@ -81,41 +81,30 @@ pub fn decode_native_buffer(data: &[u8]) -> Result<Vec<u8>> {
 
 fn pixels_to_rgba(sampled: &[u8], width: u32, height: u32, bpp: u32) -> Result<DecodedImage> {
     let mut rgba = vec![0u8; width as usize * height as usize * 4];
+    let dst_pixels = rgba.as_chunks_mut::<4>().0;
     match bpp {
         32 => {
-            for (src, dst) in sampled.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
-                dst[3] = src[3];
+            for (src, dst) in sampled.as_chunks::<4>().0.iter().zip(dst_pixels) {
+                *dst = [src[2], src[1], src[0], src[3]];
             }
         }
         24 => {
-            for (src, dst) in sampled.chunks_exact(3).zip(rgba.chunks_exact_mut(4)) {
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
-                dst[3] = 0xff;
+            for (src, dst) in sampled.as_chunks::<3>().0.iter().zip(dst_pixels) {
+                *dst = [src[2], src[1], src[0], 0xff];
             }
         }
         8 => {
-            for (src, dst) in sampled.iter().zip(rgba.chunks_exact_mut(4)) {
-                dst[0] = *src;
-                dst[1] = *src;
-                dst[2] = *src;
-                dst[3] = 0xff;
+            for (&g, dst) in sampled.iter().zip(dst_pixels) {
+                *dst = [g, g, g, 0xff];
             }
         }
         16 => {
-            for (src, dst) in sampled.chunks_exact(2).zip(rgba.chunks_exact_mut(4)) {
-                let pixel = u16::from_le_bytes([src[0], src[1]]);
+            for (src, dst) in sampled.as_chunks::<2>().0.iter().zip(dst_pixels) {
+                let pixel = u16::from_le_bytes(*src);
                 let blue = ((pixel & 0x1f) as u32 * 255 / 31) as u8;
                 let green = (((pixel >> 5) & 0x3f) as u32 * 255 / 63) as u8;
                 let red = (((pixel >> 11) & 0x1f) as u32 * 255 / 31) as u8;
-                dst[0] = red;
-                dst[1] = green;
-                dst[2] = blue;
-                dst[3] = 0xff;
+                *dst = [red, green, blue, 0xff];
             }
         }
         _ => {
@@ -187,10 +176,7 @@ impl<'a> CbgV2Decoder<'a> {
         let weights = Self::read_weight_table(&mut encoded_reader, 0x100)?;
         let tree = HuffmanTree::new(&weights, false);
         let mut packed = vec![0u8; self.header.intermediate_length as usize];
-        let mut bitstream = MsbBitStream::new(self.input.clone());
-        for byte in &mut packed {
-            *byte = tree.decode_token(&mut bitstream)? as u8;
-        }
+        tree.decode_v1_bytes(self.input.remaining(), &mut packed)?;
 
         let pixel_size = (self.header.bpp / 8) as usize;
         if pixel_size == 0 {
@@ -227,9 +213,10 @@ impl<'a> CbgV2Decoder<'a> {
             )));
         }
         let dct_data = self.read_encoded()?;
-        let mut dct = [[0.0f32; 64]; 2];
+        let mut dct_q7 = [[0i32; 64]; 2];
         for i in 0..0x80usize {
-            dct[i >> 6][i & 0x3f] = dct_data[i] as f32 * DCT_TABLE[i & 0x3f];
+            dct_q7[i >> 6][i & 0x3f] =
+                (f64::from(dct_data[i]) * f64::from(DCT_TABLE[i & 0x3f]) * 128.0).round() as i32;
         }
 
         let base_offset = self.input.pos;
@@ -249,33 +236,145 @@ impl<'a> CbgV2Decoder<'a> {
         }
         let input = &self.input.data[base_offset..];
         let pad_skip = ((width >> 3) + 7) >> 3;
-        let mut output = vec![0u8; (width * height * 4) as usize];
+        let allocation_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| EthornellError::Parse("CBG pixel buffer size overflows".into()))?;
+        let mut output = Vec::new();
+        output.try_reserve_exact(allocation_bytes).map_err(|err| {
+            EthornellError::Other(format!("allocating {width}x{height} CBG pixels failed: {err}"))
+        })?;
+        output.resize(allocation_bytes, 0);
         let block_decoder = BlockDecoder {
             input: &input,
             bpp: self.header.bpp as i32,
             width,
             tree1,
             tree2,
-            dct,
+            dct_q7,
         };
 
-        let mut dst = 0i32;
-        for i in 0..y_blocks {
-            let block_offset = offsets[i as usize] + pad_skip;
-            let next_offset = if i + 1 == y_blocks {
-                input.len() as i32
-            } else {
-                offsets[(i + 1) as usize]
-            };
-            if block_offset >= 0 && next_offset > block_offset {
-                block_decoder.unpack_block(
-                    block_offset,
-                    next_offset - block_offset,
-                    dst,
-                    &mut output,
-                )?;
+        let strip_bytes = (width as usize) * 32;
+        let max_workers = {
+            #[cfg(target_os = "vita")]
+            {
+                3usize
             }
-            dst += width * 32;
+            #[cfg(not(target_os = "vita"))]
+            {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .min(8)
+            }
+        };
+        let worker_count = if max_workers > 1 && y_blocks >= 16 && allocation_bytes >= 256 * 1024 {
+            max_workers.min((y_blocks as usize) / 4).max(1)
+        } else {
+            1
+        };
+
+        let decode_strip_range =
+            |start_block: i32, end_block: i32, out_slice: &mut [u8]| -> Result<()> {
+                let mut color_data = Vec::new();
+                let mut local_dst = 0i32;
+                for i in start_block..end_block {
+                    let block_offset = offsets[i as usize] + pad_skip;
+                    let next_offset = if i + 1 == y_blocks {
+                        input.len() as i32
+                    } else {
+                        offsets[(i + 1) as usize]
+                    };
+                    if block_offset >= 0 && next_offset > block_offset {
+                        block_decoder.unpack_block_reusing(
+                            block_offset,
+                            next_offset - block_offset,
+                            local_dst,
+                            out_slice,
+                            &mut color_data,
+                        )?;
+                    }
+                    local_dst += width * 32;
+                }
+                Ok(())
+            };
+
+        if worker_count <= 1 {
+            decode_strip_range(0, y_blocks, &mut output)?;
+        } else {
+            // Dynamic 4-strip work queue balances uneven sprite density (e.g.
+            // transparent top/bottom margins) and naturally falls back to the
+            // calling thread if spawning a worker fails.
+            let strips_per_job = 4usize;
+            let job_bytes = strips_per_job * strip_bytes;
+            let jobs: std::sync::Mutex<Vec<(i32, i32, &mut [u8])>> = std::sync::Mutex::new(
+                output
+                    .chunks_mut(job_bytes)
+                    .enumerate()
+                    .map(|(job_idx, slice)| {
+                        let start = (job_idx * strips_per_job) as i32;
+                        let end = ((job_idx + 1) * strips_per_job).min(y_blocks as usize) as i32;
+                        (start, end, slice)
+                    })
+                    .rev()
+                    .collect(),
+            );
+            let run_worker = || -> Result<()> {
+                let mut color_data = Vec::new();
+                loop {
+                    let job = {
+                        let mut guard = jobs.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.pop()
+                    };
+                    let Some((start_block, end_block, out_slice)) = job else {
+                        break;
+                    };
+                    let mut local_dst = 0i32;
+                    for i in start_block..end_block {
+                        let block_offset = offsets[i as usize] + pad_skip;
+                        let next_offset = if i + 1 == y_blocks {
+                            input.len() as i32
+                        } else {
+                            offsets[(i + 1) as usize]
+                        };
+                        if block_offset >= 0 && next_offset > block_offset {
+                            block_decoder.unpack_block_reusing(
+                                block_offset,
+                                next_offset - block_offset,
+                                local_dst,
+                                out_slice,
+                                &mut color_data,
+                            )?;
+                        }
+                        local_dst += width * 32;
+                    }
+                }
+                Ok(())
+            };
+            let mut results: Vec<Result<()>> = Vec::with_capacity(worker_count);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(worker_count.saturating_sub(1));
+                for _ in 0..worker_count.saturating_sub(1) {
+                    if let Ok(handle) = std::thread::Builder::new()
+                        .stack_size(128 * 1024)
+                        .spawn_scoped(scope, || run_worker())
+                    {
+                        handles.push(handle);
+                    }
+                }
+                results.push(run_worker());
+                for handle in handles {
+                    match handle.join() {
+                        Ok(res) => results.push(res),
+                        Err(_) => results.push(Err(EthornellError::Other(
+                            "CBG v2 worker thread panicked".into(),
+                        ))),
+                    }
+                }
+            });
+            for res in results {
+                res?;
+            }
         }
 
         let has_alpha = if self.header.bpp == 32 {
@@ -292,15 +391,14 @@ impl<'a> CbgV2Decoder<'a> {
         let row_bytes = self.header.width as usize * 4;
         let decoded_bytes = row_bytes * self.header.height as usize;
         let padded_row_bytes = width as usize * 4;
-        for y in 0..self.header.height as usize {
-            let src = y * padded_row_bytes;
-            let dst = y * row_bytes;
-            output.copy_within(src..src + row_bytes, dst);
+        if row_bytes != padded_row_bytes {
+            for y in 0..self.header.height as usize {
+                let src = y * padded_row_bytes;
+                let dst = y * row_bytes;
+                output.copy_within(src..src + row_bytes, dst);
+            }
         }
         output.truncate(decoded_bytes);
-        for pixel in output.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-        }
 
         Ok(DecodedImage {
             width: self.header.width,
@@ -352,23 +450,107 @@ impl<'a> CbgV2Decoder<'a> {
         stride: usize,
         pixel_size: usize,
     ) {
-        for y in 0..height {
-            let line = y * stride;
-            for x in 0..width {
-                let pixel = line + x * pixel_size;
+        if width == 0 || height == 0 {
+            return;
+        }
+        // First row: only left neighbor exists.
+        if pixel_size == 1 {
+            let mut left = output[0];
+            for px in &mut output[1..width] {
+                left = px.wrapping_add(left);
+                *px = left;
+            }
+        } else {
+            for x in 1..width {
+                let pixel = x * pixel_size;
                 for p in 0..pixel_size {
-                    let mut avg = 0u32;
-                    if x > 0 {
-                        avg = avg.wrapping_add(output[pixel + p - pixel_size] as u32);
+                    output[pixel + p] =
+                        output[pixel + p].wrapping_add(output[pixel + p - pixel_size]);
+                }
+            }
+        }
+        // Remaining rows: x == 0 uses top neighbor, x > 0 uses average of left and top.
+        match pixel_size {
+            1 => {
+                for y in 1..height {
+                    let (head, tail) = output.split_at_mut(y * stride);
+                    let prev = &head[(y - 1) * stride..(y - 1) * stride + width];
+                    let curr = &mut tail[..width];
+                    let mut left = curr[0].wrapping_add(prev[0]);
+                    curr[0] = left;
+                    for (c, &up) in curr[1..].iter_mut().zip(&prev[1..]) {
+                        left = c.wrapping_add(((u16::from(left) + u16::from(up)) >> 1) as u8);
+                        *c = left;
                     }
-                    if y > 0 {
-                        avg = avg.wrapping_add(output[pixel + p - stride] as u32);
+                }
+            }
+            4 => {
+                for y in 1..height {
+                    let line = y * stride;
+                    let prev = line - stride;
+                    for p in 0..4 {
+                        output[line + p] = output[line + p].wrapping_add(output[prev + p]);
                     }
-                    if x > 0 && y > 0 {
-                        avg /= 2;
+                    let mut p = line + 4;
+                    let mut up = prev + 4;
+                    for _ in 1..width {
+                        output[p] = output[p].wrapping_add(
+                            ((u16::from(output[p - 4]) + u16::from(output[up])) >> 1) as u8,
+                        );
+                        output[p + 1] = output[p + 1].wrapping_add(
+                            ((u16::from(output[p - 3]) + u16::from(output[up + 1])) >> 1) as u8,
+                        );
+                        output[p + 2] = output[p + 2].wrapping_add(
+                            ((u16::from(output[p - 2]) + u16::from(output[up + 2])) >> 1) as u8,
+                        );
+                        output[p + 3] = output[p + 3].wrapping_add(
+                            ((u16::from(output[p - 1]) + u16::from(output[up + 3])) >> 1) as u8,
+                        );
+                        p += 4;
+                        up += 4;
                     }
-                    if avg != 0 {
-                        output[pixel + p] = output[pixel + p].wrapping_add(avg as u8);
+                }
+            }
+            3 => {
+                for y in 1..height {
+                    let line = y * stride;
+                    let prev = line - stride;
+                    for p in 0..3 {
+                        output[line + p] = output[line + p].wrapping_add(output[prev + p]);
+                    }
+                    let mut p = line + 3;
+                    let mut up = prev + 3;
+                    for _ in 1..width {
+                        output[p] = output[p].wrapping_add(
+                            ((u16::from(output[p - 3]) + u16::from(output[up])) >> 1) as u8,
+                        );
+                        output[p + 1] = output[p + 1].wrapping_add(
+                            ((u16::from(output[p - 2]) + u16::from(output[up + 1])) >> 1) as u8,
+                        );
+                        output[p + 2] = output[p + 2].wrapping_add(
+                            ((u16::from(output[p - 1]) + u16::from(output[up + 2])) >> 1) as u8,
+                        );
+                        p += 3;
+                        up += 3;
+                    }
+                }
+            }
+            _ => {
+                for y in 1..height {
+                    let line = y * stride;
+                    let prev = line - stride;
+                    for p in 0..pixel_size {
+                        output[line + p] = output[line + p].wrapping_add(output[prev + p]);
+                    }
+                    for x in 1..width {
+                        let pixel = line + x * pixel_size;
+                        let up = prev + x * pixel_size;
+                        for p in 0..pixel_size {
+                            let avg =
+                                (u16::from(output[pixel + p - pixel_size]) + u16::from(output[up + p]))
+                                    >> 1;
+                            output[pixel + p] = output[pixel + p].wrapping_add(avg as u8);
+                        }
                     }
                 }
             }
@@ -376,7 +558,10 @@ impl<'a> CbgV2Decoder<'a> {
     }
 
     fn read_encoded(&mut self) -> Result<Vec<u8>> {
-        let mut output = self.input.read_bytes(self.header.enc_length as usize)?;
+        let mut output = self
+            .input
+            .read_bytes(self.header.enc_length as usize)?
+            .to_vec();
         let mut sum = 0u8;
         let mut xor = 0u8;
         for byte in &mut output {
@@ -436,11 +621,66 @@ struct BlockDecoder<'a> {
     width: i32,
     tree1: HuffmanTree,
     tree2: HuffmanTree,
-    dct: [[f32; 64]; 2],
+    dct_q7: [[i32; 64]; 2],
 }
 
+// Precomputed Q16 fixed-point YCbCr -> RGB chroma offsets for all 256 chroma
+// values (cb/cr in 0..=255), avoiding per-pixel float math and VFP-to-ARM stalls.
+struct YCbCrTables {
+    cr_to_r: [i32; 256],
+    cb_to_g: [i32; 256],
+    cr_to_g: [i32; 256],
+    cb_to_b: [i32; 256],
+}
+
+const YCBCR_TABLES: YCbCrTables = {
+    let mut cr_to_r = [0i32; 256];
+    let mut cb_to_g = [0i32; 256];
+    let mut cr_to_g = [0i32; 256];
+    let mut cb_to_b = [0i32; 256];
+    // Q16 scaled constants matching:
+    //   r = cy + 1.402 * cr - 178.956
+    //   g = cy - 0.34414 * cb - 0.71414 * cr + 135.95984
+    //   b = cy + 1.772 * cb - 226.316
+    const K_CR_R: i32 = 91_881; // round(1.402 * 65536)
+    const B_R: i32 = -11_728_060; // round(-178.956 * 65536)
+    const K_CB_G: i32 = -22_554; // round(-0.34414 * 65536)
+    const K_CR_G: i32 = -46_802; // round(-0.71414 * 65536)
+    const B_G: i32 = 8_910_264; // round(135.95984 * 65536)
+    const K_CB_B: i32 = 116_130; // round(1.772 * 65536)
+    const B_B: i32 = -14_831_845; // round(-226.316 * 65536)
+    let mut i = 0usize;
+    while i < 256 {
+        let v = i as i32;
+        cr_to_r[i] = (K_CR_R * v + B_R) >> 16;
+        cb_to_g[i] = K_CB_G * v + B_G;
+        cr_to_g[i] = K_CR_G * v;
+        cb_to_b[i] = (K_CB_B * v + B_B) >> 16;
+        i += 1;
+    }
+    YCbCrTables {
+        cr_to_r,
+        cb_to_g,
+        cr_to_g,
+        cb_to_b,
+    }
+};
+
 impl BlockDecoder<'_> {
+    #[cfg(test)]
     fn unpack_block(&self, offset: i32, length: i32, dst: i32, output: &mut [u8]) -> Result<()> {
+        let mut color_data = Vec::new();
+        self.unpack_block_reusing(offset, length, dst, output, &mut color_data)
+    }
+
+    fn unpack_block_reusing(
+        &self,
+        offset: i32,
+        length: i32,
+        dst: i32,
+        output: &mut [u8],
+        color_data: &mut Vec<i16>,
+    ) -> Result<()> {
         let start = offset as usize;
         let end = offset.saturating_add(length) as usize;
         if end > self.input.len() || start >= end {
@@ -461,7 +701,8 @@ impl BlockDecoder<'_> {
         // (sub_49FB40, sub_49FD70): the reader may already hold the last byte
         // while bits of it are still unread.
         let strip_bits = reader.input.data.len() * 8;
-        let mut color_data = vec![0i16; block_size as usize];
+        color_data.clear();
+        color_data.resize(block_size as usize, 0);
         let mut acc = 0i32;
         let mut i = 0i32;
         while i < block_size && reader.bits_used() < strip_bits {
@@ -511,36 +752,57 @@ impl BlockDecoder<'_> {
         }
 
         if self.bpp == 8 {
-            self.decode_grayscale(&color_data, dst, output)
+            self.decode_grayscale(color_data, dst, output)
         } else {
-            self.decode_rgb(&color_data, dst, output)
+            self.decode_rgb(color_data, dst, output)
         }
     }
 
     fn decode_rgb(&self, data: &[i16], dst: i32, output: &mut [u8]) -> Result<()> {
         let block_count = self.width / 8;
+        let row_stride = self.width as usize * 4;
+        let plane_stride = (self.width * 8) as usize;
         let mut dst = dst as usize;
         for i in 0..block_count {
             let mut src = (i * 64) as usize;
             let mut ycbcr_block = [[0i16; 3]; 64];
             for channel in 0..3 {
                 self.decode_dct(channel, data, src, &mut ycbcr_block)?;
-                src += (self.width * 8) as usize;
+                src += plane_stride;
             }
-            for (j, ycbcr) in ycbcr_block.iter().enumerate() {
-                let cy = ycbcr[0] as f32;
-                let cb = ycbcr[1] as f32;
-                let cr = ycbcr[2] as f32;
-                let r = cy + 1.402f32 * cr - 178.956f32;
-                let g = cy - 0.34414f32 * cb - 0.71414f32 * cr + 135.95984f32;
-                let b = cy + 1.772f32 * cb - 226.316f32;
-                let y = j >> 3;
-                let x = j & 7;
-                let p = (y * self.width as usize + x) * 4 + dst;
-                if p + 2 < output.len() {
-                    output[p] = Self::float_to_byte(b);
-                    output[p + 1] = Self::float_to_byte(g);
-                    output[p + 2] = Self::float_to_byte(r);
+            let out_end = dst + 7 * row_stride + 32;
+            if out_end <= output.len() {
+                for y in 0..8usize {
+                    let row = &mut output[dst + y * row_stride..dst + y * row_stride + 32];
+                    let block_row = &ycbcr_block[y * 8..y * 8 + 8];
+                    for (px, ycbcr) in row.as_chunks_mut::<4>().0.iter_mut().zip(block_row.iter()) {
+                        let cy = i32::from(ycbcr[0]);
+                        let cb = (ycbcr[1] as usize) & 0xff;
+                        let cr = (ycbcr[2] as usize) & 0xff;
+                        let r = (cy + YCBCR_TABLES.cr_to_r[cr]).clamp(0, 255) as u8;
+                        let g = (cy + ((YCBCR_TABLES.cb_to_g[cb] + YCBCR_TABLES.cr_to_g[cr]) >> 16))
+                            .clamp(0, 255) as u8;
+                        let b = (cy + YCBCR_TABLES.cb_to_b[cb]).clamp(0, 255) as u8;
+                        px[0] = r;
+                        px[1] = g;
+                        px[2] = b;
+                    }
+                }
+            } else {
+                for (j, ycbcr) in ycbcr_block.iter().enumerate() {
+                    let cy = i32::from(ycbcr[0]);
+                    let cb = (ycbcr[1] as usize) & 0xff;
+                    let cr = (ycbcr[2] as usize) & 0xff;
+                    let y = j >> 3;
+                    let x = j & 7;
+                    let p = y * row_stride + x * 4 + dst;
+                    if p + 2 < output.len() {
+                        output[p] = (cy + YCBCR_TABLES.cr_to_r[cr]).clamp(0, 255) as u8;
+                        output[p + 1] =
+                            (cy + ((YCBCR_TABLES.cb_to_g[cb] + YCBCR_TABLES.cr_to_g[cr]) >> 16))
+                                .clamp(0, 255) as u8;
+                        output[p + 2] = (cy + YCBCR_TABLES.cb_to_b[cb]).clamp(0, 255) as u8;
+                    }
                 }
             }
             dst += 32;
@@ -619,6 +881,27 @@ impl BlockDecoder<'_> {
         Ok(true)
     }
 
+    #[inline(always)]
+    fn mul_q14(v: i32, c: i32) -> i32 {
+        ((i64::from(v) * i64::from(c)) >> 14) as i32
+    }
+
+    #[inline(always)]
+    fn q7_to_short(v: i32) -> i16 {
+        // Match `0x80 + ((f as i32) >> 3)`: truncate Q7 toward zero, then >> 3.
+        let truncated = if v < 0 { (v + 127) >> 7 } else { v >> 7 };
+        let a = 0x80 + (truncated >> 3);
+        if a <= 0 {
+            0
+        } else if a <= 0xff {
+            a as i16
+        } else if a < 0x180 {
+            0xff
+        } else {
+            0
+        }
+    }
+
     fn decode_dct(
         &self,
         channel: usize,
@@ -629,35 +912,50 @@ impl BlockDecoder<'_> {
         if src + 63 >= data.len() {
             return Ok(());
         }
+        // Q14 butterfly constants matching AAN f32 IDCT:
+        const C_1_414: i32 = 23_170; // round(1.414213562 * 16384)
+        const C_1_848: i32 = 30_274; // round(1.847759065 * 16384)
+        const C_1_082: i32 = 17_734; // round(1.082392200 * 16384)
+        const C_2_613: i32 = 42_813; // round(2.613125930 * 16384)
+
+        let block = &data[src..src + 64];
         let d = if channel > 0 { 1 } else { 0 };
-        let mut tmp = [[0f32; 8]; 8];
-        for i in 0..8 {
-            if data[src + 8 + i] == 0
-                && data[src + 16 + i] == 0
-                && data[src + 24 + i] == 0
-                && data[src + 32 + i] == 0
-                && data[src + 40 + i] == 0
-                && data[src + 48 + i] == 0
-                && data[src + 56 + i] == 0
-            {
-                let t = data[src + i] as f32 * self.dct[d][i];
+        let quant = &self.dct_q7[d];
+        if block[1..64].iter().all(|&coefficient| coefficient == 0) {
+            let value = Self::q7_to_short(i32::from(block[0]) * quant[0]);
+            for sample in output {
+                sample[channel] = value;
+            }
+            return Ok(());
+        }
+        let mut tmp = [[0i32; 8]; 8];
+        for i in 0..8usize {
+            let c1 = block[8 + i];
+            let c2 = block[16 + i];
+            let c3 = block[24 + i];
+            let c4 = block[32 + i];
+            let c5 = block[40 + i];
+            let c6 = block[48 + i];
+            let c7 = block[56 + i];
+            if (c1 | c2 | c3 | c4 | c5 | c6 | c7) == 0 {
+                let t = i32::from(block[i]) * quant[i];
                 for row in &mut tmp {
                     row[i] = t;
                 }
                 continue;
             }
-            let v1 = data[src + i] as f32 * self.dct[d][i];
-            let v2 = data[src + 8 + i] as f32 * self.dct[d][8 + i];
-            let v3 = data[src + 16 + i] as f32 * self.dct[d][16 + i];
-            let v4 = data[src + 24 + i] as f32 * self.dct[d][24 + i];
-            let v5 = data[src + 32 + i] as f32 * self.dct[d][32 + i];
-            let v6 = data[src + 40 + i] as f32 * self.dct[d][40 + i];
-            let v7 = data[src + 48 + i] as f32 * self.dct[d][48 + i];
-            let v8 = data[src + 56 + i] as f32 * self.dct[d][56 + i];
+            let v1 = i32::from(block[i]) * quant[i];
+            let v2 = i32::from(c1) * quant[8 + i];
+            let v3 = i32::from(c2) * quant[16 + i];
+            let v4 = i32::from(c3) * quant[24 + i];
+            let v5 = i32::from(c4) * quant[32 + i];
+            let v6 = i32::from(c5) * quant[40 + i];
+            let v7 = i32::from(c6) * quant[48 + i];
+            let v8 = i32::from(c7) * quant[56 + i];
             let v10 = v1 + v5;
             let v11 = v1 - v5;
             let v12 = v3 + v7;
-            let v13 = (v3 - v7) * 1.414213562f32 - v12;
+            let v13 = Self::mul_q14(v3 - v7, C_1_414) - v12;
             let v1 = v10 + v12;
             let v7 = v10 - v12;
             let v3 = v11 + v13;
@@ -667,10 +965,10 @@ impl BlockDecoder<'_> {
             let v16 = v6 + v4;
             let v17 = v6 - v4;
             let v8 = v14 + v16;
-            let v11 = (v14 - v16) * 1.414213562f32;
-            let v9 = (v17 + v15) * 1.847759065f32;
-            let v10 = 1.082392200f32 * v15 - v9;
-            let v13 = -2.613125930f32 * v17 + v9;
+            let v11 = Self::mul_q14(v14 - v16, C_1_414);
+            let v9 = Self::mul_q14(v17 + v15, C_1_848);
+            let v10 = Self::mul_q14(v15, C_1_082) - v9;
+            let v13 = -Self::mul_q14(v17, C_2_613) + v9;
             let v6 = v13 - v8;
             let v4 = v11 - v6;
             let v2 = v10 + v4;
@@ -684,8 +982,16 @@ impl BlockDecoder<'_> {
             tmp[7][i] = v1 - v8;
         }
 
-        let mut dst = 0;
+        let mut dst = 0usize;
         for row in &tmp {
+            if (row[1] | row[2] | row[3] | row[4] | row[5] | row[6] | row[7]) == 0 {
+                let dc = Self::q7_to_short(row[0]);
+                for k in 0..8 {
+                    output[dst + k][channel] = dc;
+                }
+                dst += 8;
+                continue;
+            }
             let v10 = row[0] + row[4];
             let v11 = row[0] - row[4];
             let v12 = row[2] + row[6];
@@ -694,53 +1000,30 @@ impl BlockDecoder<'_> {
             let v15 = row[1] - row[7];
             let v16 = row[5] + row[3];
             let v17 = row[5] - row[3];
-            let v13 = 1.414213562f32 * v13 - v12;
+            let v13 = Self::mul_q14(v13, C_1_414) - v12;
             let v1 = v10 + v12;
             let v7 = v10 - v12;
             let v3 = v11 + v13;
             let v5 = v11 - v13;
             let v8 = v14 + v16;
-            let v11 = (v14 - v16) * 1.414213562f32;
-            let v9 = (v17 + v15) * 1.847759065f32;
-            let v10 = v9 - v15 * 1.082392200f32;
-            let v13 = v9 - v17 * 2.613125930f32;
+            let v11 = Self::mul_q14(v14 - v16, C_1_414);
+            let v9 = Self::mul_q14(v17 + v15, C_1_848);
+            let v10 = v9 - Self::mul_q14(v15, C_1_082);
+            let v13 = v9 - Self::mul_q14(v17, C_2_613);
             let v6 = v13 - v8;
             let v4 = v11 - v6;
             let v2 = v10 - v4;
-            output[dst][channel] = Self::float_to_short(v1 + v8);
-            output[dst + 1][channel] = Self::float_to_short(v3 + v6);
-            output[dst + 2][channel] = Self::float_to_short(v5 + v4);
-            output[dst + 3][channel] = Self::float_to_short(v7 + v2);
-            output[dst + 4][channel] = Self::float_to_short(v7 - v2);
-            output[dst + 5][channel] = Self::float_to_short(v5 - v4);
-            output[dst + 6][channel] = Self::float_to_short(v3 - v6);
-            output[dst + 7][channel] = Self::float_to_short(v1 - v8);
+            output[dst][channel] = Self::q7_to_short(v1 + v8);
+            output[dst + 1][channel] = Self::q7_to_short(v3 + v6);
+            output[dst + 2][channel] = Self::q7_to_short(v5 + v4);
+            output[dst + 3][channel] = Self::q7_to_short(v7 + v2);
+            output[dst + 4][channel] = Self::q7_to_short(v7 - v2);
+            output[dst + 5][channel] = Self::q7_to_short(v5 - v4);
+            output[dst + 6][channel] = Self::q7_to_short(v3 - v6);
+            output[dst + 7][channel] = Self::q7_to_short(v1 - v8);
             dst += 8;
         }
         Ok(())
-    }
-
-    fn float_to_short(f: f32) -> i16 {
-        let a = 0x80 + ((f as i32) >> 3);
-        if a <= 0 {
-            0
-        } else if a <= 0xff {
-            a as i16
-        } else if a < 0x180 {
-            0xff
-        } else {
-            0
-        }
-    }
-
-    fn float_to_byte(f: f32) -> u8 {
-        if f >= 255.0 {
-            0xff
-        } else if f <= 0.0 {
-            0
-        } else {
-            f as u8
-        }
     }
 }
 
@@ -753,12 +1036,51 @@ struct HuffmanNode {
     right_index: usize,
 }
 
+const CBG_LUT_BITS: u32 = 10;
+const CBG_LUT_SIZE: usize = 1 << CBG_LUT_BITS;
+const CBG_LUT_INVALID: u32 = u32::MAX;
+
 #[derive(Debug)]
 struct HuffmanTree {
     nodes: Vec<HuffmanNode>,
+    lut: Box<[u32; CBG_LUT_SIZE]>,
 }
 
 impl HuffmanTree {
+    fn build_lut(nodes: &[HuffmanNode]) -> Box<[u32; CBG_LUT_SIZE]> {
+        let mut lut = Box::new([CBG_LUT_INVALID; CBG_LUT_SIZE]);
+        if let Some(root) = nodes.len().checked_sub(1) {
+            Self::fill_lut(nodes, root, 0, 0, &mut lut);
+        }
+        lut
+    }
+
+    fn fill_lut(
+        nodes: &[HuffmanNode],
+        node_idx: usize,
+        prefix: usize,
+        depth: u32,
+        lut: &mut [u32; CBG_LUT_SIZE],
+    ) {
+        let Some(node) = nodes.get(node_idx) else {
+            return;
+        };
+        if !node.is_parent {
+            let entry = ((node_idx as u32) << 8) | depth;
+            let shift = CBG_LUT_BITS - depth;
+            let base = prefix << shift;
+            let count = 1usize << shift;
+            lut[base..base + count].fill(entry);
+            return;
+        }
+        if depth == CBG_LUT_BITS {
+            lut[prefix] = 0x8000_0000 | (node_idx as u32);
+            return;
+        }
+        Self::fill_lut(nodes, node.left_index, prefix << 1, depth + 1, lut);
+        Self::fill_lut(nodes, node.right_index, (prefix << 1) | 1, depth + 1, lut);
+    }
+
     fn new(weights: &[u32], v2: bool) -> Self {
         let mut nodes = Vec::with_capacity(weights.len() * 2);
         let mut root_weight = 0u32;
@@ -780,7 +1102,8 @@ impl HuffmanTree {
                 left_index: 0,
                 right_index: 0,
             });
-            return Self { nodes };
+            let lut = Self::build_lut(&nodes);
+            return Self { nodes, lut };
         }
         let mut child = [0usize; 2];
         loop {
@@ -825,11 +1148,146 @@ impl HuffmanTree {
                 break;
             }
         }
-        Self { nodes }
+        let lut = Self::build_lut(&nodes);
+        Self { nodes, lut }
     }
 
+    /// Tight 32-bit-register Huffman byte decoder for CBG v1 streams.
+    /// Keeps bit buffer state in local 32-bit registers so 32-bit ARM targets
+    /// avoid 64-bit variable shifts and per-byte `Result` plumbing.
+    fn decode_v1_bytes(&self, data: &[u8], out: &mut [u8]) -> Result<()> {
+        let lut = &*self.lut;
+        let len = data.len();
+        let mut pos = 0usize;
+        let mut bits = 0u32;
+        let mut cached = 0u32;
+
+        for dst in out.iter_mut() {
+            if cached < CBG_LUT_BITS {
+                if pos + 2 <= len {
+                    let chunk = u16::from_be_bytes([data[pos], data[pos + 1]]);
+                    bits |= u32::from(chunk) << (16 - cached);
+                    pos += 2;
+                    cached += 16;
+                } else {
+                    while cached <= 24 && pos < len {
+                        bits |= u32::from(data[pos]) << (24 - cached);
+                        pos += 1;
+                        cached += 8;
+                    }
+                }
+            }
+            let entry = lut[(bits >> (32 - CBG_LUT_BITS)) as usize];
+            if entry != CBG_LUT_INVALID && (entry & 0x8000_0000) == 0 {
+                let depth = entry & 0xff;
+                if depth <= cached {
+                    bits <<= depth;
+                    cached -= depth;
+                    *dst = (entry >> 8) as u8;
+                    continue;
+                }
+                return Err(EthornellError::Parse("CBG stream exhausted".into()));
+            }
+            *dst = self.decode_v1_byte_slow(data, &mut pos, &mut bits, &mut cached, entry)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_v1_byte_slow(
+        &self,
+        data: &[u8],
+        pos: &mut usize,
+        bits: &mut u32,
+        cached: &mut u32,
+        entry: u32,
+    ) -> Result<u8> {
+        let mut node_index = if entry != CBG_LUT_INVALID {
+            if *cached < CBG_LUT_BITS {
+                return Err(EthornellError::Parse("CBG stream exhausted".into()));
+            }
+            *bits <<= CBG_LUT_BITS;
+            *cached -= CBG_LUT_BITS;
+            (entry & 0x7fff_ffff) as usize
+        } else {
+            self.nodes.len().saturating_sub(1)
+        };
+        loop {
+            let node = self
+                .nodes
+                .get(node_index)
+                .ok_or_else(|| EthornellError::Parse("CBG Huffman node out of range".into()))?;
+            if !node.is_parent {
+                return Ok(node_index as u8);
+            }
+            if *cached == 0 {
+                if *pos >= data.len() {
+                    return Err(EthornellError::Parse("CBG stream exhausted".into()));
+                }
+                *bits = u32::from(data[*pos]) << 24;
+                *pos += 1;
+                *cached = 8;
+            }
+            let bit = (*bits >> 31) != 0;
+            *bits <<= 1;
+            *cached -= 1;
+            node_index = if bit {
+                node.right_index
+            } else {
+                node.left_index
+            };
+        }
+    }
+
+    #[inline(always)]
     fn decode_token(&self, stream: &mut MsbBitStream<'_>) -> Result<usize> {
-        self.decode_token_with(|| stream.get_next_bit())
+        if stream.cached_bits < CBG_LUT_BITS {
+            stream.refill();
+        }
+        let entry = self.lut[(stream.bits >> (64 - CBG_LUT_BITS)) as usize];
+        if entry != CBG_LUT_INVALID {
+            if (entry & 0x8000_0000) == 0 {
+                let depth = entry & 0xff;
+                if depth <= stream.cached_bits {
+                    stream.bits <<= depth;
+                    stream.cached_bits -= depth;
+                    return Ok((entry >> 8) as usize);
+                }
+                return Err(EthornellError::Parse("CBG stream exhausted".into()));
+            }
+            if stream.cached_bits < CBG_LUT_BITS {
+                return Err(EthornellError::Parse("CBG stream exhausted".into()));
+            }
+            stream.bits <<= CBG_LUT_BITS;
+            stream.cached_bits -= CBG_LUT_BITS;
+            return self.decode_token_slow(stream, (entry & 0x7fff_ffff) as usize);
+        }
+        self.decode_token_slow(stream, self.nodes.len().saturating_sub(1))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_token_slow(
+        &self,
+        stream: &mut MsbBitStream<'_>,
+        mut node_index: usize,
+    ) -> Result<usize> {
+        loop {
+            let node = self
+                .nodes
+                .get(node_index)
+                .ok_or_else(|| EthornellError::Parse("CBG Huffman node out of range".into()))?;
+            if !node.is_parent {
+                return Ok(node_index);
+            }
+            let bit = stream.get_next_bit()?;
+            node_index = if bit {
+                node.right_index
+            } else {
+                node.left_index
+            };
+        }
     }
 
     fn decode_token_with(&self, mut next_bit: impl FnMut() -> Result<bool>) -> Result<usize> {
@@ -871,12 +1329,13 @@ impl<'a> Reader<'a> {
         &self.data[self.pos.min(self.data.len())..]
     }
 
-    fn read_bytes(&mut self, len: usize) -> Result<Vec<u8>> {
-        if self.pos + len > self.data.len() {
-            return Err(EthornellError::Parse("CBG stream exhausted".into()));
-        }
-        let out = self.data[self.pos..self.pos + len].to_vec();
-        self.pos += len;
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8]> {
+        let end = self.pos.saturating_add(len);
+        let out = self
+            .data
+            .get(self.pos..end)
+            .ok_or_else(|| EthornellError::Parse("CBG stream exhausted".into()))?;
+        self.pos = end;
         Ok(out)
     }
 
@@ -911,7 +1370,7 @@ impl<'a> Reader<'a> {
 
 struct MsbBitStream<'a> {
     input: Reader<'a>,
-    bits: u32,
+    bits: u64,
     cached_bits: u32,
 }
 
@@ -924,35 +1383,60 @@ impl<'a> MsbBitStream<'a> {
         }
     }
 
+    #[inline(always)]
+    fn refill(&mut self) {
+        if self.cached_bits <= 32 && self.input.pos + 4 <= self.input.data.len() {
+            let p = self.input.pos;
+            let d = self.input.data;
+            let chunk = u32::from_be_bytes([d[p], d[p + 1], d[p + 2], d[p + 3]]);
+            self.bits |= u64::from(chunk) << (32 - self.cached_bits);
+            self.input.pos = p + 4;
+            self.cached_bits += 32;
+            return;
+        }
+        while self.cached_bits <= 56 && self.input.pos < self.input.data.len() {
+            let byte = self.input.data[self.input.pos];
+            self.bits |= u64::from(byte) << (56 - self.cached_bits);
+            self.input.pos += 1;
+            self.cached_bits += 8;
+        }
+    }
+
+    #[inline(always)]
     fn get_bits(&mut self, count: u32) -> Result<u32> {
         if count == 0 {
             return Ok(0);
         }
-        while self.cached_bits < count {
-            self.bits = (self.bits << 8) | self.input.read_u8()? as u32;
-            self.cached_bits += 8;
+        if self.cached_bits < count {
+            self.refill();
+            if self.cached_bits < count {
+                return Err(EthornellError::Parse("CBG stream exhausted".into()));
+            }
         }
-        let mask = if count == 32 {
-            u32::MAX
-        } else {
-            (1u32 << count) - 1
-        };
+        let value = (self.bits >> (64 - count)) as u32;
+        self.bits <<= count;
         self.cached_bits -= count;
-        Ok((self.bits >> self.cached_bits) & mask)
+        Ok(value)
     }
 
     /// The bits taken so far: `get_bits` fetches whole bytes ahead of them.
+    #[inline(always)]
     fn bits_used(&self) -> usize {
         self.input.pos * 8 - self.cached_bits as usize
     }
 
+    #[inline(always)]
     fn get_next_bit(&mut self) -> Result<bool> {
         if self.cached_bits == 0 {
-            self.bits = (self.bits << 8) | self.input.read_u8()? as u32;
-            self.cached_bits += 8;
+            self.refill();
+            if self.cached_bits == 0 {
+                return Err(EthornellError::Parse("CBG stream exhausted".into()));
+            }
         }
+        let bit = (self.bits >> 63) != 0;
+        self.bits <<= 1;
         self.cached_bits -= 1;
-        Ok(((self.bits >> self.cached_bits) & 1) != 0)
+        Ok(bit)
     }
 }
 
@@ -1046,28 +1530,34 @@ mod tests {
         strip.extend(&bits.bytes);
 
         let decode = |strip: &[u8]| {
+            let mut dct_q7 = [[0i32; 64]; 2];
+            for d in 0..2 {
+                for i in 0..64 {
+                    dct_q7[d][i] = (f64::from(DCT_TABLE[i]) * 128.0).round() as i32;
+                }
+            }
             let decoder = BlockDecoder {
                 input: strip,
                 bpp: 24,
                 width: 8,
                 tree1: HuffmanTree::new(&dc_weights, true),
                 tree2: HuffmanTree::new(&ac_weights, true),
-                dct: [DCT_TABLE; 2],
+                dct_q7,
             };
-            let mut bgra = vec![0u8; 8 * 8 * 4];
+            let mut rgba = vec![0u8; 8 * 8 * 4];
             decoder
-                .unpack_block(0, strip.len() as i32, 0, &mut bgra)
+                .unpack_block(0, strip.len() as i32, 0, &mut rgba)
                 .unwrap();
-            bgra
+            rgba
         };
-        let bgra = decode(&strip);
+        let rgba = decode(&strip);
         // The strip's last byte was fetched for Y's end code; Cb's end code
         // and Cr's coefficient follow in it.
-        let red = |x: usize| bgra[x * 4 + 2];
+        let red = |x: usize| rgba[x * 4];
         assert!(red(0) > red(7) + 4, "red {} .. {}", red(0), red(7));
         // Bytes after the strip's codes change nothing.
         let mut padded = strip.clone();
         padded.push(0);
-        assert_eq!(bgra, decode(&padded));
+        assert_eq!(rgba, decode(&padded));
     }
 }
