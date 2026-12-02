@@ -16073,6 +16073,127 @@ mod input_tests {
     }
 
     #[test]
+    fn modern_fused_gbk_scenario_reaches_graph92_bitmap_and_fragment_buffers() {
+        // Exercise BCS loading, BP formatting, fragment export, and bitmap
+        // rendering through the same guest dispatches used by the game.
+        let name = format!(
+            "ethornell-gbk-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        );
+        let root = std::env::temp_dir().join(name);
+        std::fs::create_dir(&root).unwrap();
+        let result = (|| {
+            let destination = 0x1800;
+            let formatted = 0x2000;
+            let fragment = 0x2800;
+            let pool = destination + 0x28 + 28;
+            let text = "\u{6bcd}".repeat(6) + &"\u{7b80}".repeat(50);
+            let dialogue = format!("<l>{text}</l>");
+            let (encoded, _, errors) = encoding_rs::GBK.encode(&dialogue);
+            assert!(!errors);
+            let mut scenario = b"BurikoCompiledScriptVer1.00\0".to_vec();
+            for word in [12u32, 0, 0, 3, 28, 0x140, 0, 0, 0, 0x1b] {
+                scenario.extend_from_slice(&word.to_le_bytes());
+            }
+            scenario.extend_from_slice(&encoded);
+            scenario.push(0);
+            std::fs::write(root.join("scene.bcs"), scenario).unwrap();
+            std::fs::write(root.join("config.toml"), "[game]\nnls = \"gbk\"\n").unwrap();
+
+            let encodings = super::text_encoding::GameEncodings::read(&root).unwrap();
+            let mut api = super::RuntimeTraceApi::new(encodings.open_game(&root).unwrap());
+            let profile = ethornell_vm::NativeAbiProfile::ModernFused;
+            api.bp_profile = profile;
+            api.recreate_native_bitmap(1, 1200, 64, 2);
+            api.recreate_native_bitmap(2, 1200, 64, 2);
+            api.recreate_native_bitmap(3, 1200, 64, 2);
+
+            let mut instructions = Vec::new();
+            let mut emit = |name, raw: Vec<u8>, operands: Vec<BpOperand>| {
+                instructions.push(BpInstruction {
+                    offset: instructions.len() as u64,
+                    opcode: BpOpcode::Known { code: raw[0], name },
+                    operands: operands.into(),
+                    known_call: None,
+                    raw: raw.into(),
+                    warning: None,
+                });
+            };
+            let int = |value| ("push_dword", vec![0x02], vec![BpOperand::U32(value)]);
+            let string = |value: &str| {
+                ("push_string", vec![0x05], vec![BpOperand::String(value.to_owned())])
+            };
+            let load = ("sys1", vec![0x80, 0x30], vec![]);
+            let format = ("sprintf", vec![0x6f], vec![]);
+            for (name, raw, operands) in [
+                int(destination), int(0), string("scene.bcs"), load,
+                int(pool), int(formatted), string("%s"), format,
+            ] {
+                emit(name, raw, operands);
+            }
+            for arg in [
+                1, 0, 0, formatted, 0xffffff, 0, 0, 0, 0, 12, 100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ] {
+                let (name, raw, operands) = int(arg);
+                emit(name, raw, operands);
+            }
+            emit("grp3", vec![0x92, 0x9c], vec![]);
+            let (name, raw, operands) = int(fragment);
+            emit(name, raw, operands);
+            emit("grp3", vec![0x92, 0x9e], vec![]);
+            for arg in [2, 0, 0, fragment, 0, 12, 0, 0, 0xffffff] {
+                let (name, raw, operands) = int(arg);
+                emit(name, raw, operands);
+            }
+            emit("grp3", vec![0x92, 0x1e], vec![]);
+            let program = BpProgram {
+                script_name: Some("gbk-scenario-display".into()),
+                functions: Vec::new().into(),
+                strings: Vec::new().into(),
+                instructions: instructions.into(),
+                labels: std::sync::Arc::new(std::collections::HashMap::new()),
+                warnings: Vec::new(),
+                module_size: 0,
+                code: Vec::new().into(),
+            };
+            let font = super::snapshot::load_default_font().unwrap();
+            let _session = super::snapshot::enter_font_session(&font);
+            let mut vm = ethornell_vm::Vm::new();
+            vm.set_native_abi_profile(profile);
+            encodings.configure_vm(&mut vm);
+            vm.start(&program);
+            let report = vm.run_loaded(&mut api, &ethornell_vm::VmRunOptions::default());
+
+            let expected = text.chars().take(47).collect::<String>();
+            let mut draw = vec![
+                Value::Int(3), Value::Int(0), Value::Int(0), Value::Str(expected),
+                Value::Int(0), Value::Int(12), Value::Int(0), Value::Int(0), Value::Int(0xffffff),
+            ];
+            let expected_width = call_graph(&mut api, 0x92, 0x1e, &mut draw).unwrap();
+            (
+                report,
+                vm.stack,
+                expected_width,
+                api.graph_bitmap_image(2).unwrap(),
+                api.graph_bitmap_image(3).unwrap(),
+            )
+        })();
+        std::fs::remove_dir_all(root).unwrap();
+
+        let (report, stack, expected_width, actual, expected) = result;
+        assert!(!report.stop_reason.is_fatal(), "{report:?}");
+        let fragment_width = Value::Int(47 * 12);
+        assert_eq!(stack.last(), Some(&fragment_width), "{report:?}");
+        assert_eq!(stack.iter().rev().nth(1), Some(&Value::Int(1)), "{report:?}");
+        assert_eq!(expected_width, fragment_width);
+        assert_eq!(actual.rgba, expected.rgba);
+    }
+
+    #[test]
     fn graph92_9c_rasterizes_config_help_text_into_bitmap_pixels() {
         let manager =
             ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
