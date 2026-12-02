@@ -1258,7 +1258,8 @@ pub(crate) fn layout_styled_bitmap_text(
     while let Some((glyph, double)) = text.next() {
         let text = glyph.text();
         let ch = text.chars().next().unwrap_or('\0');
-        if glyph.code()==10 {lines=lines.wrapping_add(1);x=origin[0];y=y.wrapping_add(line_step);hanging=false;if !wrap {maximum=maximum.max(result);result=0;}continue;}
+        let lead = glyph.code();
+        if lead==10 {lines=lines.wrapping_add(1);x=origin[0];y=y.wrapping_add(line_step);hanging=false;if !wrap {maximum=maximum.max(result);result=0;}continue;}
         check_session_coverage(&text);
         let nominal=if double {full}else{full/2};
         let Some(mut cell)=new_raster((2*full).max(1) as u32,size) else{return (Vec::new(),0);};
