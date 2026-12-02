@@ -299,6 +299,22 @@ fn nonzero_spans(bytes: &[u8]) -> RegionSpans {
     }
 }
 
+/// Narrows marks over 256 KiB to the nonzero pages inside them. Bytes outside
+/// the marks are zero already, so the bytes outside the result are too.
+fn narrow_spans(region: &[u8], spans: RegionSpans) -> RegionSpans {
+    const NARROW_ABOVE: usize = 256 * 1024;
+    if spans.byte_len() <= NARROW_ABOVE {
+        return spans;
+    }
+    let mut narrowed = RegionSpans::default();
+    for &[start, end] in spans.as_slice() {
+        for &[from, to] in nonzero_spans(&region[start..end]).as_slice() {
+            narrowed.insert(start + from, start + to, region.len());
+        }
+    }
+    narrowed
+}
+
 #[cfg(debug_assertions)]
 fn assert_zero_outside_spans(bytes: &[u8], spans: &RegionSpans) {
     let mut position = 0;
@@ -416,7 +432,7 @@ impl LocalWindow {
         debug_assert_eq!(live.len(), WINDOW_BYTES);
         let data_spans = nonzero_spans(&live[..bounds[0]]);
         let code_spans = nonzero_spans(&live[REGION_BYTES..REGION_BYTES + bounds[1]]);
-        self.exchange_spanned(live, scratch, [data_spans, code_spans]);
+        self.exchange_exact(live, scratch, [data_spans, code_spans]);
     }
 
     pub(crate) fn exchange_spanned(
@@ -429,17 +445,24 @@ impl LocalWindow {
         // A whole-buffer borrow (DerefMut, resize) marks a region fully dirty,
         // and the parked spans become the live marks again when the thread
         // resumes, so every later switch of that thread would copy, clear and
-        // restore the whole 12 MiB window. Rescan a heavily marked region for
-        // the pages actually in use before parking it; the scan costs far less
-        // than moving the region out and back.
-        const RESCAN_BYTES: usize = 256 * 1024;
-        let mut outgoing = outgoing;
-        if outgoing[0].byte_len() > RESCAN_BYTES {
-            outgoing[0] = nonzero_spans(&live[..REGION_BYTES]);
-        }
-        if outgoing[1].byte_len() > RESCAN_BYTES {
-            outgoing[1] = nonzero_spans(&live[REGION_BYTES..]);
-        }
+        // restore the whole 12 MiB window. Large marks are narrowed to the
+        // pages in use, scanning only inside them; the scan costs far less
+        // than moving the same bytes out and back.
+        let outgoing = [
+            narrow_spans(&live[..REGION_BYTES], outgoing[0]),
+            narrow_spans(&live[REGION_BYTES..], outgoing[1]),
+        ];
+        self.exchange_exact(live, scratch, outgoing);
+    }
+
+    /// `exchange_spanned` for spans that are already tight.
+    fn exchange_exact(
+        &mut self,
+        live: &mut [u8],
+        scratch: &mut Vec<u8>,
+        outgoing: [RegionSpans; 2],
+    ) {
+        debug_assert_eq!(live.len(), WINDOW_BYTES);
         scratch.clear();
         append_spans(scratch, &live[..REGION_BYTES], &outgoing[0]);
         let data_len = scratch.len();
@@ -780,27 +803,125 @@ mod tests {
         assert_eq!(live, original);
     }
 
-    // cargo test --release -p ethornell-vm bench_exchange_with_fully_marked_spans -- --ignored --nocapture
     #[test]
-    #[ignore]
-    fn bench_exchange_with_fully_marked_spans() {
+    fn fully_marked_scattered_pages_round_trip() {
         let mut live = vec![0u8; WINDOW_BYTES];
-        live[100..4000].fill(7);
-        live[REGION_BYTES + 10..REGION_BYTES + 200_000].fill(9);
+        // Several runs per region with zero pages between them, unaligned
+        // edges, and the last byte of each region.
+        let writes = [
+            (0, 3),
+            (4095, 4097),
+            (3 * 4096 + 17, 5 * 4096),
+            (64 * 4096, 64 * 4096 + 1),
+            (REGION_BYTES - 1, REGION_BYTES),
+            (REGION_BYTES + 8192, REGION_BYTES + 8200),
+            (REGION_BYTES + 1_000_000, REGION_BYTES + 1_300_001),
+            (REGION_BYTES + 5_000_123, REGION_BYTES + 5_000_124),
+            (WINDOW_BYTES - 2, WINDOW_BYTES),
+        ];
+        for (index, &(start, end)) in writes.iter().enumerate() {
+            live[start..end].fill(index as u8 + 1);
+        }
+        let original = live.clone();
         let mut window = LocalWindow::default();
         let mut scratch = Vec::new();
         let full = [
             RegionSpans::full(REGION_BYTES),
             RegionSpans::full(CODE_BYTES),
         ];
+        window.exchange_spanned(&mut live, &mut scratch, full);
+        assert!(live.iter().all(|&byte| byte == 0));
+        assert!(window.spans()[0].len > 1 && window.spans()[1].len > 1);
+        assert!(window.bytes.len() < 400_000);
+        let mut parked = vec![0xff; WINDOW_BYTES];
+        window.restore(&mut parked);
+        assert_eq!(parked, original);
+        window.exchange_spanned(&mut live, &mut scratch, [RegionSpans::default(); 2]);
+        assert_eq!(live, original);
+    }
+
+    #[test]
+    fn large_partial_marks_are_narrowed_inside_the_marks_only() {
+        let mut live = vec![0u8; WINDOW_BYTES];
+        live[1_000_000..1_000_010].fill(1);
+        live[1_300_000..1_300_010].fill(2);
+        let original = live.clone();
+        let mut marks = RegionSpans::default();
+        marks.insert(900_000, 1_400_000, REGION_BYTES);
+        assert_eq!(
+            narrow_spans(&live[..REGION_BYTES], marks).as_slice(),
+            &[[1_000_000, 1_000_010], [1_300_000, 1_300_010]]
+        );
+        let mut window = LocalWindow::default();
+        let mut scratch = Vec::new();
+        window.exchange_spanned(&mut live, &mut scratch, [marks, RegionSpans::default()]);
+        assert_eq!(window.bytes.len(), 20);
+        window.exchange_spanned(&mut live, &mut scratch, [RegionSpans::default(); 2]);
+        assert_eq!(live, original);
+    }
+
+    /// Hands the live window between two threads like
+    /// `async_program::hand_over_memory`: the live marks go out with the
+    /// outgoing thread and the incoming thread's parked spans become the live
+    /// marks. Returns the time per switch pair.
+    fn hand_over_pairs(
+        live: &mut [u8],
+        marks: &mut [RegionSpans; 2],
+        parked: &mut LocalWindow,
+        pairs: u32,
+        mut on_resume: impl FnMut(&mut [u8], &mut [RegionSpans; 2]),
+    ) -> std::time::Duration {
+        let mut scratch = Vec::new();
         let started = std::time::Instant::now();
-        for _ in 0..200 {
-            window.exchange_spanned(&mut live, &mut scratch, full);
-            let spans = window.spans();
-            window.exchange_spanned(&mut live, &mut scratch, spans);
+        for _ in 0..pairs {
+            for _ in 0..2 {
+                let incoming = parked.spans();
+                parked.exchange_spanned(live, &mut scratch, *marks);
+                *marks = incoming;
+            }
+            on_resume(live, marks);
         }
-        eprintln!("per switch pair {:?}", started.elapsed() / 200);
-        assert_eq!(live[150], 7);
-        assert_eq!(live[REGION_BYTES + 100], 9);
+        started.elapsed() / pairs
+    }
+
+    // cargo test --release -p ethornell-vm bench_thread_hand_over -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_thread_hand_over() {
+        let full = [
+            RegionSpans::full(REGION_BYTES),
+            RegionSpans::full(CODE_BYTES),
+        ];
+        // Thread A (live): 4 KB data + 200 KB code in use, fully marked by
+        // one whole-buffer borrow. Thread B (parked): 2 KB data.
+        let mut a = vec![0u8; WINDOW_BYTES];
+        a[100..4000].fill(7);
+        a[REGION_BYTES + 10..REGION_BYTES + 200_000].fill(9);
+        let mut b = vec![0u8; WINDOW_BYTES];
+        b[50..2000].fill(3);
+        let mut live = a.clone();
+        let mut marks = full;
+        let mut parked = LocalWindow::from_dense(b);
+        let first = hand_over_pairs(&mut live, &mut marks, &mut parked, 1, |_, _| {});
+        let steady = hand_over_pairs(&mut live, &mut marks, &mut parked, 200, |_, _| {});
+        assert_eq!(live, a);
+        eprintln!("one full mark: first pair {first:?}, later pairs {steady:?}");
+
+        // Thread A marks 400 KiB (10 bytes nonzero) every time it runs, as a
+        // large copy_within would; thread B has nothing in use.
+        let mut partial = RegionSpans::default();
+        partial.insert(1_000_000, 1_000_000 + 400 * 1024, REGION_BYTES);
+        let mut live = vec![0u8; WINDOW_BYTES];
+        live[1_000_000..1_000_010].fill(1);
+        let mut marks = [partial, RegionSpans::default()];
+        let mut parked = LocalWindow::default();
+        let per_pair = hand_over_pairs(&mut live, &mut marks, &mut parked, 200, |_, marks| {
+            marks[0].insert(1_000_000, 1_000_000 + 400 * 1024, REGION_BYTES);
+        });
+        assert_eq!(
+            &live[1_000_000..1_000_011],
+            &[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0]
+        );
+        eprintln!("400 KiB mark on every run: {per_pair:?} per pair");
     }
 }
