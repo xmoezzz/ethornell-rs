@@ -193,7 +193,8 @@ impl Vm {
                     &points,
                 )?))
             }
-            (0x92, 0x94) if self.native_abi_profile == NativeAbiProfile::ModernFused => {
+            (0x92, 0x94) if self.native_abi_profile.supports_text_line_height_record() => {
+                // BGI 1.656.3 491540 -> 43A830 also peeks when the BP output pointer is null.
                 let token = self.pop_int()?;
                 let destination = self.pop_ptr()?;
                 let values = api.text_line_height_record(token, false);

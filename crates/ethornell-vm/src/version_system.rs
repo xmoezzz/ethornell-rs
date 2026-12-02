@@ -182,6 +182,10 @@ impl Vm {
         group: u8,
         id: u16,
     ) -> VmResult<Option<Value>> {
+        if self.native_abi_profile == NativeAbiProfile::HaremKingdom && (group, id) == (0x81, 0xb8) {
+            // BGI 1.656.3 4971F0 reads six operands and returns the first matching index.
+            return Ok(Some(Value::Int(self.search_native_records(false)?)));
+        }
         let legacy_conversion = group == 0x81 && id == 0x21
             && matches!(self.native_abi_profile, NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern);
         if !legacy_conversion && !matches!(

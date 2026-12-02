@@ -323,6 +323,16 @@ fn resource_native_profile(manager: &ResourceManager, bootstrap: &[u8]) -> Nativ
                 ..NativeRuntimeProfile::default()
             },
         )),
+        // Harem Kingdom (BGI 1.656.3) keeps the legacy pointer layout but
+        // scrmsg._bp calls Graph92:95, the one-argument text-extent query.
+        (11856, 0xdd5169ae43df328f) => Some((
+            15104,
+            0x0ea897ebfe086a0a,
+            NativeRuntimeProfile {
+                abi: ethornell_vm::NativeAbiProfile::HaremKingdom,
+                ..NativeRuntimeProfile::default()
+            },
+        )),
         // lovepical: original pointer resolver uses code/data tags 1/2 <<28;
         // native startup still allocates 8 MiB code / 4 MiB data, 128 SE slots.
         (14320, 0xce17f41f47bd9ebd) => Some((
