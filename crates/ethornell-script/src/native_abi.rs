@@ -87,9 +87,19 @@ fn legacy_window_text_reuses_font_style_and_spacing_contracts() {
             lookup(0x90, old),
         );
     }
+    let overlay = lookup_profile(NativeAbiProfile::LegacyWindowText, 0x90, 0x8b).unwrap();
+    assert_eq!((overlay.argc, overlay.stack_outputs), (2, 0));
 }
 
 pub fn lookup_profile(profile: NativeAbiProfile, group:u8, id:u16)->Option<NativeCallAbi> {
+    if matches!(profile, NativeAbiProfile::LegacyWindowText) && (group, id) == (0x90, 0x8b) {
+        return Some(NativeCallAbi {
+            argc: 2,
+            stack_outputs: 0,
+            installs_procedure: false,
+            raw_descriptor_bit8: false,
+        });
+    }
     let (group, id) = canonical_graph_call(profile, group, id);
     if matches!(profile, NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused) {
         let extension = match (group,id) {
