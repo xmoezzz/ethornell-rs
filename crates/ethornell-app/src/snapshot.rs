@@ -1977,8 +1977,7 @@ fn composite_affine_mode5(
     let span_f = (x1 - x0) as f32;
     let x0_px = x0 as f32 + 0.5 - top_left[0];
     let direct_opaque_copy = ignore_source_alpha && alpha_scale == 1.0 && blend_mode == 128;
-    let blend_zero_alpha = blend_mode == 128
-        || classify_native_blend(blend_mode) == NativeBlendPath::ConstantInterpolation;
+    let skip_zero_source_alpha = can_skip_zero_source_alpha(blend_mode, alpha_scale);
     let fixed_src_ok = src.width <= 16384 && src.height <= 16384;
 
     let render_rows = |band_y0: usize, band_dst: &mut [[u8; 4]]| {
@@ -2116,7 +2115,7 @@ fn composite_affine_mode5(
                                             >> 8) as u8
                                     },
                                 ];
-                                if source[3] != 0 || blend_zero_alpha {
+                                if source[3] != 0 || !skip_zero_source_alpha {
                                     composite_native_rgba(
                                         dst_cell,
                                         source,
@@ -2143,7 +2142,7 @@ fn composite_affine_mode5(
                                 }
                                 if direct_opaque_copy {
                                     *dst_cell = source;
-                                } else if source[3] != 0 || blend_zero_alpha {
+                                } else if source[3] != 0 || !skip_zero_source_alpha {
                                     composite_native_rgba(
                                         dst_cell,
                                         source,
@@ -2177,7 +2176,7 @@ fn composite_affine_mode5(
                         if ignore_source_alpha {
                             source[3] = 255;
                         }
-                        if source[3] != 0 || blend_zero_alpha {
+                        if source[3] != 0 || !skip_zero_source_alpha {
                             composite_native_rgba(dst_cell, source, alpha_scale, blend_mode);
                         }
                     }
@@ -2386,8 +2385,7 @@ fn composite_nearest_with_format(
     }
     let inv_w = 1.0 / width;
     let inv_h = 1.0 / height;
-    let blend_zero_alpha = blend_mode == 128
-        || classify_native_blend(blend_mode) == NativeBlendPath::ConstantInterpolation;
+    let skip_zero_source_alpha = can_skip_zero_source_alpha(blend_mode, alpha_scale);
     let max_sx = src.width.saturating_sub(1) as f32;
     let max_sy = src.height.saturating_sub(1) as f32;
     let src_wu = src.width as usize;
@@ -2406,11 +2404,23 @@ fn composite_nearest_with_format(
             if ignore_source_alpha {
                 sample[3] = 255;
             }
-            if sample[3] != 0 || blend_zero_alpha {
+            if sample[3] != 0 || !skip_zero_source_alpha {
                 composite_native_rgba(&mut dst_row[dx as usize], sample, alpha_scale, blend_mode);
             }
         }
     }
+}
+
+fn can_skip_zero_source_alpha(blend_mode: i32, opacity: f32) -> bool {
+    // Preserve the reference compositor's behavior when zero times opacity is NaN.
+    !opacity.is_nan()
+        && matches!(
+            classify_native_blend(blend_mode),
+            NativeBlendPath::DefaultCopy
+                | NativeBlendPath::Additive
+                | NativeBlendPath::Subtractive
+                | NativeBlendPath::Unrecovered(_)
+        )
 }
 
 fn blend_pixel_native(dst: &mut [u8], src: &[u8], alpha_scale: f32, blend_mode: i32) {
@@ -2757,6 +2767,73 @@ mod native_compositor_tests {
                 false,
             );
             assert_eq!(affine.rgba, expected, "linear_sampling={linear_sampling}");
+        }
+    }
+
+    #[test]
+    fn zero_source_alpha_fast_paths_match_the_reference_blender() {
+        let samples = [[200, 20, 40, 0], [10, 20, 30, 128]];
+        let background_pixel = [33, 65, 127, 191];
+        let background = DecodedImage {
+            width: 2,
+            height: 1,
+            rgba: background_pixel.repeat(2),
+        };
+        let source = DecodedImage {
+            width: 2,
+            height: 1,
+            rgba: samples.concat(),
+        };
+        // A wide source exercises the floating-point affine fallback.
+        let mut wide_source = source.clone();
+        wide_source.width = 16_385;
+        wide_source.rgba.resize(wide_source.width as usize * 4, 0);
+        for blend_mode in [128, 2, 3, 0xf0, 1] {
+            for opacity in [0.0, 0.5, 1.0, f32::NAN] {
+                for ignore_source_alpha in [false, true] {
+                    let expected = samples.map(|mut sample| {
+                        if ignore_source_alpha {
+                            sample[3] = 255;
+                        }
+                        let mut destination = background_pixel;
+                        ethornell_core::composite_native_rgba(
+                            &mut destination,
+                            sample,
+                            opacity,
+                            blend_mode,
+                        );
+                        destination
+                    });
+                    let expected = expected.as_flattened();
+                    let mut nearest = background.clone();
+                    super::composite_nearest_with_format(
+                        &mut nearest, &source, 0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 2.0, 1.0,
+                        opacity, blend_mode, None, ignore_source_alpha,
+                    );
+                    assert_eq!(
+                        nearest.rgba, expected,
+                        "nearest: mode={blend_mode:#x}, opacity={opacity}, ignore_source_alpha={ignore_source_alpha}",
+                    );
+
+                    for source in [&source, &wide_source] {
+                        for linear_sampling in [false, true] {
+                            let mut affine = background.clone();
+                            composite_affine_mode5(
+                                &mut affine,
+                                source,
+                                [[0.0, 0.0], [0.0, 1.0], [2.0, 1.0], [2.0, 0.0]],
+                                0.0, 0.0, 2.0, 1.0, opacity, blend_mode, None,
+                                linear_sampling, ignore_source_alpha,
+                            );
+                            assert_eq!(
+                                affine.rgba, expected,
+                                "affine: mode={blend_mode:#x}, opacity={opacity}, ignore_source_alpha={ignore_source_alpha}, linear_sampling={linear_sampling}, source_width={}",
+                                source.width,
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
