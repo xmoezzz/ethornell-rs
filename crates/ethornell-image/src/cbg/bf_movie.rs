@@ -132,10 +132,9 @@ fn decode_into(
     rgba: &mut [u8],
     width: usize,
 ) -> Result<()> {
-    let mut dct_q7 = [[0i32; 64]; 2];
+    let mut dct = [[0.0f32; 64]; 2];
     for (i, &quant) in data[QUANT_TABLES..FRAME_TABLE].iter().enumerate() {
-        dct_q7[i >> 6][i & 0x3f] =
-            (f64::from(quant) * f64::from(DCT_TABLE[i & 0x3f]) * 128.0).round() as i32;
+        dct[i >> 6][i & 0x3f] = quant as f32 * DCT_TABLE[i & 0x3f];
     }
     let mut input = Reader::new(frame);
     let tree1 = HuffmanTree::new(&CbgV2Decoder::read_weight_table(&mut input, 0x10)?, true);
@@ -156,7 +155,7 @@ fn decode_into(
         width: width as i32,
         tree1,
         tree2,
-        dct_q7,
+        dct,
     };
     let colors = ColorTables::new();
     for (strip, pixels) in rgba.chunks_exact_mut(stride * 8).enumerate() {
@@ -800,9 +799,9 @@ mod tests {
         let mut image = image(16, 8, 0);
         decode_frame(&movie, 0, &mut image).unwrap();
 
-        let mut dct_q7 = [[0i32; 64]; 2];
+        let mut dct = [[0.0f32; 64]; 2];
         for i in 0..128 {
-            dct_q7[i >> 6][i & 0x3f] = (f64::from(DCT_TABLE[i & 0x3f]) * 128.0).round() as i32;
+            dct[i >> 6][i & 0x3f] = DCT_TABLE[i & 0x3f];
         }
         let decoder = BlockDecoder {
             input: &[],
@@ -810,7 +809,7 @@ mod tests {
             width: 16,
             tree1: HuffmanTree::new(&[1], true),
             tree2: HuffmanTree::new(&[1], true),
-            dct_q7,
+            dct,
         };
         for (bx, coded) in blocks.iter().enumerate() {
             let flat: Vec<i16> = coded.iter().flatten().copied().collect();
@@ -918,5 +917,22 @@ mod tests {
             let _ = decode_frame(&damaged, 0, &mut image);
             let _ = decode_frame(&damaged, 1, &mut image);
         }
+    }
+
+    #[test]
+    fn high_luma_keeps_the_original_clamp_result() {
+        let movie = movie(
+            0x10001,
+            8,
+            8,
+            32,
+            &[frame(
+                &[(vec![1], vec![block(&[(0, 1870), (1, 128)], 0, 0)])],
+                Some(alpha_fill(0xff, 64, true)),
+            )],
+        );
+        let mut output = image(8, 8, 0);
+        decode_frame(&movie, 0, &mut output).unwrap();
+        assert_eq!(pixel(&output, 0, 0), [255; 4]);
     }
 }

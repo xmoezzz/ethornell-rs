@@ -3,6 +3,8 @@ use ethornell_core::{EthornellError, Result};
 
 pub(crate) mod bf_movie;
 mod mt;
+#[cfg(target_os = "vita")]
+mod vita_idct;
 
 pub fn decode_cbg(data: &[u8]) -> Result<DecodedImage> {
     if data.starts_with(b"CompressedBG_MT\0") {
@@ -213,10 +215,9 @@ impl<'a> CbgV2Decoder<'a> {
             )));
         }
         let dct_data = self.read_encoded()?;
-        let mut dct_q7 = [[0i32; 64]; 2];
+        let mut dct = [[0.0f32; 64]; 2];
         for i in 0..0x80usize {
-            dct_q7[i >> 6][i & 0x3f] =
-                (f64::from(dct_data[i]) * f64::from(DCT_TABLE[i & 0x3f]) * 128.0).round() as i32;
+            dct[i >> 6][i & 0x3f] = dct_data[i] as f32 * DCT_TABLE[i & 0x3f];
         }
 
         let base_offset = self.input.pos;
@@ -242,7 +243,9 @@ impl<'a> CbgV2Decoder<'a> {
             .ok_or_else(|| EthornellError::Parse("CBG pixel buffer size overflows".into()))?;
         let mut output = Vec::new();
         output.try_reserve_exact(allocation_bytes).map_err(|err| {
-            EthornellError::Other(format!("allocating {width}x{height} CBG pixels failed: {err}"))
+            EthornellError::Other(format!(
+                "allocating {width}x{height} CBG pixels failed: {err}"
+            ))
         })?;
         output.resize(allocation_bytes, 0);
         let block_decoder = BlockDecoder {
@@ -251,7 +254,7 @@ impl<'a> CbgV2Decoder<'a> {
             width,
             tree1,
             tree2,
-            dct_q7,
+            dct,
         };
 
         let strip_bytes = (width as usize) * 32;
@@ -546,9 +549,9 @@ impl<'a> CbgV2Decoder<'a> {
                         let pixel = line + x * pixel_size;
                         let up = prev + x * pixel_size;
                         for p in 0..pixel_size {
-                            let avg =
-                                (u16::from(output[pixel + p - pixel_size]) + u16::from(output[up + p]))
-                                    >> 1;
+                            let avg = (u16::from(output[pixel + p - pixel_size])
+                                + u16::from(output[up + p]))
+                                >> 1;
                             output[pixel + p] = output[pixel + p].wrapping_add(avg as u8);
                         }
                     }
@@ -621,50 +624,8 @@ struct BlockDecoder<'a> {
     width: i32,
     tree1: HuffmanTree,
     tree2: HuffmanTree,
-    dct_q7: [[i32; 64]; 2],
+    dct: [[f32; 64]; 2],
 }
-
-// Precomputed Q16 fixed-point YCbCr -> RGB chroma offsets for all 256 chroma
-// values (cb/cr in 0..=255), avoiding per-pixel float math and VFP-to-ARM stalls.
-struct YCbCrTables {
-    cr_to_r: [i32; 256],
-    cb_to_g: [i32; 256],
-    cr_to_g: [i32; 256],
-    cb_to_b: [i32; 256],
-}
-
-const YCBCR_TABLES: YCbCrTables = {
-    let mut cr_to_r = [0i32; 256];
-    let mut cb_to_g = [0i32; 256];
-    let mut cr_to_g = [0i32; 256];
-    let mut cb_to_b = [0i32; 256];
-    // Q16 scaled constants matching:
-    //   r = cy + 1.402 * cr - 178.956
-    //   g = cy - 0.34414 * cb - 0.71414 * cr + 135.95984
-    //   b = cy + 1.772 * cb - 226.316
-    const K_CR_R: i32 = 91_881; // round(1.402 * 65536)
-    const B_R: i32 = -11_728_060; // round(-178.956 * 65536)
-    const K_CB_G: i32 = -22_554; // round(-0.34414 * 65536)
-    const K_CR_G: i32 = -46_802; // round(-0.71414 * 65536)
-    const B_G: i32 = 8_910_264; // round(135.95984 * 65536)
-    const K_CB_B: i32 = 116_130; // round(1.772 * 65536)
-    const B_B: i32 = -14_831_845; // round(-226.316 * 65536)
-    let mut i = 0usize;
-    while i < 256 {
-        let v = i as i32;
-        cr_to_r[i] = (K_CR_R * v + B_R) >> 16;
-        cb_to_g[i] = K_CB_G * v + B_G;
-        cr_to_g[i] = K_CR_G * v;
-        cb_to_b[i] = (K_CB_B * v + B_B) >> 16;
-        i += 1;
-    }
-    YCbCrTables {
-        cr_to_r,
-        cb_to_g,
-        cr_to_g,
-        cb_to_b,
-    }
-};
 
 impl BlockDecoder<'_> {
     #[cfg(test)]
@@ -762,6 +723,19 @@ impl BlockDecoder<'_> {
         let block_count = self.width / 8;
         let row_stride = self.width as usize * 4;
         let plane_stride = (self.width * 8) as usize;
+        let rgb = |[cy, cb, cr]: [i16; 3]| {
+            let cy = f32::from(cy);
+            let cb = f32::from(cb);
+            let cr = f32::from(cr);
+            let r = cy + 1.402f32 * cr - 178.956f32;
+            let g = cy - 0.34414f32 * cb - 0.71414f32 * cr + 135.95984f32;
+            let b = cy + 1.772f32 * cb - 226.316f32;
+            [
+                Self::float_to_byte(r),
+                Self::float_to_byte(g),
+                Self::float_to_byte(b),
+            ]
+        };
         let mut dst = dst as usize;
         for i in 0..block_count {
             let mut src = (i * 64) as usize;
@@ -775,33 +749,17 @@ impl BlockDecoder<'_> {
                 for y in 0..8usize {
                     let row = &mut output[dst + y * row_stride..dst + y * row_stride + 32];
                     let block_row = &ycbcr_block[y * 8..y * 8 + 8];
-                    for (px, ycbcr) in row.as_chunks_mut::<4>().0.iter_mut().zip(block_row.iter()) {
-                        let cy = i32::from(ycbcr[0]);
-                        let cb = (ycbcr[1] as usize) & 0xff;
-                        let cr = (ycbcr[2] as usize) & 0xff;
-                        let r = (cy + YCBCR_TABLES.cr_to_r[cr]).clamp(0, 255) as u8;
-                        let g = (cy + ((YCBCR_TABLES.cb_to_g[cb] + YCBCR_TABLES.cr_to_g[cr]) >> 16))
-                            .clamp(0, 255) as u8;
-                        let b = (cy + YCBCR_TABLES.cb_to_b[cb]).clamp(0, 255) as u8;
-                        px[0] = r;
-                        px[1] = g;
-                        px[2] = b;
+                    for (px, &ycbcr) in row.as_chunks_mut::<4>().0.iter_mut().zip(block_row) {
+                        px[..3].copy_from_slice(&rgb(ycbcr));
                     }
                 }
             } else {
-                for (j, ycbcr) in ycbcr_block.iter().enumerate() {
-                    let cy = i32::from(ycbcr[0]);
-                    let cb = (ycbcr[1] as usize) & 0xff;
-                    let cr = (ycbcr[2] as usize) & 0xff;
+                for (j, &ycbcr) in ycbcr_block.iter().enumerate() {
                     let y = j >> 3;
                     let x = j & 7;
                     let p = y * row_stride + x * 4 + dst;
                     if p + 2 < output.len() {
-                        output[p] = (cy + YCBCR_TABLES.cr_to_r[cr]).clamp(0, 255) as u8;
-                        output[p + 1] =
-                            (cy + ((YCBCR_TABLES.cb_to_g[cb] + YCBCR_TABLES.cr_to_g[cr]) >> 16))
-                                .clamp(0, 255) as u8;
-                        output[p + 2] = (cy + YCBCR_TABLES.cb_to_b[cb]).clamp(0, 255) as u8;
+                        output[p..p + 3].copy_from_slice(&rgb(ycbcr));
                     }
                 }
             }
@@ -881,27 +839,6 @@ impl BlockDecoder<'_> {
         Ok(true)
     }
 
-    #[inline(always)]
-    fn mul_q14(v: i32, c: i32) -> i32 {
-        ((i64::from(v) * i64::from(c)) >> 14) as i32
-    }
-
-    #[inline(always)]
-    fn q7_to_short(v: i32) -> i16 {
-        // Match `0x80 + ((f as i32) >> 3)`: truncate Q7 toward zero, then >> 3.
-        let truncated = if v < 0 { (v + 127) >> 7 } else { v >> 7 };
-        let a = 0x80 + (truncated >> 3);
-        if a <= 0 {
-            0
-        } else if a <= 0xff {
-            a as i16
-        } else if a < 0x180 {
-            0xff
-        } else {
-            0
-        }
-    }
-
     fn decode_dct(
         &self,
         channel: usize,
@@ -909,53 +846,62 @@ impl BlockDecoder<'_> {
         src: usize,
         output: &mut [[i16; 3]; 64],
     ) -> Result<()> {
-        if src + 63 >= data.len() {
+        let Some(coefficients) = data.get(src..).and_then(|data| data.first_chunk::<64>()) else {
             return Ok(());
-        }
-        // Q14 butterfly constants matching AAN f32 IDCT:
-        const C_1_414: i32 = 23_170; // round(1.414213562 * 16384)
-        const C_1_848: i32 = 30_274; // round(1.847759065 * 16384)
-        const C_1_082: i32 = 17_734; // round(1.082392200 * 16384)
-        const C_2_613: i32 = 42_813; // round(2.613125930 * 16384)
-
-        let block = &data[src..src + 64];
+        };
         let d = if channel > 0 { 1 } else { 0 };
-        let quant = &self.dct_q7[d];
-        if block[1..64].iter().all(|&coefficient| coefficient == 0) {
-            let value = Self::q7_to_short(i32::from(block[0]) * quant[0]);
-            for sample in output {
-                sample[channel] = value;
+        if coefficients[1..]
+            .iter()
+            .all(|&coefficient| coefficient == 0)
+        {
+            let sample = Self::float_to_short(f32::from(coefficients[0]) * self.dct[d][0]);
+            for pixel in output {
+                pixel[channel] = sample;
             }
             return Ok(());
         }
-        let mut tmp = [[0i32; 8]; 8];
-        for i in 0..8usize {
-            let c1 = block[8 + i];
-            let c2 = block[16 + i];
-            let c3 = block[24 + i];
-            let c4 = block[32 + i];
-            let c5 = block[40 + i];
-            let c6 = block[48 + i];
-            let c7 = block[56 + i];
-            if (c1 | c2 | c3 | c4 | c5 | c6 | c7) == 0 {
-                let t = i32::from(block[i]) * quant[i];
+        #[cfg(target_os = "vita")]
+        vita_idct::decode(coefficients, &self.dct[d], channel, output);
+        #[cfg(not(target_os = "vita"))]
+        Self::decode_dct_scalar(coefficients, &self.dct[d], channel, output);
+        Ok(())
+    }
+
+    #[cfg(any(not(target_os = "vita"), test))]
+    fn decode_dct_scalar(
+        data: &[i16; 64],
+        quant: &[f32; 64],
+        channel: usize,
+        output: &mut [[i16; 3]; 64],
+    ) {
+        let mut tmp = [[0f32; 8]; 8];
+        for i in 0..8 {
+            if data[8 + i] == 0
+                && data[16 + i] == 0
+                && data[24 + i] == 0
+                && data[32 + i] == 0
+                && data[40 + i] == 0
+                && data[48 + i] == 0
+                && data[56 + i] == 0
+            {
+                let t = data[i] as f32 * quant[i];
                 for row in &mut tmp {
                     row[i] = t;
                 }
                 continue;
             }
-            let v1 = i32::from(block[i]) * quant[i];
-            let v2 = i32::from(c1) * quant[8 + i];
-            let v3 = i32::from(c2) * quant[16 + i];
-            let v4 = i32::from(c3) * quant[24 + i];
-            let v5 = i32::from(c4) * quant[32 + i];
-            let v6 = i32::from(c5) * quant[40 + i];
-            let v7 = i32::from(c6) * quant[48 + i];
-            let v8 = i32::from(c7) * quant[56 + i];
+            let v1 = data[i] as f32 * quant[i];
+            let v2 = data[8 + i] as f32 * quant[8 + i];
+            let v3 = data[16 + i] as f32 * quant[16 + i];
+            let v4 = data[24 + i] as f32 * quant[24 + i];
+            let v5 = data[32 + i] as f32 * quant[32 + i];
+            let v6 = data[40 + i] as f32 * quant[40 + i];
+            let v7 = data[48 + i] as f32 * quant[48 + i];
+            let v8 = data[56 + i] as f32 * quant[56 + i];
             let v10 = v1 + v5;
             let v11 = v1 - v5;
             let v12 = v3 + v7;
-            let v13 = Self::mul_q14(v3 - v7, C_1_414) - v12;
+            let v13 = (v3 - v7) * 1.414213562f32 - v12;
             let v1 = v10 + v12;
             let v7 = v10 - v12;
             let v3 = v11 + v13;
@@ -965,10 +911,10 @@ impl BlockDecoder<'_> {
             let v16 = v6 + v4;
             let v17 = v6 - v4;
             let v8 = v14 + v16;
-            let v11 = Self::mul_q14(v14 - v16, C_1_414);
-            let v9 = Self::mul_q14(v17 + v15, C_1_848);
-            let v10 = Self::mul_q14(v15, C_1_082) - v9;
-            let v13 = -Self::mul_q14(v17, C_2_613) + v9;
+            let v11 = (v14 - v16) * 1.414213562f32;
+            let v9 = (v17 + v15) * 1.847759065f32;
+            let v10 = 1.082392200f32 * v15 - v9;
+            let v13 = -2.613125930f32 * v17 + v9;
             let v6 = v13 - v8;
             let v4 = v11 - v6;
             let v2 = v10 + v4;
@@ -982,12 +928,12 @@ impl BlockDecoder<'_> {
             tmp[7][i] = v1 - v8;
         }
 
-        let mut dst = 0usize;
+        let mut dst = 0;
         for row in &tmp {
-            if (row[1] | row[2] | row[3] | row[4] | row[5] | row[6] | row[7]) == 0 {
-                let dc = Self::q7_to_short(row[0]);
-                for k in 0..8 {
-                    output[dst + k][channel] = dc;
+            if row[1..].iter().all(|&coefficient| coefficient == 0.0) {
+                let sample = Self::float_to_short(row[0]);
+                for pixel in &mut output[dst..dst + 8] {
+                    pixel[channel] = sample;
                 }
                 dst += 8;
                 continue;
@@ -1000,30 +946,52 @@ impl BlockDecoder<'_> {
             let v15 = row[1] - row[7];
             let v16 = row[5] + row[3];
             let v17 = row[5] - row[3];
-            let v13 = Self::mul_q14(v13, C_1_414) - v12;
+            let v13 = 1.414213562f32 * v13 - v12;
             let v1 = v10 + v12;
             let v7 = v10 - v12;
             let v3 = v11 + v13;
             let v5 = v11 - v13;
             let v8 = v14 + v16;
-            let v11 = Self::mul_q14(v14 - v16, C_1_414);
-            let v9 = Self::mul_q14(v17 + v15, C_1_848);
-            let v10 = v9 - Self::mul_q14(v15, C_1_082);
-            let v13 = v9 - Self::mul_q14(v17, C_2_613);
+            let v11 = (v14 - v16) * 1.414213562f32;
+            let v9 = (v17 + v15) * 1.847759065f32;
+            let v10 = v9 - v15 * 1.082392200f32;
+            let v13 = v9 - v17 * 2.613125930f32;
             let v6 = v13 - v8;
             let v4 = v11 - v6;
             let v2 = v10 - v4;
-            output[dst][channel] = Self::q7_to_short(v1 + v8);
-            output[dst + 1][channel] = Self::q7_to_short(v3 + v6);
-            output[dst + 2][channel] = Self::q7_to_short(v5 + v4);
-            output[dst + 3][channel] = Self::q7_to_short(v7 + v2);
-            output[dst + 4][channel] = Self::q7_to_short(v7 - v2);
-            output[dst + 5][channel] = Self::q7_to_short(v5 - v4);
-            output[dst + 6][channel] = Self::q7_to_short(v3 - v6);
-            output[dst + 7][channel] = Self::q7_to_short(v1 - v8);
+            output[dst][channel] = Self::float_to_short(v1 + v8);
+            output[dst + 1][channel] = Self::float_to_short(v3 + v6);
+            output[dst + 2][channel] = Self::float_to_short(v5 + v4);
+            output[dst + 3][channel] = Self::float_to_short(v7 + v2);
+            output[dst + 4][channel] = Self::float_to_short(v7 - v2);
+            output[dst + 5][channel] = Self::float_to_short(v5 - v4);
+            output[dst + 6][channel] = Self::float_to_short(v3 - v6);
+            output[dst + 7][channel] = Self::float_to_short(v1 - v8);
             dst += 8;
         }
-        Ok(())
+    }
+
+    fn float_to_short(f: f32) -> i16 {
+        let a = 0x80 + ((f as i32) >> 3);
+        if a <= 0 {
+            0
+        } else if a <= 0xff {
+            a as i16
+        } else if a < 0x180 {
+            0xff
+        } else {
+            0
+        }
+    }
+
+    fn float_to_byte(f: f32) -> u8 {
+        if f >= 255.0 {
+            0xff
+        } else if f <= 0.0 {
+            0
+        } else {
+            f as u8
+        }
     }
 }
 
@@ -1461,6 +1429,31 @@ const BLOCK_FILL_ORDER: [u8; 64] = [
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "vita")]
+    #[test]
+    fn vita_idct_matches_scalar_at_sample_boundaries() {
+        let quant = [1.0; 64];
+        for (dc, sample) in [
+            (-1024, 0),
+            (-1017, 0),
+            (-1016, 1),
+            (0, 128),
+            (1015, 254),
+            (1016, 255),
+            (2047, 255),
+            (2048, 0),
+        ] {
+            let mut coefficients = [0; 64];
+            coefficients[0] = dc;
+            let mut scalar = [[-1; 3]; 64];
+            let mut neon = scalar;
+            BlockDecoder::decode_dct_scalar(&coefficients, &quant, 1, &mut scalar);
+            vita_idct::decode(&coefficients, &quant, 1, &mut neon);
+            assert_eq!(scalar, [[-1, sample, -1]; 64], "DC {dc}");
+            assert_eq!(neon, scalar, "DC {dc}");
+        }
+    }
+
     /// MSB-first bit writer, the inverse of `MsbBitStream`.
     #[derive(Default)]
     struct Bits {
@@ -1530,19 +1523,13 @@ mod tests {
         strip.extend(&bits.bytes);
 
         let decode = |strip: &[u8]| {
-            let mut dct_q7 = [[0i32; 64]; 2];
-            for d in 0..2 {
-                for i in 0..64 {
-                    dct_q7[d][i] = (f64::from(DCT_TABLE[i]) * 128.0).round() as i32;
-                }
-            }
             let decoder = BlockDecoder {
                 input: strip,
                 bpp: 24,
                 width: 8,
                 tree1: HuffmanTree::new(&dc_weights, true),
                 tree2: HuffmanTree::new(&ac_weights, true),
-                dct_q7,
+                dct: [DCT_TABLE; 2],
             };
             let mut rgba = vec![0u8; 8 * 8 * 4];
             decoder
