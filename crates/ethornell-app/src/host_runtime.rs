@@ -94,9 +94,6 @@ pub struct HostConfig {
     pub font_data: Option<Vec<u8>>,
     pub font_face_index: u32,
     pub gbk: bool,
-    /// Optional display text encoding (`Auto`, `ShiftJis`, `Gbk`, `Utf8`).
-    /// When `Some`, takes precedence over `gbk`.
-    pub text_encoding: Option<crate::TextEncoding>,
     pub backend: u32,
     pub strict: bool,
     pub trace: bool,
@@ -239,12 +236,11 @@ impl HostRuntime {
         policy.validate_resource_tree().map_err(|e| {
             EthornellError::Other(format!("host_policy:301:{}", e.raw_os_error().unwrap_or(0)))
         })?;
-        let manager = policy.open_manager()?.for_native_bootstrap(None)?;
-        let encoding = match config.text_encoding {
-            Some(choice) => choice.resolve(&manager),
-            None if config.gbk => encoding_rs::GBK,
-            None => encoding_rs::SHIFT_JIS,
-        };
+        let mut encoding = GameEncodings::from_file(policy.read_loose("bgi-resource/config.toml"))?;
+        if config.gbk && encoding.nls.is_none() {
+            encoding.nls = Some(TextEncoding::Gbk);
+        }
+        let manager = policy.open_manager_with_encoding(encoding.system())?.for_native_bootstrap(None)?;
         let font = match (config.font_data, config.font_path.as_deref()) {
             (Some(bytes), _) => {
                 ethornell_render::FontProvider::load_bytes(bytes, config.font_face_index)?
@@ -253,7 +249,7 @@ impl HostRuntime {
                 ethornell_render::FontProvider::load_file(path, config.font_face_index)?
             }
             (None, None) => {
-                let required = if encoding != encoding_rs::SHIFT_JIS {
+                let required = if encoding.use_cjk_font() {
                     "A日本語中文简体繁體"
                 } else {
                     "A日本語中文"
@@ -961,7 +957,7 @@ impl RuntimeEngine {
         root: PathBuf,
         trace: bool,
         strict: bool,
-        encoding: &'static encoding_rs::Encoding,
+        encoding: GameEncodings,
     ) -> Result<Self> {
         let profile = confirmed_native_profile(&manager, bytes)?;
         let program = ethornell_script::parse_bp_program_profile(Some(script.into()),bytes,profile.abi);
@@ -972,7 +968,7 @@ impl RuntimeEngine {
         );
         vm.set_native_abi_profile(profile.abi);
         vm.set_modern_pointer_tags(profile.modern_pointer_tags);
-        vm.set_graph_text_encoding(encoding);
+        encoding.configure_vm(&mut vm);
         vm.start(&program);
         Ok(Self {
             vm,
@@ -991,6 +987,7 @@ impl RuntimeEngine {
                 collect_diagnostics: true,
             },
             last_report: None,
+            encoding,
         })
     }
 }
@@ -1009,7 +1006,7 @@ mod tests {
     fn normal_root_completion_respects_children_yields_and_restarts() {
         let create = |bytes: &[u8]| RuntimeEngine::new_explicit(
             "root", bytes, ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap(),
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")), false, false, encoding_rs::SHIFT_JIS,
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")), false, false, GameEncodings::default(),
         ).unwrap();
         let advance = |runtime: &mut RuntimeEngine| {
             runtime.last_report = Some(runtime.vm.run_loaded(&mut runtime.api, &runtime.options));
@@ -1156,7 +1153,6 @@ mod tests {
                 font_data: None,
                 font_face_index: 0,
                 gbk: false,
-                text_encoding: None,
                 backend: 0,
                 strict: false,
                 trace: false,
@@ -1255,7 +1251,6 @@ mod tests {
                 font_data: None,
                 font_face_index: 0,
                 gbk: true,
-                text_encoding: None,
                 backend: 0,
                 strict: false,
                 trace: false,
@@ -1472,8 +1467,7 @@ mod tests {
     fn minimal_host_with(
         label: &str,
         gbk: bool,
-        text_encoding: Option<crate::TextEncoding>,
-        extra_archive: Option<(&str, &str, &[u8])>,
+        game_config: Option<&str>,
     ) -> (PathBuf, HostRuntime) {
         static N: AtomicU64 = AtomicU64::new(1);
         let root = std::env::temp_dir().join(format!(
@@ -1495,15 +1489,16 @@ mod tests {
         arc.extend_from_slice(&[0; 24]);
         arc.push(0x17);
         std::fs::write(resource.join("system.arc"), arc).unwrap();
-        if let Some((archive_name, entry_name, payload)) = extra_archive {
-            let mut pack = b"PackFile    ".to_vec();
-            pack.extend_from_slice(&1u32.to_le_bytes());
+        if let Some(game_config) = game_config {
+            std::fs::write(resource.join("config.toml"), game_config).unwrap();
+            let mut archive = b"PackFile    ".to_vec();
+            archive.extend_from_slice(&1u32.to_le_bytes());
             let mut record = [0u8; 32];
-            record[..entry_name.len()].copy_from_slice(entry_name.as_bytes());
-            record[20..24].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-            pack.extend_from_slice(&record);
-            pack.extend_from_slice(payload);
-            std::fs::write(resource.join(archive_name), pack).unwrap();
+            record[..4].copy_from_slice(&[0xd6, 0xd0, 0xce, 0xc4]);
+            record[20..24].copy_from_slice(&1u32.to_le_bytes());
+            archive.extend_from_slice(&record);
+            archive.push(b'x');
+            std::fs::write(resource.join("data01000.arc"), archive).unwrap();
         }
         let runtime = HostRuntime::create(HostConfig {
             resource_root: resource,
@@ -1512,7 +1507,6 @@ mod tests {
             font_data: None,
             font_face_index: 0,
             gbk,
-            text_encoding,
             backend: 0,
             strict: false,
             trace: false,
@@ -1523,71 +1517,34 @@ mod tests {
     }
     #[cfg(unix)]
     fn minimal_host(label: &str) -> (PathBuf, HostRuntime) {
-        minimal_host_with(label, true, None, None)
+        minimal_host_with(label, false, None)
     }
+
     #[test]
     #[cfg(unix)]
-    fn host_config_text_encoding_supports_explicit_and_auto() {
-        let mut bcs = b"BurikoCompiledScriptVer1.00\0".to_vec();
-        bcs.extend_from_slice(&12u32.to_le_bytes());
-        bcs.extend_from_slice(&0u32.to_le_bytes());
-        bcs.extend_from_slice(&0u32.to_le_bytes());
-        for word in [3u32, 16, 0x140, 0x1b] {
-            bcs.extend_from_slice(&word.to_le_bytes());
-        }
-        bcs.extend_from_slice("向日葵在陽光下綻放。".as_bytes());
-        bcs.push(0);
-
-        let (root_auto, host_auto) = minimal_host_with(
-            "encoding-auto-utf8",
-            false,
-            Some(crate::TextEncoding::Auto),
-            Some(("data01000.arc", "scene01", &bcs)),
-        );
-        assert_eq!(host_auto.runtime.vm.graph_text_encoding(), encoding_rs::UTF_8);
-        drop(host_auto);
-        std::fs::remove_dir_all(root_auto).unwrap();
-
-        let (root_explicit, mut host_explicit) = minimal_host_with(
-            "encoding-explicit-utf8",
-            false,
-            Some(crate::TextEncoding::Utf8),
-            None,
-        );
-        assert_eq!(host_explicit.runtime.vm.graph_text_encoding(), encoding_rs::UTF_8);
-        host_explicit.runtime.api.native_system.bootstrap_request = Some((
-            None,
-            "system.arc".into(),
-            "ipl._bp".into(),
-        ));
-        let restarted = host_explicit.runtime.take_restart().unwrap();
-        assert_eq!(restarted.vm.graph_text_encoding(), encoding_rs::UTF_8);
-        drop(restarted);
-        drop(host_explicit);
-        std::fs::remove_dir_all(root_explicit).unwrap();
-
-        let (root_override, host_override) = minimal_host_with(
-            "encoding-overrides-gbk",
+    fn host_loads_game_code_pages_and_preserves_them_on_restart() {
+        let (root, mut host) = minimal_host_with(
+            "game-encoding-restart",
             true,
-            Some(crate::TextEncoding::ShiftJis),
-            None,
+            Some("[game]\nsystem_nls = \"gbk\"\nnls = \"utf8\""),
         );
-        assert_eq!(host_override.runtime.vm.graph_text_encoding(), encoding_rs::SHIFT_JIS);
-        drop(host_override);
-        std::fs::remove_dir_all(root_override).unwrap();
-    }
-    #[test]
-    #[cfg(unix)]
-    fn bootstrap_restart_preserves_session_text_encoding() {
-        let (root, mut host) = minimal_host("encoding-restart");
-        assert_eq!(host.runtime.vm.graph_text_encoding(), encoding_rs::GBK);
+        assert_eq!(host.runtime.vm.system_encoding(), encoding_rs::GBK);
+        assert_eq!(host.runtime.vm.scenario_encoding(), encoding_rs::UTF_8);
+        assert_eq!(
+            host.runtime.api.manager.read_decoded_from_archive(
+                "data01000.arc",
+                "\u{4e2d}\u{6587}",
+            ).unwrap(),
+            b"x",
+        );
         host.runtime.api.native_system.bootstrap_request = Some((
             None,
             "system.arc".into(),
             "ipl._bp".into(),
         ));
         let restarted = host.runtime.take_restart().unwrap();
-        assert_eq!(restarted.vm.graph_text_encoding(), encoding_rs::GBK);
+        assert_eq!(restarted.vm.system_encoding(), encoding_rs::GBK);
+        assert_eq!(restarted.vm.scenario_encoding(), encoding_rs::UTF_8);
         drop(restarted);
         drop(host);
         std::fs::remove_dir_all(root).unwrap();

@@ -42,7 +42,7 @@ impl NetworkRoot {
         }Ok(())
     }
     pub fn validate(&self)->io::Result<()> {self.walk("",0,&mut 0,true,&mut |_,_|Ok(()))}
-    pub fn manager(&self,root:&Path)->ethornell_core::Result<ethornell_archive::ResourceManager> {
+    pub fn manager(&self,root:&Path,encoding:&'static encoding_rs::Encoding)->ethornell_core::Result<ethornell_archive::ResourceManager> {
         let mut files:Vec<(PathBuf,Box<dyn ArchiveSource>)>=Vec::new();
         self.walk("",0,&mut 0,true,&mut |path,meta| {
             if meta.directory{return Ok(());}
@@ -54,7 +54,7 @@ impl NetworkRoot {
             files.push((root.join(path),Box::new(Source(source))));Ok(())
         })?;
         files.sort_by(|a,b|a.0.cmp(&b.0));
-        ethornell_archive::ResourceManager::from_authorized_sources_with_limits(root.to_owned(),files,ethornell_archive::ResourceBudget::android())
+        ethornell_archive::ResourceManager::from_authorized_sources_with_encoding(root.to_owned(),files,ethornell_archive::ResourceBudget::android(),encoding)
     }
     pub fn enumerate(&self,pattern:&str,recursive:bool,max:usize,dirs:bool)->io::Result<Vec<String>> {
         let path=relative(pattern).ok_or_else(||io::Error::from(io::ErrorKind::PermissionDenied))?;

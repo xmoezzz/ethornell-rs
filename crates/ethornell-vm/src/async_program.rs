@@ -89,6 +89,7 @@ impl Vm {
         vm.native_abi_profile = self.native_abi_profile;
         vm.modern_pointer_tags = self.modern_pointer_tags;
         vm.graph_text_encoding = self.graph_text_encoding;
+        vm.game_encodings = self.game_encodings;
         vm.system80_shared = Arc::clone(&self.system80_shared);
         vm.system81_shared = Arc::clone(&self.system81_shared);
         vm.heap_ptr = self.heap_ptr;
@@ -651,19 +652,25 @@ fn hand_over_memory(source: &mut Vm, destination: &mut Vm) {
     destination.memory = live;
     destination.local_window_scratch = scratch;
 
+    exchange_memory_shadows(&mut source.mem_values, &mut destination.mem_values);
+    exchange_memory_shadows(&mut source.bcs_strings, &mut destination.bcs_strings);
+}
+
+fn exchange_memory_shadows<T>(
+    source: &mut std::collections::BTreeMap<u32, T>,
+    destination: &mut std::collections::BTreeMap<u32, T>,
+) {
     let local_keys = LOCAL_MEMORY_BASE..HEAP_MEMORY_BASE as u32;
     let source_locals = source
-        .mem_values
         .extract_if(local_keys.clone(), |_, _| true)
         .collect::<Vec<_>>();
     let destination_locals = destination
-        .mem_values
         .extract_if(local_keys, |_, _| true)
         .collect::<Vec<_>>();
-    std::mem::swap(&mut source.mem_values, &mut destination.mem_values);
-    destination.mem_values.extend(destination_locals);
-    source.mem_values.clear();
-    source.mem_values.extend(source_locals);
+    std::mem::swap(source, destination);
+    destination.extend(destination_locals);
+    source.clear();
+    source.extend(source_locals);
 }
 
 /// A thread's own local region, out of its parked copy or its buffer (a new

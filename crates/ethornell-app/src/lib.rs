@@ -97,6 +97,7 @@ mod scene;
 mod snapshot;
 mod text_encoding;
 pub use text_encoding::TextEncoding;
+use text_encoding::GameEncodings;
 mod surface_controls;
 mod target_checks;
 mod text;
@@ -367,7 +368,7 @@ const CONFIRMED_TITLE_FNV: u64 = 0xc6bdd0d97d4f4893;
 const CONFIRMED_TITLE_LEN: usize = 26272;
 
 pub struct AppConfig {
-    /// None uses ETHORNELL_TEXT_ENCODING, then Auto. An explicit choice wins.
+    /// Overrides the BCS code page from the environment or game configuration.
     pub text_encoding: Option<TextEncoding>,
     pub game_root: GameRoot,
     pub trace: bool,
@@ -411,7 +412,9 @@ pub fn run(config: AppConfig) -> Result<()> {
             "game resource scan complete"
         );
     }
-    let manager = ResourceManager::open_game(config.game_root.path())?;
+    let encoding = GameEncodings::read(config.game_root.path())?
+        .with_desktop_override(config.text_encoding)?;
+    let manager = encoding.open_game(config.game_root.path())?;
     let manager = if config.script.is_none() { manager.for_native_bootstrap(None)? } else { manager };
     tracing::info!(
         archives = manager.archives().archives.len(),
@@ -419,14 +422,7 @@ pub fn run(config: AppConfig) -> Result<()> {
         "archive-backed resource manager ready"
     );
 
-    let encoding = match config.text_encoding {
-        Some(choice) => choice.resolve(&manager),
-        None => text_encoding::select(
-            &manager,
-            std::env::var("ETHORNELL_TEXT_ENCODING").ok().as_deref(),
-        ),
-    };
-    let font = snapshot::load_game_font(config.game_root.path(), encoding == encoding_rs::GBK)?;
+    let font = snapshot::load_game_font(config.game_root.path(), encoding.use_cjk_font())?;
     let _font_session = snapshot::enter_font_session(&font);
     let bgm = load_runtime_bgm(&manager);
     let native_root = game_root_path(&manager);
@@ -9875,6 +9871,7 @@ struct RuntimeEngine {
     api: RuntimeTraceApi,
     options: ethornell_vm::VmRunOptions,
     last_report: Option<ethornell_vm::VmRunReport>,
+    encoding: GameEncodings,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -9926,7 +9923,7 @@ impl RuntimeEngine {
         trace: bool,
         fail_on_stub: bool,
         native_dialog_presentation: bool,
-        encoding: &'static encoding_rs::Encoding,
+        encoding: GameEncodings,
     ) -> Result<Self> {
         let profile = confirmed_native_profile(&manager, bytes)?;
         let program = ethornell_script::parse_bp_program_profile(Some(script.to_string()), bytes,profile.abi);
@@ -9937,7 +9934,7 @@ impl RuntimeEngine {
         );
         vm.set_native_abi_profile(profile.abi);
         vm.set_modern_pointer_tags(profile.modern_pointer_tags);
-        vm.set_graph_text_encoding(encoding);
+        encoding.configure_vm(&mut vm);
         vm.start(&program);
         Ok(Self {
             vm,
@@ -9958,6 +9955,7 @@ impl RuntimeEngine {
                 collect_diagnostics: trace || fail_on_stub,
             },
             last_report: None,
+            encoding,
         })
     }
 
@@ -9978,7 +9976,7 @@ impl RuntimeEngine {
             }
             None => self.api.native_root.clone(),
         };
-        let manager = match ResourceManager::open_game(&native_root).and_then(|manager|
+        let manager = match self.encoding.open_game(&native_root).and_then(|manager|
             manager.for_native_bootstrap(self.api.manager.archive_language())) {
             Ok(manager) => manager,
             Err(err) => {
@@ -10001,7 +9999,7 @@ impl RuntimeEngine {
             self.options.trace,
             self.options.fail_on_stub,
             self.api.native_dialog_presentation,
-            self.vm.graph_text_encoding(),
+            self.encoding,
         ).map_err(|error| tracing::warn!(%error, "bootstrap native profile rejected")).ok()?;
         if self.api.host_realtime_clock {
             engine.use_host_clock();
@@ -10903,6 +10901,7 @@ mod input_tests {
             let mut vm = ethornell_vm::Vm::new();
             vm.start(&program);
             let mut runtime = super::RuntimeEngine {
+                encoding: Default::default(),
                 vm,
                 api,
                 options: ethornell_vm::VmRunOptions::default(),
@@ -10963,6 +10962,7 @@ mod input_tests {
         let mut vm = ethornell_vm::Vm::new();
         vm.start(&program);
         let mut runtime = super::RuntimeEngine {
+            encoding: Default::default(),
             vm,
             api,
             options: ethornell_vm::VmRunOptions::default(),
@@ -18467,6 +18467,7 @@ mod input_tests {
         let mut vm = ethornell_vm::Vm::new();
         vm.start(&program);
         let mut runtime = super::RuntimeEngine {
+            encoding: Default::default(),
             vm,
             api,
             options: ethornell_vm::VmRunOptions::default(),
@@ -30657,7 +30658,7 @@ fn infer_text_rect(ints: &[i32]) -> Option<(i32, i32, i32, i32)> {
 }
 
 pub fn view_resource_image(game_root: GameRoot, name: String) -> Result<()> {
-    let manager = ResourceManager::open_game(game_root.path())?;
+    let manager = GameEncodings::read(game_root.path())?.open_game(game_root.path())?;
     let bytes = manager.read_decoded(&name)?;
     let image = decode_image(&bytes)?;
     run_window(

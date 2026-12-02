@@ -440,9 +440,17 @@ impl FilePolicy {
         }
         Ok(dir)
     }
+    #[cfg(all(test, unix))]
     pub fn open_manager(&self) -> ethornell_core::Result<ethornell_archive::ResourceManager> {
+        self.open_manager_with_encoding(encoding_rs::SHIFT_JIS)
+    }
+
+    pub fn open_manager_with_encoding(
+        &self,
+        encoding: &'static encoding_rs::Encoding,
+    ) -> ethornell_core::Result<ethornell_archive::ResourceManager> {
         #[cfg(any(feature="nfs",feature="smb"))]
-        if let Some(net)=&self.network {return net.manager(&self.resource);}
+        if let Some(net)=&self.network {return net.manager(&self.resource, encoding);}
 
         use std::io::{Read, Seek, SeekFrom};
         let mut files = Vec::new();
@@ -476,10 +484,11 @@ impl FilePolicy {
             },
         )?;
         files.sort_by(|a, b| a.0.cmp(&b.0));
-        ethornell_archive::ResourceManager::from_authorized_files_with_limits(
+        ethornell_archive::ResourceManager::from_authorized_files_with_encoding(
             self.resource.clone(),
             files,
             ethornell_archive::ResourceBudget::android(),
+            encoding,
         )
     }
     pub fn new(resource: &Path, user: &Path) -> io::Result<Self> {
@@ -955,7 +964,10 @@ impl FilePolicy {
     pub fn read_resource(&self, _: &str, _: u64) -> io::Result<Vec<u8>> {
         Self::unavailable()
     }
-    pub fn open_manager(&self) -> ethornell_core::Result<ethornell_archive::ResourceManager> {
+    pub fn open_manager_with_encoding(
+        &self,
+        _encoding: &'static encoding_rs::Encoding,
+    ) -> ethornell_core::Result<ethornell_archive::ResourceManager> {
         Err(ethornell_core::EthornellError::Io(io::Error::new(
             io::ErrorKind::Unsupported,
             "restricted host IO unsupported",
