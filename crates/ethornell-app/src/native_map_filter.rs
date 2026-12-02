@@ -510,13 +510,12 @@ impl RuntimeTraceApi {
                         .graph_resources
                         .get(&bitmap)
                         .filter(|r| r.generation == generation)?;
-                    if resource.source_rect.is_none() {
-                        self.graph_images
-                            .get(&resource.key)
-                            .map(std::borrow::Cow::Borrowed)
-                    } else {
-                        self.graph_bitmap_image(bitmap).map(std::borrow::Cow::Owned)
+                    if resource.source_rect.is_none()
+                        && let Some(image) = self.graph_images.get(&resource.key)
+                    {
+                        return Some(std::borrow::Cow::Borrowed(image));
                     }
+                    self.graph_bitmap_image(bitmap).map(std::borrow::Cow::Owned)
                 });
                 let parameter = self
                     .graph_object_properties

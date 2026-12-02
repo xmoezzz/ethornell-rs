@@ -3,7 +3,9 @@ use crate::{
     graph::{RuntimeGraphDrawItem, RuntimeGraphLayer},
 };
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
-use ethornell_core::{EthornellError, Result, composite_native_rgba};
+use ethornell_core::{
+    EthornellError, NativeBlendPath, Result, classify_native_blend, composite_native_rgba,
+};
 use ethornell_image::{DecodedImage, write_rgba_png};
 use ethornell_render::FontProvider;
 use std::path::Path;
@@ -1895,6 +1897,8 @@ fn composite_affine_mode5(
     let span_f = (x1 - x0) as f32;
     let x0_px = x0 as f32 + 0.5 - top_left[0];
     let direct_opaque_copy = ignore_source_alpha && alpha_scale == 1.0 && blend_mode == 128;
+    let blend_zero_alpha = blend_mode == 128
+        || classify_native_blend(blend_mode) == NativeBlendPath::ConstantInterpolation;
     let fixed_src_ok = src.width <= 16384 && src.height <= 16384;
 
     let render_rows = |band_y0: usize, band_dst: &mut [[u8; 4]]| {
@@ -2006,7 +2010,7 @@ fn composite_affine_mode5(
                                 let w10 = fx * inv_fy;
                                 let w01 = inv_fx * fy;
                                 let w11 = fx * fy;
-                                let mut source = [
+                                let source = [
                                     ((u32::from(p00[0]) * w00
                                         + u32::from(p10[0]) * w10
                                         + u32::from(p01[0]) * w01
@@ -2032,10 +2036,7 @@ fn composite_affine_mode5(
                                             >> 8) as u8
                                     },
                                 ];
-                                if source[3] != 0 || blend_mode == 128 {
-                                    if ignore_source_alpha {
-                                        source[3] = 255;
-                                    }
+                                if source[3] != 0 || blend_zero_alpha {
                                     composite_native_rgba(
                                         dst_cell,
                                         source,
@@ -2062,7 +2063,7 @@ fn composite_affine_mode5(
                                 }
                                 if direct_opaque_copy {
                                     *dst_cell = source;
-                                } else if source[3] != 0 || blend_mode == 128 {
+                                } else if source[3] != 0 || blend_zero_alpha {
                                     composite_native_rgba(
                                         dst_cell,
                                         source,
@@ -2096,7 +2097,7 @@ fn composite_affine_mode5(
                         if ignore_source_alpha {
                             source[3] = 255;
                         }
-                        if source[3] != 0 || blend_mode == 128 {
+                        if source[3] != 0 || blend_zero_alpha {
                             composite_native_rgba(dst_cell, source, alpha_scale, blend_mode);
                         }
                     }
@@ -2305,6 +2306,8 @@ fn composite_nearest_with_format(
     }
     let inv_w = 1.0 / width;
     let inv_h = 1.0 / height;
+    let blend_zero_alpha = blend_mode == 128
+        || classify_native_blend(blend_mode) == NativeBlendPath::ConstantInterpolation;
     let max_sx = src.width.saturating_sub(1) as f32;
     let max_sy = src.height.saturating_sub(1) as f32;
     let src_wu = src.width as usize;
@@ -2323,7 +2326,7 @@ fn composite_nearest_with_format(
             if ignore_source_alpha {
                 sample[3] = 255;
             }
-            if sample[3] != 0 || blend_mode == 128 {
+            if sample[3] != 0 || blend_zero_alpha {
                 composite_native_rgba(&mut dst_row[dx as usize], sample, alpha_scale, blend_mode);
             }
         }
@@ -2615,6 +2618,49 @@ mod native_compositor_tests {
             None,
         );
         assert_eq!(destination.rgba, [60, 80, 90, 255]);
+    }
+
+    #[test]
+    fn constant_interpolation_uses_transparent_source_color() {
+        let source = pixel(200, 0, 0, 0);
+        let background = pixel(0, 0, 255, 255);
+        let expected = [100, 0, 127, 127];
+        let mut nearest = background.clone();
+        composite_nearest(
+            &mut nearest,
+            &source,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            0.5,
+            0xf0,
+            None,
+        );
+        assert_eq!(nearest.rgba, expected);
+
+        for linear_sampling in [false, true] {
+            let mut affine = background.clone();
+            composite_affine_mode5(
+                &mut affine,
+                &source,
+                [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]],
+                0.0,
+                0.0,
+                1.0,
+                1.0,
+                0.5,
+                0xf0,
+                None,
+                linear_sampling,
+                false,
+            );
+            assert_eq!(affine.rgba, expected, "linear_sampling={linear_sampling}");
+        }
     }
 
     #[test]
