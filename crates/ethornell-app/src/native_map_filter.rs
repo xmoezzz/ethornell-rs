@@ -505,22 +505,24 @@ impl RuntimeTraceApi {
             {
                 let state = self.native_filters[&object].clone();
                 let mut image = blank(item.src_width as u32, item.src_height as u32);
+                let parameter = self
+                    .graph_object_properties
+                    .get(&object)
+                    .map_or(0, |p| p.transparency_parameter());
                 let mask = state.mask.and_then(|(bitmap, generation)| {
                     let resource = self
                         .graph_resources
                         .get(&bitmap)
                         .filter(|r| r.generation == generation)?;
-                    if resource.source_rect.is_none()
-                        && let Some(image) = self.graph_images.get(&resource.key)
-                    {
-                        return Some(std::borrow::Cow::Borrowed(image));
+                    // A fading filter reuses the same mask across refreshes.
+                    if self.lazy_graph_images.contains_key(&resource.key) {
+                        let key = resource.key.clone();
+                        if !self.ensure_graph_image_materialized(&key) {
+                            return None;
+                        }
                     }
-                    self.graph_bitmap_image(bitmap).map(std::borrow::Cow::Owned)
+                    self.graph_bitmap_image_cow(bitmap)
                 });
-                let parameter = self
-                    .graph_object_properties
-                    .get(&object)
-                    .map_or(0, |p| p.transparency_parameter());
                 let frame_ref = owned_frame
                     .as_ref()
                     .unwrap_or_else(|| &cached_base.as_ref().unwrap().frame);
@@ -861,6 +863,86 @@ fn filter_pixel(pixel: &mut [u8], mode: i32, color: i32, p: i32, shift: i32, mas
 mod tests {
     use super::*;
     use ethornell_vm::{NativeCallFrame, NativeOpcode, Value};
+
+    #[test]
+    fn screen_filter_materializes_and_reuses_a_deferred_archive_mask() {
+        const MASK_KEY: &str = "ui.arc:mask";
+        let root =
+            std::env::temp_dir().join(format!("ethornell-lazy-filter-mask-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut mask = vec![0; 24];
+        mask[0..2].copy_from_slice(&4u16.to_le_bytes());
+        mask[2..4].copy_from_slice(&2u16.to_le_bytes());
+        mask[4..6].copy_from_slice(&8u16.to_le_bytes());
+        let mut archive = b"PackFile    ".to_vec();
+        archive.extend(1u32.to_le_bytes());
+        let mut record = [0; 0x20];
+        record[..4].copy_from_slice(b"mask");
+        record[0x14..0x18].copy_from_slice(&(mask.len() as u32).to_le_bytes());
+        archive.extend(record);
+        archive.extend(mask);
+        std::fs::write(root.join("ui.arc"), archive).unwrap();
+
+        let manager = ResourceManager::open_game(&root).unwrap();
+        let entry = manager.find_in_archive("ui.arc", "mask").unwrap();
+        let mut api = RuntimeTraceApi::new(manager);
+        api.screen_width = 4;
+        api.screen_height = 2;
+        api.store_graph_image(
+            "test:background".into(),
+            DecodedImage {
+                width: 4,
+                height: 2,
+                rgba: [80, 0, 0, 255].repeat(8),
+            },
+        );
+        api.install_native_map_filter_layer(10, "test:background".into(), 4, 2);
+        api.graph_layers.get_mut(&10).unwrap().z = 10;
+        assert!(api.load_graph_image_resource(101, "ui.arc", "mask"));
+        // Exercise Vita's deferred backing on the host too.
+        if api.graph_images.remove(MASK_KEY).is_some() {
+            api.lazy_graph_images.insert(
+                MASK_KEY.into(),
+                crate::LazyGraphImage::Archive {
+                    entry,
+                    width: 4,
+                    height: 2,
+                },
+            );
+        }
+        let revision = api.graph_image_revision(MASK_KEY);
+        let filter = GraphApi::call_graph(
+            &mut api,
+            &mut NativeCallFrame::new(
+                NativeOpcode { group: 0x90, id: 0x60 },
+                Vec::new(),
+            ),
+        )
+        .unwrap()
+        .as_i32();
+        let filter_key = format!("runtime:filter:{filter}");
+        api.configure_native_filter(0x66, &[filter, 3, 0x0000ff, 101, 0, 256, 32])
+            .unwrap();
+        assert_eq!(api.graph_images[&filter_key].rgba, [0, 0, 255, 255].repeat(8));
+        assert!(api.graph_images.contains_key(MASK_KEY));
+        assert!(!api.lazy_graph_images.contains_key(MASK_KEY));
+        assert_eq!(api.graph_image_revision(MASK_KEY), revision);
+
+        api.graph_object_properties
+            .get_mut(&filter)
+            .unwrap()
+            .set_alpha_parameter(64);
+        api.refresh_native_filters();
+        assert_eq!(
+            api.graph_images[&filter_key].rgba,
+            [40, 0, 127, 255].repeat(8)
+        );
+        assert_eq!(api.graph_image_revision(MASK_KEY), revision);
+        drop(api);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn map_scroll_cache_invalidation_and_filter_chain_execute_pixels() {
         let manager = ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
