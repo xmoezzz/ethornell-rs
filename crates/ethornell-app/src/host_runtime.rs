@@ -259,7 +259,7 @@ impl HostRuntime {
             encoding.nls = Some(TextEncoding::Gbk);
         }
         #[cfg(target_os = "ios")]
-        let font_fallback = FontFallback::ios(encoding.scenario() == encoding_rs::GBK, config.strict);
+        let font_fallback = FontFallback::ios(encoding.use_cjk_font(), config.strict);
         #[cfg(not(target_os = "ios"))]
         let font_fallback = FontFallback::default();
         let manager = policy.open_manager_with_encoding(encoding.system())?.for_native_bootstrap(None)?;
@@ -282,7 +282,7 @@ impl HostRuntime {
                 match game_font {
                     Some(font) => font,
                     #[cfg(target_os = "ios")]
-                    None => FontFallback::ios_primary(encoding.scenario() == encoding_rs::GBK)?,
+                    None => FontFallback::ios_primary(encoding.use_cjk_font())?,
                     #[cfg(not(target_os = "ios"))]
                     None => ethornell_render::FontProvider::load_system_for_text_preferring(
                         &[crate::native_user::STOCK_FONT_FACES[0]],

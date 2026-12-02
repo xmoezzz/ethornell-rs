@@ -90,6 +90,7 @@ impl Vm {
         vm.modern_pointer_tags = self.modern_pointer_tags;
         vm.graph_text_encoding = self.graph_text_encoding;
         vm.game_encodings = self.game_encodings;
+        vm.script_encodings = self.script_encodings.clone();
         vm.system80_shared = Arc::clone(&self.system80_shared);
         vm.system81_shared = Arc::clone(&self.system81_shared);
         vm.heap_ptr = self.heap_ptr;

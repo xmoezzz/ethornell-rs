@@ -2,7 +2,7 @@
 
 use encoding_rs::{Encoding, GBK, SHIFT_JIS, UTF_8};
 use ethornell_core::{EthornellError, Result};
-use std::{io, path::Path};
+use std::{collections::BTreeMap, io, path::Path};
 
 const CONFIG_FILE: &str = "config.toml";
 
@@ -39,10 +39,11 @@ impl TextEncoding {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct GameEncodings {
     pub system_nls: TextEncoding,
     pub nls: Option<TextEncoding>,
+    script_nls: BTreeMap<String, TextEncoding>,
 }
 
 impl GameEncodings {
@@ -68,19 +69,37 @@ impl GameEncodings {
         let game = game
             .as_table_like()
             .ok_or_else(|| invalid("game must be a table".into()))?;
-        let read_encoding = |key: &str| -> Result<Option<TextEncoding>> {
+        let parse_encoding = |key: &str, item: &toml_edit::Item| -> Result<TextEncoding> {
+            item.as_str()
+                .ok_or_else(|| invalid(format!("game.{key} must be a string")))?
+                .parse()
+                .map_err(|error| invalid(format!("game.{key}: {error}")))
+        };
+        let read_encoding = |key: &str| {
             game.get(key)
-                .map(|item| {
-                    item.as_str()
-                        .ok_or_else(|| invalid(format!("game.{key} must be a string")))?
-                        .parse()
-                        .map_err(|error| invalid(format!("game.{key}: {error}")))
-                })
+                .map(|item| parse_encoding(key, item))
                 .transpose()
         };
+        let mut script_nls = BTreeMap::new();
+        if let Some(scripts) = game.get("script_nls") {
+            let scripts = scripts
+                .as_table_like()
+                .ok_or_else(|| invalid("game.script_nls must be a table".into()))?;
+            for (name, item) in scripts.iter() {
+                let key = name.to_ascii_lowercase();
+                if key.is_empty() || key.contains(['/', '\\']) {
+                    return Err(invalid(format!("invalid BCS resource name {name:?}")));
+                }
+                let encoding = parse_encoding(&format!("script_nls.{name}"), item)?;
+                if script_nls.insert(key, encoding).is_some() {
+                    return Err(invalid(format!("duplicate BCS resource name {name:?}")));
+                }
+            }
+        }
         Ok(Self {
             system_nls: read_encoding("system_nls")?.unwrap_or_default(),
             nls: read_encoding("nls")?,
+            script_nls,
         })
     }
 
@@ -98,15 +117,15 @@ impl GameEncodings {
         Ok(self)
     }
 
-    pub(crate) fn system(self) -> &'static Encoding {
+    pub(crate) fn system(&self) -> &'static Encoding {
         self.system_nls.resolve()
     }
 
-    pub(crate) fn scenario(self) -> &'static Encoding {
+    pub(crate) fn scenario(&self) -> &'static Encoding {
         self.nls.unwrap_or(self.system_nls).resolve()
     }
 
-    pub(crate) fn open_game(self, root: &Path) -> Result<ethornell_archive::ResourceManager> {
+    pub(crate) fn open_game(&self, root: &Path) -> Result<ethornell_archive::ResourceManager> {
         ethornell_archive::ResourceManager::open_game_with_encoding(
             root,
             ethornell_archive::ResourceBudget::default(),
@@ -114,12 +133,19 @@ impl GameEncodings {
         )
     }
 
-    pub(crate) fn use_cjk_font(self) -> bool {
+    pub(crate) fn use_cjk_font(&self) -> bool {
         self.system() != SHIFT_JIS || self.scenario() != SHIFT_JIS
+            || self.script_nls.values().any(|encoding| *encoding != TextEncoding::ShiftJis)
     }
 
-    pub(crate) fn configure_vm(self, vm: &mut ethornell_vm::Vm) {
+    pub(crate) fn configure_vm(&self, vm: &mut ethornell_vm::Vm) {
         vm.set_game_encodings(self.system(), self.scenario());
+        vm.set_script_encodings(
+            self.script_nls
+                .iter()
+                .map(|(name, encoding)| (name.clone(), encoding.resolve()))
+                .collect(),
+        );
     }
 }
 
@@ -142,5 +168,10 @@ mod tests {
         assert_eq!(separate.scenario(), UTF_8);
         assert!(read("nls = \"auto\"").is_err());
         assert!(read("system_nls = 932").is_err());
+        let mixed = read("[game.script_nls]\n\"Side.BCS\" = \"gbk\"").unwrap();
+        assert_eq!(mixed.scenario(), SHIFT_JIS);
+        assert_eq!(mixed.script_nls["side.bcs"], TextEncoding::Gbk);
+        assert!(mixed.use_cjk_font());
+        assert!(read("[game.script_nls]\nSide = \"gbk\"\nside = \"sjis\"").is_err());
     }
 }

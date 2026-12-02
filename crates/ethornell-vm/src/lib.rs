@@ -2454,6 +2454,7 @@ pub struct Vm {
     pass_yields: usize,
     graph_text_encoding: Option<&'static encoding_rs::Encoding>,
     game_encodings: Option<(&'static encoding_rs::Encoding, &'static encoding_rs::Encoding)>,
+    script_encodings: Arc<BTreeMap<String, &'static encoding_rs::Encoding>>,
     /// Code pages of BCS strings and derived buffers, including their NUL terminators.
     guest_strings: BTreeMap<u32, (u32, &'static encoding_rs::Encoding)>,
     pub stack: Vec<Value>,
@@ -2828,6 +2829,24 @@ impl Vm {
     pub fn scenario_encoding(&self) -> &'static encoding_rs::Encoding {
         self.game_encodings
             .map_or(self.system_encoding(), |(_, scenario)| scenario)
+    }
+
+    /// Set BCS code pages by lowercase resource name.
+    pub fn set_script_encodings(
+        &mut self,
+        encodings: BTreeMap<String, &'static encoding_rs::Encoding>,
+    ) {
+        self.share_script_encodings(Arc::new(encodings));
+    }
+
+    fn share_script_encodings(
+        &mut self,
+        encodings: Arc<BTreeMap<String, &'static encoding_rs::Encoding>>,
+    ) {
+        for task in &mut self.async_tasks {
+            task.vm.share_script_encodings(encodings.clone());
+        }
+        self.script_encodings = encodings;
     }
 
     pub fn run<A>(
@@ -20444,9 +20463,16 @@ mod tests {
         let copied = 0x2000;
         let bitmap = "\u{65e5}\u{672c}\u{8a9e}.bmp";
         let dialogue = "\u{4f60}\u{597d}\u{4e16}\u{754c}";
-        for encoding in [encoding_rs::GBK, encoding_rs::UTF_8] {
+        for (default_encoding, encoding) in [
+            (encoding_rs::GBK, encoding_rs::GBK),
+            (encoding_rs::UTF_8, encoding_rs::UTF_8),
+            (encoding_rs::SHIFT_JIS, encoding_rs::GBK),
+        ] {
             let mut vm = Vm::new();
-            vm.set_game_encodings(encoding_rs::SHIFT_JIS, encoding);
+            vm.set_game_encodings(encoding_rs::SHIFT_JIS, default_encoding);
+            if default_encoding != encoding {
+                vm.set_script_encodings([("scene01".into(), encoding)].into());
+            }
             let raw_dialogue = encoding.encode(dialogue).0;
             let raw_bitmap = encoding.encode(bitmap).0;
             let mut bytes = b"BurikoCompiledScriptVer1.00\0".to_vec();

@@ -66,9 +66,14 @@ nls = "gbk"
 - `system_nls` is the default code page for system script strings and archive
   entry names. It defaults to `sjis` (CP932).
 - `nls` is the code page for the BCS string pool. It inherits `system_nls` when
-  omitted. Use one encoding for the entire pool.
+  omitted. A game with scripts in different encodings can override it for
+  individual BCS resources under `[game.script_nls]`.
 
-Both keys accept `sjis`, `gbk`, and `utf8`. On Android and iOS, the launcher's
+For example, `"side-story" = "sjis"` in that table selects CP932 for the
+archive entry named `side-story`. Use the full resource name as stored in the
+archive, including its extension if present. Names are ASCII case-insensitive.
+
+All settings accept `sjis`, `gbk`, and `utf8`. On Android and iOS, the launcher's
 GBK preference supplies a per-game fallback when `nls` is omitted. A value in
 `config.toml` takes precedence. See [ADR 0009](src/adr/0009-game-text-encodings.md)
 for details.
