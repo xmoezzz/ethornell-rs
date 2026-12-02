@@ -33,9 +33,16 @@ configuration or unsupported code page is a startup error.
 
 Native execution retains BCS bytes at their original offsets. Typed reads
 decode those bytes with `nls`, and guest string and block copies carry the
-BCS origin when they copy a complete string. The desktop command-line and
-environment encoding overrides apply to `nls`. The hosted GBK switch remains
-a fallback for `nls` when that key is absent.
+BCS code page when they copy a complete string. Native string conversion,
+formatting, and history operations use the code page associated with the
+source bytes. A native conversion that explicitly produces UTF-8 records
+that result as UTF-8, including when native UTF-8 mode is disabled.
+Fragment records preserve the message's encoding and count bytes without
+splitting characters.
+
+The desktop command-line and environment encoding overrides apply to
+`nls`. The hosted GBK switch remains a fallback for `nls` when that key
+is absent.
 
 ## Consequences
 

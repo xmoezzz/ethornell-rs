@@ -129,19 +129,33 @@ impl Vm {
         }
         Ok(self.memory[self.resolve_range(buffer.pointer, buffer.size as usize)?].to_vec())
     }
-    fn pop_nullable_buffer_string(&mut self) -> VmResult<Vec<u8>> {
-        Ok(match self.pop_value()? {
-            Value::None | Value::Int(0) | Value::Ptr(0) => Vec::new(),
-            Value::Str(text) => self.encode_buffer_text(&text),
-            Value::Int(pointer) => self.read_shadowed_c_string_bytes(pointer as u32)?,
-            Value::Ptr(pointer) => self.read_shadowed_c_string_bytes(pointer)?,
-            Value::Func { offset, .. } => self.read_shadowed_c_string_bytes(offset)?,
-            Value::Program(_) => {
-                return Err(VmError::Runtime(
-                    "program is not a native string buffer".into(),
-                ));
+    fn pop_nullable_buffer_string(&mut self) -> VmResult<version_system::GuestStringBytes> {
+        match self.pop_value()? {
+            Value::None | Value::Int(0) | Value::Ptr(0) => {
+                Ok(version_system::GuestStringBytes::default())
             }
-        })
+            Value::Program(_) => Err(VmError::Runtime(
+                "program is not a native string buffer".into(),
+            )),
+            value => self.guest_string_value(value),
+        }
+    }
+
+    fn publish_string_buffer(
+        &mut self,
+        handle: u32,
+        bytes: &[u8],
+        encoding: Option<&'static encoding_rs::Encoding>,
+    ) -> VmResult<bool> {
+        if !self.publish_buffer(handle, bytes, &[])? {
+            return Ok(false);
+        }
+        if let Some(encoding) = encoding
+            && let Some(buffer) = self.native_buffer_kind(handle, 1)
+        {
+            self.remember_guest_string(buffer.pointer, bytes.len(), encoding);
+        }
+        Ok(true)
     }
 
     pub(super) fn execute_buffer_extension(&mut self, id: u8) -> VmResult<i32> {
@@ -235,12 +249,12 @@ impl Vm {
                     // Native operator new leaves this uninitialized. Zero
                     // new bytes deliberately, including resize tails, so guest
                     // reads cannot expose prior host allocations.
-                    (vec![0; size as usize], output, 0)
+                    (vec![0; size as usize], output, 0, None)
                 } else {
                     let mut text = self.pop_nullable_buffer_string()?;
                     let output = self.pop_ptr()?;
-                    text.push(0);
-                    (text, output, 1)
+                    text.bytes.push(0);
+                    (text.bytes, output, 1, text.encoding)
                 };
                 self.resolve_write_range(bytes.1, 4)?;
                 let handle = self
@@ -250,7 +264,7 @@ impl Vm {
                     .native_buffers
                     .reserve(bytes.2);
                 if let Some(handle) = handle {
-                    if self.publish_buffer(handle, &bytes.0, &[])? {
+                    if self.publish_string_buffer(handle, &bytes.0, bytes.3)? {
                         self.write_int(bytes.1, 2, handle)?;
                         0
                     } else {
@@ -385,8 +399,8 @@ impl Vm {
                 }
             }
             0x8a | 0x8b => {
-                let format =
-                    crate::version_system::decode_auto(&self.pop_nullable_buffer_string()?, 6);
+                let format = self.pop_nullable_buffer_string()?;
+                let format_text = format.decode(6, self.system_encoding());
                 let offset = if id == 0x8a { self.pop_int()? } else { 0 };
                 let handle = self.pop_int()? as u32;
                 let Some(buffer) = self.native_buffer_kind(handle, 1) else {
@@ -397,7 +411,7 @@ impl Vm {
                 } else {
                     self.buffer_bytes(buffer)?
                 };
-                let offset = if offset < 0 {
+                let mut offset = if offset < 0 {
                     bytes.len() - 1
                 } else {
                     offset as usize
@@ -405,14 +419,44 @@ impl Vm {
                 if offset >= bytes.len() {
                     return Ok(2);
                 }
-                let text = self.render_buffer_format(&format)?;
-                if text.len() > MAX_BYTES as usize - bytes.len()
-                    || text.len() + bytes.len() > 64 * 1024 * 1024
+                let mut text = self.render_buffer_format(&format_text, format.encoding)?;
+                let existing = if id == 0x8a {
+                    self.guest_string_encoding(buffer.pointer)
+                } else {
+                    None
+                };
+                let native = self.native_string_encoding();
+                let mut encoding = if bytes.is_ascii() {
+                    text.encoding.or(existing)
+                } else {
+                    existing.or_else(|| text.encoding.map(|_| native))
+                };
+                if let Some(target) = encoding {
+                    let source = text.encoding.unwrap_or(native);
+                    if source != target && !text.bytes.is_ascii() {
+                        let decoded = source.decode_without_bom_handling(&text.bytes).0;
+                        let (encoded, _, errors) = target.encode(&decoded);
+                        if errors {
+                            // Keep the existing prefix and suffix in their
+                            // original order when the inserted text requires UTF-8.
+                            let prefix = target.decode_without_bom_handling(&bytes[..offset]).0;
+                            let suffix = target.decode_without_bom_handling(&bytes[offset..]).0;
+                            offset = prefix.len();
+                            bytes = (prefix.into_owned() + &suffix).into_bytes();
+                            text.bytes = decoded.into_owned().into_bytes();
+                            encoding = Some(encoding_rs::UTF_8);
+                        } else {
+                            text.bytes = encoded.into_owned();
+                        }
+                    }
+                }
+                if text.bytes.len() > (MAX_BYTES as usize).saturating_sub(bytes.len())
+                    || text.bytes.len() + bytes.len() > 64 * 1024 * 1024
                 {
                     return Ok(4);
                 }
-                bytes.splice(offset..offset, text);
-                if self.publish_buffer(handle, &bytes, &[])? {
+                bytes.splice(offset..offset, text.bytes);
+                if self.publish_string_buffer(handle, &bytes, encoding)? {
                     0
                 } else {
                     4
@@ -437,6 +481,39 @@ mod tests {
         assert!(vm.stack.is_empty());
         result
     }
+    #[test]
+    fn text_buffer_printf_preserves_bcs_code_page() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::ModernFused);
+        vm.set_game_encodings(encoding_rs::SHIFT_JIS, encoding_rs::GBK);
+        let source = 0x3000;
+        vm.write_raw_c_string_bytes(source, &[0xc4, 0xb8]).unwrap();
+        vm.remember_guest_string(source, 3, encoding_rs::GBK);
+        assert_eq!(
+            call(&mut vm, 0x88, vec![Value::Ptr(128), Value::Ptr(source)]),
+            0
+        );
+        let handle = vm.read_int(128, 2).unwrap();
+        assert_eq!(vm.read_c_string(handle).unwrap(), "母");
+        assert_eq!(
+            call(
+                &mut vm,
+                0x8b,
+                vec![
+                    Value::Ptr(source),
+                    Value::Int(handle as i32),
+                    Value::Str("[%s]".into()),
+                ]
+            ),
+            0
+        );
+        assert_eq!(vm.read_c_string(handle).unwrap(), "[母]");
+        assert_eq!(
+            vm.read_c_string_bytes(handle).unwrap(),
+            [b'[', 0xc4, 0xb8, b']']
+        );
+    }
+
     #[test]
     fn native_buffers_binary_lifetime_bounds_insertion_and_aliases() {
         let mut vm = Vm::new();
@@ -630,10 +707,10 @@ mod tests {
             0
         );
         assert_eq!(vm.read_int(handle, 0).unwrap(), 0xff);
-        assert!(vm.render_buffer_format("%+d").is_err());
-        assert!(vm.render_buffer_format("%#x").is_err());
+        assert!(vm.render_buffer_format("%+d", None).is_err());
+        assert!(vm.render_buffer_format("%#x", None).is_err());
         vm.stack = vec![Value::Str("日本".into())];
-        let rendered = vm.render_buffer_format("%5s").unwrap();
+        let rendered = vm.render_buffer_format("%5s", None).unwrap().bytes;
         assert_eq!(&rendered[..3], b"   ");
         assert_eq!(
             &rendered[3..],

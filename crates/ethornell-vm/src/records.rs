@@ -26,20 +26,31 @@ pub(crate) struct IndexedRecordState {
 }
 
 impl Vm {
-    pub(crate) fn bcs_string_end(&self, ptr: u32) -> Option<u32> {
+    fn guest_string_range(&self, ptr: u32) -> Option<(u32, &'static encoding_rs::Encoding)> {
         let address = self.value_key(ptr);
-        let (_, &end) = self.bcs_strings.range(..=address).next_back()?;
-        (address < end).then_some(end)
+        let (_, &(end, encoding)) = self.guest_strings.range(..=address).next_back()?;
+        (address < end).then_some((end, encoding))
     }
 
-    pub(crate) fn remember_bcs_string(&mut self, ptr: u32, size: usize) {
+    pub(crate) fn guest_string_encoding(&self, ptr: u32) -> Option<&'static encoding_rs::Encoding> {
+        self.guest_string_range(ptr).map(|(_, encoding)| encoding)
+    }
+
+    pub(crate) fn remember_guest_string(
+        &mut self,
+        ptr: u32,
+        size: usize,
+        encoding: &'static encoding_rs::Encoding,
+    ) {
         let start = self.value_key(ptr);
         let end = start.saturating_add(size as u32);
-        if self.bcs_string_end(ptr).is_some() {
+        if self.guest_string_range(ptr).is_some() {
             return;
         }
-        self.bcs_strings.extract_if(start..end, |_, _| true).for_each(drop);
-        self.bcs_strings.insert(start, end);
+        self.guest_strings
+            .extract_if(start..end, |_, _| true)
+            .for_each(drop);
+        self.guest_strings.insert(start, (end, encoding));
     }
 
     pub(crate) fn clear_shadow_values(&mut self, ptr: u32, size: usize) {
@@ -52,19 +63,19 @@ impl Vm {
         self.mem_values
             .extract_if(start..end, |_, _| true)
             .for_each(drop);
-        self.clear_bcs_strings(ptr, size);
+        self.clear_guest_strings(ptr, size);
     }
 
-    pub(crate) fn clear_bcs_strings(&mut self, ptr: u32, size: usize) {
+    pub(crate) fn clear_guest_strings(&mut self, ptr: u32, size: usize) {
         let start = self.value_key(ptr);
         let end = start.saturating_add(size as u32);
-        if let Some((&previous, &previous_end)) = self.bcs_strings.range(..start).next_back()
+        if let Some((&previous, &(previous_end, _))) = self.guest_strings.range(..start).next_back()
             && previous_end > start
         {
-            self.bcs_strings.remove(&previous);
+            self.guest_strings.remove(&previous);
             self.mem_values.remove(&previous);
         }
-        for (address, _) in self.bcs_strings.extract_if(start..end, |_, _| true) {
+        for (address, _) in self.guest_strings.extract_if(start..end, |_, _| true) {
             self.mem_values.remove(&address);
         }
     }
@@ -81,24 +92,28 @@ impl Vm {
             .range(src_start..end)
             .map(|(addr, value)| (dst_start.saturating_add(*addr - src_start), value.clone()))
             .collect();
-        let covered_start = self
-            .bcs_string_end(src)
-            .filter(|_| !self.bcs_strings.contains_key(&src_start));
-        let mut bcs: Vec<_> = self
-            .bcs_strings
+        let mut strings: Vec<_> = self
+            .guest_strings
             .range(src_start..end)
-            .filter(|(_, string_end)| **string_end <= end)
-            .map(|(&start, &end)| (start, end))
+            .filter(|(_, (string_end, _))| *string_end <= end)
+            .map(|(&start, &(end, encoding))| (start, end, encoding))
             .collect();
-        if let Some(string_end) = covered_start.filter(|&string_end| string_end <= end) {
-            bcs.push((src_start, string_end));
+        if !self.guest_strings.contains_key(&src_start)
+            && let Some((string_end, encoding)) = self.guest_string_range(src)
+            && string_end <= end
+        {
+            strings.push((src_start, string_end, encoding));
         }
         // Capture first: memcpy to the same address (or an overlapping
         // destination) must not erase its own typed BP source values.
         self.clear_shadow_values(dst, size);
         self.mem_values.extend(copied);
-        for (start, end) in bcs {
-            self.remember_bcs_string(dst.wrapping_add(start - src_start), (end - start) as usize);
+        for (start, end, encoding) in strings {
+            self.remember_guest_string(
+                dst.wrapping_add(start - src_start),
+                (end - start) as usize,
+                encoding,
+            );
         }
     }
 

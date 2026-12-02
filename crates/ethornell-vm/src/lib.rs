@@ -1188,10 +1188,11 @@ pub trait SysApi {
 
 /// One target System92 text-fragment record produced by the 0x9C renderer
 /// and drained by 0x9E. The VM serializes this portable representation to
-/// the target's fixed 128-byte Shift-JIS record layout.
+/// the target's fixed 128-byte record layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct System92TextFragmentRecord {
     pub text: String,
+    pub encoding: Option<&'static encoding_rs::Encoding>,
     pub x: i32,
     pub y: i32,
 }
@@ -2453,8 +2454,8 @@ pub struct Vm {
     pass_yields: usize,
     graph_text_encoding: Option<&'static encoding_rs::Encoding>,
     game_encodings: Option<(&'static encoding_rs::Encoding, &'static encoding_rs::Encoding)>,
-    /// Guest address ranges of BCS strings, including the NUL terminator.
-    bcs_strings: BTreeMap<u32, u32>,
+    /// Code pages of BCS strings and derived buffers, including their NUL terminators.
+    guest_strings: BTreeMap<u32, (u32, &'static encoding_rs::Encoding)>,
     pub stack: Vec<Value>,
     operand_slots: Vec<Value>,
     operand_slots_synced_len: usize,
@@ -3972,33 +3973,71 @@ impl Vm {
                 self.push_value(Value::Int(found));
             }
             BpOpcode::Known { code: 0x66, .. } => {
-                let needle = self.pop_native_string_bytes()?;
-                let haystack = self.pop_native_string_bytes()?;
+                let needle = self.pop_guest_string()?;
+                let haystack = self.pop_guest_string()?;
                 let found = if let Some(limit) = self.native_string_probe_limit() {
-                    version_system::find_native_string(&haystack, &needle, version_system::encoding_kind(&haystack, limit))?
-                        .map_or(-1, |offset| offset as i32)
-                } else if needle.is_empty() {
+                    let system = self.system_encoding();
+                    let kind = haystack.character_encoding(Some(limit), system);
+                    let needle_bytes = if haystack.encoding.is_some() || needle.encoding.is_some() {
+                        needle.matching_bytes(kind, limit, system)
+                    } else {
+                        Some(Cow::Borrowed(needle.bytes.as_slice()))
+                    };
+                    if let Some(needle) = needle_bytes {
+                        version_system::find_native_string(&haystack.bytes, &needle, kind)?
+                            .map_or(-1, |offset| offset as i32)
+                    } else {
+                        -1
+                    }
+                } else if needle.bytes.is_empty() {
                     0
                 } else {
-                    haystack
-                        .windows(needle.len())
-                        .position(|window| window == needle.as_slice())
+                    haystack.bytes
+                        .windows(needle.bytes.len())
+                        .position(|window| window == needle.bytes.as_slice())
                         .map(|offset| offset as i32)
                         .unwrap_or(-1)
                 };
                 self.push_value(Value::Int(found));
             }
             BpOpcode::Known { code: 0x67, .. } => {
-                // sub_474520 pops replacement, needle, haystack, destination,
-                // runs sub_495A80 and pushes the number of replacements.
-                let replacement = self.pop_native_string_bytes()?;
-                let needle = self.pop_native_string_bytes()?;
-                let haystack = self.pop_native_string_bytes()?;
+                let replacement = self.pop_guest_string()?;
+                let needle = self.pop_guest_string()?;
+                let mut haystack = self.pop_guest_string()?;
                 let dst = self.pop_ptr()?;
-                let (replaced, count) = if let Some(limit) = self.native_string_probe_limit() {
-                    version_system::replace_native_string(&haystack, &needle, &replacement, limit, self.native_utf8_enabled())?
-                } else { target_strreplace(&haystack, &needle, &replacement) };
-                self.write_c_string_native_bytes(dst, &replaced)?;
+                let (bytes, count) = if let Some(limit) = self.native_string_probe_limit() {
+                    use version_system::CharacterEncoding;
+                    let system = self.system_encoding();
+                    let kind = haystack.character_encoding(Some(limit), system);
+                    let target = if kind == CharacterEncoding::Ascii {
+                        self.native_string_encoding()
+                    } else {
+                        kind.encoding()
+                    };
+                    let needle_bytes = if haystack.encoding.is_some() || needle.encoding.is_some() {
+                        needle.matching_bytes(kind, limit, system)
+                    } else {
+                        Some(Cow::Borrowed(needle.bytes.as_slice()))
+                    };
+                    if let Some(needle) = needle_bytes {
+                        let replacement_kind = replacement.character_encoding(Some(limit), system);
+                        let bytes = if replacement_kind == CharacterEncoding::Ascii
+                            || replacement_kind.encoding() == target
+                        {
+                            Cow::Borrowed(replacement.bytes.as_slice())
+                        } else {
+                            let text = replacement.decode(limit, system);
+                            Cow::Owned(version_system::encode_text(&text, target).into_owned())
+                        };
+                        version_system::replace_native_string(&haystack.bytes, &needle, &bytes, kind)?
+                    } else {
+                        (std::mem::take(&mut haystack.bytes), 0)
+                    }
+                } else {
+                    target_strreplace(&haystack.bytes, &needle.bytes, &replacement.bytes)
+                };
+                haystack.bytes = bytes;
+                self.write_guest_string(dst, &haystack)?;
                 self.push_value(Value::Int(count));
             }
             BpOpcode::Known { code: 0x68, .. } => {
@@ -4025,12 +4064,12 @@ impl Vm {
                     self.pop_value()?;
                     self.push_value(Value::Int(0));
                 } else {
-                    let right = self.pop_native_string_bytes()?;
-                    let left = self.pop_native_string_bytes()?;
+                    let right = self.pop_guest_string()?;
+                    let left = self.pop_guest_string()?;
                     let equal = if wide {
-                        version_system::decode_auto(&left, 6) == version_system::decode_auto(&right, 6)
+                        left.decode(6, self.system_encoding()) == right.decode(6, self.system_encoding())
                     } else {
-                        left == right
+                        left.bytes == right.bytes
                     };
                     self.push_value(Value::Int(equal as i32));
                 }
@@ -4043,58 +4082,69 @@ impl Vm {
                 self.copy_c_string_value(left, right)?;
             }
             BpOpcode::Known { code: 0x6b, .. } => {
-                let right = self.pop_native_string_bytes()?;
-                let mut joined = self.pop_native_string_bytes()?;
+                let right = self.pop_guest_string()?;
+                let mut left = self.pop_guest_string()?;
                 let dst = self.pop_ptr()?;
-                joined.extend_from_slice(&right);
-                self.write_c_string_native_bytes(dst, &joined)?;
+                if (left.encoding.is_some() || right.encoding.is_some()) && left.encoding != right.encoding {
+                    let system = self.system_encoding();
+                    let text = left.decode(6, system) + &right.decode(6, system);
+                    left = self.format_guest_text(&text, left.encoding.or(right.encoding));
+                } else {
+                    left.bytes.extend_from_slice(&right.bytes);
+                }
+                self.write_guest_string(dst, &left)?;
             }
             BpOpcode::Known { code: 0x6c, .. } => {
-                let bytes = self.pop_native_string_bytes()?;
+                let string = self.pop_guest_string()?;
                 let modern = matches!(self.native_abi_profile, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused);
-                let kind = self.native_string_probe_limit().map_or(0, |limit| version_system::encoding_kind(&bytes, limit));
-                let (width, value, double) = version_system::character_info(&bytes, kind)?;
+                let kind = string.character_encoding(self.native_string_probe_limit(), self.system_encoding());
+                let bytes = &string.bytes;
+                let (width, value, double) = version_system::character_info(bytes, kind)?;
                 // Modern 1400CAA10 pushes consumed bytes BEFORE the three
                 // legacy outputs. Missing that fourth result corrupts BP's
                 // operand ring even though all dispatch slots are present.
                 if modern { self.push_value(Value::Int(width as i32)); }
-                let delimiter = if kind == 0 { is_sjis_delimiter(value as u16) }
-                    else { version_system::unicode_delimiter(value) };
+                let delimiter = version_system::character_delimiter(&bytes[..width.min(bytes.len())], value, kind);
                 self.push_value(Value::Int(value as i32));
                 self.push_value(Value::Int(i32::from(double)));
                 self.push_value(Value::Int(i32::from(delimiter)));
             }
             BpOpcode::Known { code: 0x6d, .. } => {
                 let ptr = self.pop_ptr()?;
-                let mut bytes = self.read_shadowed_c_string_bytes(ptr)?;
-                // 42EA80 only folds ASCII and skips CP932 pairs. Modern
-                // 4F5E40 probes the buffer before choosing CP932 or UTF-8.
-                let cp932 = self.native_string_probe_limit().is_none_or(|limit| version_system::encoding_kind(&bytes, limit) == 0);
+                let mut string = self.read_guest_string(ptr)?;
+                let kind = string.character_encoding(self.native_string_probe_limit(), self.system_encoding());
                 let mut index = 0;
-                while index < bytes.len() {
-                    if cp932 && is_sjis_lead_byte(bytes[index]) && index + 1 < bytes.len() {
+                while index < string.bytes.len() {
+                    if let version_system::CharacterEncoding::Legacy(encoding) = kind
+                        && index + 1 < string.bytes.len()
+                        && if encoding == encoding_rs::SHIFT_JIS {
+                            is_sjis_lead_byte(string.bytes[index])
+                        } else {
+                            version_system::character_info(&string.bytes[index..], kind)?.0 == 2
+                        }
+                    {
                         index += 2;
                     } else {
-                        bytes[index].make_ascii_lowercase();
+                        string.bytes[index].make_ascii_lowercase();
                         index += 1;
                     }
                 }
-                let range = self.resolve_write_range(ptr, bytes.len() + 1)?;
-                let start = range.start;
-                self.memory[start..start + bytes.len()].copy_from_slice(&bytes);
-                self.memory[start + bytes.len()] = 0;
-                self.clear_shadow_values(ptr, bytes.len() + 1);
+                if string.encoding.is_some() {
+                    self.write_guest_string(ptr, &string)?;
+                } else {
+                    self.write_raw_c_string_bytes(ptr, &string.bytes)?;
+                }
             }
             BpOpcode::Known { code: 0x6e, .. } => {
                 self.execute_quote_string()?;
             }
             BpOpcode::Known { code: 0x6f, .. } => {
-                let fmt = self.pop_native_string_bytes()?;
+                let fmt = self.pop_guest_string()?;
                 let dst = self.pop_ptr()?;
                 let rendered = self.render_sprintf(&fmt)?;
-                self.write_c_string_native_bytes(dst, &rendered)?;
+                self.write_guest_string(dst, &rendered)?;
                 // EE7E0 performs its check after printf has written the bytes.
-                self.check_native_guarded_write(api,dst,rendered.len()+1);
+                self.check_native_guarded_write(api, dst, rendered.bytes.len() + 1);
             }
             BpOpcode::Known { code: 0x70, .. } => {
                 let size = self.pop_int()?.max(0) as u32;
@@ -4212,10 +4262,10 @@ impl Vm {
                     // printf receives one C argument, not arbitrary values
                     // below it on the BP operand stack. Preserve that boundary.
                     let saved_stack=std::mem::replace(&mut self.stack,vec![Value::Str(argument)]);
-                    let formatted=self.render_buffer_format(&format);
+                    let formatted=self.render_buffer_format(&format, None);
                     self.stack=saved_stack;
                     let bytes=formatted?;
-                    let message=self.decode_native_string_lossy(&bytes);
+                    let message=self.decode_native_string_lossy(&bytes.bytes);
                     if self.begin_host_continuation(api,HostRequest::Message {text:message.clone()},0)? {
                         self.pc=next_pc;return Ok(());
                     }
@@ -5534,7 +5584,7 @@ impl Vm {
                 } else if (code, id) == (0x92, 0x9e) {
                     // sub_437EB0 copies count * 128 bytes and clears the
                     // process-global table. Each record contains 96 bytes of
-                    // zero-padded Shift-JIS text and x/y DWORDs at 120/124.
+                    // zero-padded text and x/y DWORDs at 120/124.
                     let destination = self.pop_ptr()?;
                     let records = api.take_system92_text_fragment_records();
                     let count = records.len().min(16);
@@ -5542,18 +5592,21 @@ impl Vm {
                         let byte_len = count * 128;
                         let range = self.resolve_write_range(destination, byte_len)?;
                         self.memory[range.clone()].fill(0);
+                        self.clear_shadow_values(destination, byte_len);
                         for (index, record) in records.into_iter().take(count).enumerate() {
                             let base = range.start + index * 128;
-                            let (encoded, _, _) = encoding_rs::SHIFT_JIS.encode(&record.text);
-                            let text_len = encoded.len().min(95);
-                            self.memory[base..base + text_len]
-                                .copy_from_slice(&encoded[..text_len]);
+                            let encoding = record.encoding.unwrap_or(self.system_encoding());
+                            let encoded = Self::bounded_string_bytes(&record.text, 95, encoding);
+                            self.memory[base..base + encoded.len()].copy_from_slice(&encoded);
                             self.memory[base + 120..base + 124]
                                 .copy_from_slice(&record.x.to_le_bytes());
                             self.memory[base + 124..base + 128]
                                 .copy_from_slice(&record.y.to_le_bytes());
+                            if record.encoding.is_some() {
+                                let ptr = destination.wrapping_add((index * 128) as u32);
+                                self.remember_guest_string(ptr, encoded.len() + 1, encoding);
+                            }
                         }
-                        self.clear_shadow_values(destination, byte_len);
                     }
                     Value::Int(count as i32)
                 } else if (code, id) == (0x90, 0xb7) {
@@ -5590,6 +5643,7 @@ impl Vm {
                     self.write_int(dest, 2, value as u32)?;
                     Value::None
                 } else {
+                    let text_encoding = self.graph_message_encoding(code, id);
                     self.normalize_graph_string_args(code, id)?;
                     let call_stack = self.take_dispatch_call_frame(code, id)?;
                     let (mut result, mut call_stack, procedure_start, mut procedure_completion) =
@@ -5609,6 +5663,7 @@ impl Vm {
                         } else {
                             let mut call =
                                 NativeCallFrame::new(NativeOpcode { group: code, id }, call_stack);
+                            call.set_text_encoding(text_encoding);
                             let result = api.call_graph(&mut call)?;
                             let procedure_start = call.take_procedure_start();
                             let procedure_completion = call.take_procedure_completion();
@@ -8642,17 +8697,9 @@ impl Vm {
         encoding: &'static encoding_rs::Encoding,
     ) -> VmResult<String> {
         let bytes = self.read_c_string_bytes(ptr)?;
-        if self.bcs_string_end(ptr).is_some() {
-            return Ok(self
-                .scenario_encoding()
-                .decode_without_bom_handling(&bytes)
-                .0
-                .into_owned());
+        if let Some(encoding) = self.guest_string_encoding(ptr) {
+            return Ok(encoding.decode_without_bom_handling(&bytes).0.into_owned());
         }
-        // This confirmed native revision's81:21 and sentence-table lookup
-        // produce UTF-8 buffers. Raw memcpy/strcpy may intentionally drop the
-        // synthetic String shadow; preserve the actual native bytes rather
-        // than reinterpret valid UTF-8 as legacy CP932/graph GBK mojibake.
         if self.native_utf8_enabled() {
             if let Ok(text)=std::str::from_utf8(&bytes) {return Ok(text.to_owned());}
         }
@@ -8739,14 +8786,17 @@ impl Vm {
     }
 
     fn copy_c_string_pointer(&mut self, dst: u32, src: u32) -> VmResult<()> {
-        let is_bcs = self.bcs_string_end(src).is_some();
-        let bytes = self.read_shadowed_c_string_bytes(src)?;
-        if is_bcs {
-            self.write_raw_c_string_bytes(dst, &bytes)?;
-            self.remember_bcs_string(dst, bytes.len() + 1);
+        let source = self.read_guest_string(src)?;
+        self.write_guest_string(dst, &source)
+    }
+
+    fn write_guest_string(&mut self, ptr: u32, string: &version_system::GuestStringBytes) -> VmResult<()> {
+        if let Some(encoding) = string.encoding {
+            self.write_raw_c_string_bytes(ptr, &string.bytes)?;
+            self.remember_guest_string(ptr, string.bytes.len() + 1, encoding);
             Ok(())
         } else {
-            self.write_c_string_native_bytes(dst, &bytes)
+            self.write_c_string_native_bytes(ptr, &string.bytes)
         }
     }
 
@@ -8781,39 +8831,22 @@ impl Vm {
         let start = range.start;
         self.memory[start..start + bytes.len()].copy_from_slice(bytes);
         self.memory[start + bytes.len()] = 0;
-        self.clear_bcs_strings(ptr, bytes.len().saturating_add(1));
+        self.clear_guest_strings(ptr, bytes.len().saturating_add(1));
         self.trace_watch_write(ptr, bytes.len().saturating_add(1), 0, "write_c_string");
         Ok(())
     }
-    fn encode_native_string<'a>(&self,text:&'a str)->std::borrow::Cow<'a,[u8]> {
+    fn native_string_encoding(&self) -> &'static encoding_rs::Encoding {
         if self.native_utf8_enabled() {
-            Cow::Borrowed(text.as_bytes())
+            encoding_rs::UTF_8
         } else {
-            let encoding = self.system_encoding();
-            let (encoded, _, unmappable) = encoding.encode(text);
-            if unmappable {
-                // WideCharToMultiByte(CP932) substitutes '?', whereas
-                // encoding_rs emits HTML numeric entities by default.
-                if encoding == encoding_rs::SHIFT_JIS {
-                    Cow::Owned(version_system::encode_cp932(text))
-                } else {
-                    let mut bytes = Vec::new();
-                    let mut scratch = [0u8; 4];
-                    for character in text.chars() {
-                        let (encoded, _, unmappable) = encoding.encode(character.encode_utf8(&mut scratch));
-                        if unmappable {
-                            bytes.push(b'?');
-                        } else {
-                            bytes.extend_from_slice(&encoded);
-                        }
-                    }
-                    Cow::Owned(bytes)
-                }
-            } else {
-                encoded
-            }
+            self.system_encoding()
         }
     }
+
+    fn encode_native_string<'a>(&self, text: &'a str) -> Cow<'a, [u8]> {
+        version_system::encode_text(text, self.native_string_encoding())
+    }
+
     fn decode_native_string_lossy(&self, bytes: &[u8]) -> String {
         if self.native_utf8_enabled() {
             String::from_utf8_lossy(bytes).into_owned()
@@ -8847,10 +8880,14 @@ impl Vm {
     }
 
     fn bounded_native_string_bytes(&self, text: &str, max_bytes: usize) -> Vec<u8> {
+        Self::bounded_string_bytes(text, max_bytes, self.native_string_encoding())
+    }
+
+    fn bounded_string_bytes(text: &str, max_bytes: usize, encoding: &'static encoding_rs::Encoding) -> Vec<u8> {
         let mut bytes = Vec::new();
         for ch in text.chars().take_while(|&ch| ch != '\0') {
             let mut character = [0; 4];
-            let encoded = self.encode_native_string(ch.encode_utf8(&mut character));
+            let encoded = version_system::encode_text(ch.encode_utf8(&mut character), encoding);
             if encoded.len() > max_bytes.saturating_sub(bytes.len()) {
                 break;
             }
@@ -9303,7 +9340,7 @@ impl Vm {
             (&record.extended_text, 512),
         ];
         for ((text, limit), message) in fields.into_iter().zip(messages) {
-            if encoding_rs::SHIFT_JIS.encode(text).0.len() >= limit {
+            if text.bytes.len() >= limit {
                 return Err(VmError::Runtime(message.replace("{}", &(limit - 1).to_string())));
             }
         }
@@ -9322,12 +9359,12 @@ impl Vm {
         let record = system80_state::StructuredHistoryRecord {
             values,
             short_text: [
-                self.read_c_string(ptr + 160)?,
-                self.read_c_string(ptr + 192)?,
-                self.read_c_string(ptr + 224)?,
+                self.read_guest_string(ptr + 160)?,
+                self.read_guest_string(ptr + 192)?,
+                self.read_guest_string(ptr + 224)?,
             ],
-            text: self.read_c_string(ptr + 256)?,
-            extended_text: self.read_c_string(ptr + 512)?,
+            text: self.read_guest_string(ptr + 256)?,
+            extended_text: self.read_guest_string(ptr + 512)?,
         };
         Self::validate_structured_history_record(&record, true)?;
         Ok(record)
@@ -9350,12 +9387,12 @@ impl Vm {
                 record.values[index] as u32,
             )?;
         }
-        self.write_c_string(ptr + 160, &record.short_text[0])?;
-        self.write_c_string(ptr + 192, &record.short_text[1])?;
-        self.write_c_string(ptr + 224, &record.short_text[2])?;
-        self.write_c_string(ptr + 256, &record.text)?;
-        if include_extended && !record.extended_text.is_empty() {
-            self.write_c_string(ptr + 512, &record.extended_text)?;
+        self.write_guest_string(ptr + 160, &record.short_text[0])?;
+        self.write_guest_string(ptr + 192, &record.short_text[1])?;
+        self.write_guest_string(ptr + 224, &record.short_text[2])?;
+        self.write_guest_string(ptr + 256, &record.text)?;
+        if include_extended && !record.extended_text.bytes.is_empty() {
+            self.write_guest_string(ptr + 512, &record.extended_text)?;
         }
         Ok(())
     }
@@ -9382,10 +9419,10 @@ impl Vm {
     }
 
     fn sys80_94_append_structured_history_fields(&mut self) -> VmResult<Value> {
-        let text = self.pop_string_lossy()?;
-        let short3 = self.pop_string_lossy()?;
-        let short2 = self.pop_string_lossy()?;
-        let short1 = self.pop_string_lossy()?;
+        let text = self.pop_guest_string()?;
+        let short3 = self.pop_guest_string()?;
+        let short2 = self.pop_guest_string()?;
+        let short1 = self.pop_guest_string()?;
         let mut popped = [0i32; 9];
         for value in &mut popped {
             *value = self.pop_int()?;
@@ -9395,7 +9432,7 @@ impl Vm {
             values: popped,
             short_text: [short1, short2, short3],
             text,
-            extended_text: String::new(),
+            extended_text: version_system::GuestStringBytes::default(),
         };
         Self::validate_structured_history_record(&record, false)?;
         self.system80_shared
@@ -12150,6 +12187,29 @@ impl Vm {
         Ok(())
     }
 
+    fn graph_message_encoding(&mut self, group: u8, id: u16) -> Option<&'static encoding_rs::Encoding> {
+        let from_top = match (group, id) {
+            (0x92, 0x90) => 13,
+            (0x92, 0x91) => 9,
+            (0x92, 0x9c) => 17,
+            _ => return None,
+        };
+        let operand = self.operand_from_top(from_top)?;
+        let ptr = match self.operand_value(operand) {
+            Value::Ptr(ptr) => ptr,
+            Value::Int(ptr) => ptr as u32,
+            _ => return Some(self.native_string_encoding()),
+        };
+        self.guest_string_encoding(ptr).or_else(|| {
+            let encoding = self.graph_text_encoding();
+            if self.native_utf8_enabled() && self.read_c_string_bytes(ptr).is_ok_and(|raw| std::str::from_utf8(&raw).is_ok()) {
+                Some(encoding_rs::UTF_8)
+            } else {
+                Some(encoding)
+            }
+        })
+    }
+
     fn normalize_graph_string_args(&mut self, group: u8, id: u16) -> VmResult<()> {
         let positions_from_top: &[usize] = match (group, id) {
             // GraphLoadResource has the same (target, archive, resource)
@@ -12648,19 +12708,38 @@ impl Vm {
 
     /// Pop a string operand as the bytes the target would see in its buffer.
     fn pop_native_string_bytes(&mut self) -> VmResult<Vec<u8>> {
-        match self.pop_value()? {
-            Value::Str(text) => Ok(self.encode_native_string(&text).into_owned()),
-            Value::Ptr(ptr) => self.read_shadowed_c_string_bytes(ptr),
-            Value::Int(value) => self.read_shadowed_c_string_bytes(value as u32),
-            Value::Func { offset, .. } => self.read_shadowed_c_string_bytes(offset),
-            Value::Program(_) | Value::None => Ok(Vec::new()),
+        Ok(self.pop_guest_string()?.bytes)
+    }
+
+    fn pop_guest_string(&mut self) -> VmResult<version_system::GuestStringBytes> {
+        self.pop_value().and_then(|value| self.guest_string_value(value))
+    }
+
+    fn guest_string_value(&self, value: Value) -> VmResult<version_system::GuestStringBytes> {
+        use version_system::GuestStringBytes;
+        match value {
+            Value::Str(text) => Ok(GuestStringBytes {
+                bytes: self.encode_native_string(&text).into_owned(),
+                encoding: None,
+            }),
+            Value::Ptr(ptr) => self.read_guest_string(ptr),
+            Value::Int(value) => self.read_guest_string(value as u32),
+            Value::Func { offset, .. } => self.read_guest_string(offset),
+            _ => Ok(GuestStringBytes::default()),
         }
+    }
+
+    fn read_guest_string(&self, ptr: u32) -> VmResult<version_system::GuestStringBytes> {
+        Ok(version_system::GuestStringBytes {
+            bytes: self.read_shadowed_c_string_bytes(ptr)?,
+            encoding: self.guest_string_encoding(ptr),
+        })
     }
 
     /// Read guest bytes, allowing synthetic string shadows to supply a value
     /// where the guest buffer itself does not hold it.
     fn read_shadowed_c_string_bytes(&self, ptr: u32) -> VmResult<Vec<u8>> {
-        if self.bcs_string_end(ptr).is_some() {
+        if self.guest_string_encoding(ptr).is_some() {
             return self.read_c_string_bytes(ptr);
         }
         let Some(Value::Str(text)) = self.mem_values.get(&self.value_key(ptr)) else {
@@ -12677,19 +12756,44 @@ impl Vm {
         Ok(self.encode_native_string(text).into_owned())
     }
 
+    fn format_guest_text(
+        &self,
+        text: &str,
+        source_encoding: Option<&'static encoding_rs::Encoding>,
+    ) -> version_system::GuestStringBytes {
+        use encoding_rs::UTF_8;
+        let native = self.native_string_encoding();
+        let target = if native == UTF_8 { UTF_8 } else { source_encoding.unwrap_or(native) };
+        if source_encoding.is_none() {
+            return version_system::GuestStringBytes {
+                bytes: version_system::encode_text(text, target).into_owned(),
+                encoding: None,
+            };
+        }
+        // A format can mix BCS text and system strings. Retain Unicode if
+        // one of the fields cannot be represented in the selected code page.
+        let (encoded, _, errors) = target.encode(text);
+        if errors {
+            version_system::GuestStringBytes { bytes: text.as_bytes().to_vec(), encoding: Some(UTF_8) }
+        } else {
+            version_system::GuestStringBytes { bytes: encoded.into_owned(), encoding: Some(target) }
+        }
+    }
+
     /// sub_474720 passes byte strings and the original field format to the
     /// CRT. Keep bytes until the destination write: `%c%c` may assemble a
     /// CP932 character, and `%s` may contain fan-patch bytes or glyph codes.
-    fn render_sprintf(&mut self, fmt: &[u8]) -> VmResult<Vec<u8>> {
+    fn render_sprintf(&mut self, format: &version_system::GuestStringBytes) -> VmResult<version_system::GuestStringBytes> {
         // Modern 4F4B10 / 1400F8240 independently decode the format and
         // %s arguments, format UTF-16, then encode with the selected mode.
         // %c is replaced with its original low byte AFTER that conversion.
         let wide = matches!(self.native_abi_profile, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused);
+        let mut encoding = format.encoding;
         let decoded_format;
         let fmt = if wide {
-            decoded_format = version_system::decode_auto(fmt, 6);
+            decoded_format = format.decode(6, self.system_encoding());
             decoded_format.as_bytes()
-        } else { fmt };
+        } else { &format.bytes };
         let mut byte_characters = VecDeque::new();
         let mut output = Vec::new();
         let mut chars = fmt.iter().copied().take_while(|&byte| byte != 0).peekable();
@@ -12784,16 +12888,18 @@ impl Vm {
                     } else { field.push(byte); }
                 }
                 b's' => {
-                    field = self.pop_native_string_bytes()?;
-                    let length = field.iter().position(|&b| b == 0).unwrap_or(field.len());
-                    field.truncate(length);
+                    let mut string = self.pop_guest_string()?;
+                    encoding = encoding.or(string.encoding);
+                    let length = string.bytes.iter().position(|&b| b == 0).unwrap_or(string.bytes.len());
+                    string.bytes.truncate(length);
                     if wide {
-                        let mut units: Vec<u16> = version_system::decode_auto(&field, 6).encode_utf16().collect();
+                        let mut units: Vec<u16> = string.decode(6, self.system_encoding()).encode_utf16().collect();
                         if let Some(limit) = precision { units.truncate(limit); }
                         field = String::from_utf16_lossy(&units).into_bytes();
                     } else {
                         // Legacy precision counts stored bytes, even if a
                         // character is split. Modern counts UTF-16 units.
+                        field = string.bytes;
                         if let Some(limit) = precision { field.truncate(limit); }
                     }
                 }
@@ -12814,14 +12920,16 @@ impl Vm {
         }
         if wide {
             let text = String::from_utf8(output).expect("wide format and fields are UTF-8");
-            let mut encoded = self.encode_native_string(&text).into_owned();
-            for byte in &mut encoded {
+            let mut encoded = self.format_guest_text(&text, encoding);
+            for byte in &mut encoded.bytes {
                 if *byte == 0x1a {
                     *byte = byte_characters.pop_front().ok_or_else(|| VmError::Runtime("unmatched sprintf byte-character marker".into()))?;
                 }
             }
             Ok(encoded)
-        } else { Ok(output) }
+        } else {
+            Ok(version_system::GuestStringBytes { bytes: output, encoding })
+        }
     }
 
     fn jump_target(&self, program: &BpProgram, target: u32) -> VmResult<usize> {
@@ -15771,6 +15879,11 @@ mod tests {
         assert_eq!(vm.effective_output_count(0xb0, 0xc8), 0);
     }
 
+    fn render_sprintf_bytes(vm: &mut Vm, format: &[u8]) -> super::VmResult<Vec<u8>> {
+        let format = super::version_system::GuestStringBytes { bytes: format.to_vec(), encoding: None };
+        vm.render_sprintf(&format).map(|result| result.bytes)
+    }
+
     #[test]
     fn native_compat_sprintf_preserves_bytes_and_crt_fields() {
         let mut vm = Vm::new();
@@ -15782,19 +15895,19 @@ mod tests {
         assert_eq!(vm.stack, [Value::Int(77)]);
         vm.memory[0x100..0x105].copy_from_slice(&[0xb9, 0xa7, 0xbd, 0xe9, 0]);
         vm.stack = vec![Value::Ptr(0x100)];
-        assert_eq!(vm.render_sprintf(b"[%6.3s]").unwrap(), [b'[', b' ', b' ', b' ', 0xb9, 0xa7, 0xbd, b']']);
+        assert_eq!(render_sprintf_bytes(&mut vm, b"[%6.3s]").unwrap(), [b'[', b' ', b' ', b' ', 0xb9, 0xa7, 0xbd, b']']);
         for (fmt, expected) in [(b"%-05d".as_slice(), "3    "), (b"% 5d", "    3"),
             (b"% 05d", " 0003"), (b"%06x", "000003")] {
             vm.stack = vec![Value::Int(3)];
-            assert_eq!(vm.render_sprintf(fmt).unwrap(), expected.as_bytes());
+            assert_eq!(render_sprintf_bytes(&mut vm, fmt).unwrap(), expected.as_bytes());
             assert!(vm.stack.is_empty());
         }
         vm.stack = vec![Value::Str("x".into()), Value::Int(-3)];
-        assert_eq!(vm.render_sprintf(b"%*s").unwrap(), b"x  ");
-        assert!(vm.render_sprintf(b"%q").is_err());
-        assert!(vm.render_sprintf(b"%+d").is_err());
-        assert!(vm.render_sprintf(b"%#x").is_err());
-        assert!(vm.render_sprintf(b"incomplete %").is_err());
+        assert_eq!(render_sprintf_bytes(&mut vm, b"%*s").unwrap(), b"x  ");
+        assert!(render_sprintf_bytes(&mut vm, b"%q").is_err());
+        assert!(render_sprintf_bytes(&mut vm, b"%+d").is_err());
+        assert!(render_sprintf_bytes(&mut vm, b"%#x").is_err());
+        assert!(render_sprintf_bytes(&mut vm, b"incomplete %").is_err());
     }
 
     #[test]
@@ -15809,18 +15922,18 @@ mod tests {
                 vm.memory[0x100..0x100 + source.len()].copy_from_slice(&source);
                 vm.memory[0x100 + source.len()] = 0;
                 vm.stack = vec![Value::Int(0x93), Value::Int(98_304), Value::Ptr(0x100)];
-                let rendered = vm.render_sprintf(&fmt).unwrap();
+                let rendered = render_sprintf_bytes(&mut vm, &fmt).unwrap();
                 let mut expected = if utf8 { "名:[   日] 1.50 ".as_bytes().to_vec() }
                     else { encoding_rs::SHIFT_JIS.encode("名:[   日] 1.50 ").0.into_owned() };
                 expected.push(0x93); // %c remains a raw byte after conversion.
                 assert_eq!(rendered, expected);
                 assert!(vm.stack.is_empty());
                 vm.stack = vec![Value::Int(-98_304)];
-                assert_eq!(vm.render_sprintf(b"%08.2f").unwrap(), b"-0001.50");
+                assert_eq!(render_sprintf_bytes(&mut vm, b"%08.2f").unwrap(), b"-0001.50");
             }
         }
         let mut legacy = Vm::new();
-        assert!(legacy.render_sprintf(b"%f").is_err());
+        assert!(render_sprintf_bytes(&mut legacy, b"%f").is_err());
     }
 
     #[test]
@@ -15880,7 +15993,7 @@ mod tests {
                 assert_eq!(vm.stack, expected);
             }
         }
-        assert_eq!(super::version_system::character_info(&[0xed, 0xa0, 0xbd, 0xed, 0xb9, 0x82], 1).unwrap(), (6, 0x1f642, true));
+        assert_eq!(super::version_system::character_info(&[0xed, 0xa0, 0xbd, 0xed, 0xb9, 0x82], super::version_system::CharacterEncoding::Utf8).unwrap(), (6, 0x1f642, true));
     }
 
     #[test]
@@ -15912,9 +16025,9 @@ mod tests {
                 assert_eq!(vm.stack, [Value::Int(77), Value::Int(2)]);
             }
         }
-        assert_eq!(super::version_system::find_native_string("あああい".as_bytes(), "ああい".as_bytes(), 1).unwrap(), None);
-        assert_eq!(super::version_system::find_native_string(b"abc", b"", 0).unwrap(), Some(0));
-        assert_eq!(super::version_system::replace_native_string(b"abc", b"", b"x", 6, true).unwrap(), (b"abc".to_vec(), 0));
+        assert_eq!(super::version_system::find_native_string("あああい".as_bytes(), "ああい".as_bytes(), super::version_system::CharacterEncoding::Utf8).unwrap(), None);
+        assert_eq!(super::version_system::find_native_string(b"abc", b"", super::version_system::CharacterEncoding::Ascii).unwrap(), Some(0));
+        assert_eq!(super::version_system::replace_native_string(b"abc", b"", b"x", super::version_system::CharacterEncoding::Ascii).unwrap(), (b"abc".to_vec(), 0));
     }
 
     #[test]
@@ -15935,13 +16048,13 @@ mod tests {
             ("%.3d", i32::MIN, "-2147483648"),
         ] {
             vm.stack = vec![Value::Int(value)];
-            assert_eq!(vm.render_sprintf(format.as_bytes()).unwrap(), expected.as_bytes());
+            assert_eq!(render_sprintf_bytes(&mut vm, format.as_bytes()).unwrap(), expected.as_bytes());
             assert!(vm.stack.is_empty());
         }
         vm.stack = vec![Value::Int(3), Value::Int(3)];
-        assert_eq!(vm.render_sprintf(b"mask%.*d").unwrap(), b"mask003");
+        assert_eq!(render_sprintf_bytes(&mut vm, b"mask%.*d").unwrap(), b"mask003");
         assert!(vm.stack.is_empty());
-        assert!(vm.render_sprintf(b"%.999999999d").is_err());
+        assert!(render_sprintf_bytes(&mut vm, b"%.999999999d").is_err());
     }
 
     #[test]
@@ -17550,15 +17663,23 @@ mod tests {
         let mut api = SchedulingApi {
             system92_text_fragment_records: vec![System92TextFragmentRecord {
                 text: "日本語".into(),
+                encoding: None,
                 x: 17,
                 y: -9,
+            }, System92TextFragmentRecord {
+                text: "简".repeat(50),
+                encoding: Some(encoding_rs::GBK),
+                x: 20,
+                y: 30,
             }],
             ..Default::default()
         };
 
         vm.dispatch(&instruction, &mut api).unwrap();
 
-        assert_eq!(vm.stack, [Value::Int(1)]);
+        assert_eq!(vm.stack, [Value::Int(2)]);
+        assert_eq!(vm.read_c_string(destination + 128).unwrap(), "简".repeat(47));
+        assert_eq!(vm.read_c_string_bytes(destination + 128).unwrap().len(), 94);
         let encoded = encoding_rs::SHIFT_JIS.encode("日本語").0;
         for (index, byte) in encoded.iter().enumerate() {
             assert_eq!(
@@ -17729,7 +17850,7 @@ mod tests {
         let formatted = 0x0800_3100;
         vm.stack.clear();
         vm.stack.push(Value::Ptr(text_pointer));
-        let rendered = vm.render_sprintf(b"%s").unwrap();
+        let rendered = render_sprintf_bytes(&mut vm, b"%s").unwrap();
         vm.write_c_string_native_bytes(formatted, &rendered).unwrap();
         assert_eq!(vm.read_c_string(formatted).unwrap(), expected);
     }
@@ -20371,8 +20492,95 @@ mod tests {
                 vm.read_c_string_bytes(copied).unwrap(),
                 encoding_rs::SHIFT_JIS.encode(bitmap).0.as_ref(),
             );
-            assert!(vm.bcs_string_end(copied).is_none());
+            assert!(vm.guest_string_encoding(copied).is_none());
         }
+    }
+
+    #[test]
+    fn modern_fused_preserves_bcs_encoding_in_native_string_operations() {
+        use encoding_rs::{GBK, SHIFT_JIS, UTF_8};
+
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::ModernFused);
+        vm.set_game_encodings(SHIFT_JIS, GBK);
+        let (bcs, system, converted, formatted, copied) = (0x1800, 0x1900, 0x1a00, 0x1b00, 0x1c00);
+        let bytes = GBK.encode("母").0;
+        assert_eq!(bytes.as_ref(), [0xc4, 0xb8]);
+        assert!(std::str::from_utf8(&bytes).is_ok());
+        vm.write_raw_c_string_bytes(bcs, &bytes).unwrap();
+        vm.remember_guest_string(bcs, bytes.len() + 1, GBK);
+        vm.write_c_string(system, "ｸｸ").unwrap();
+
+        vm.stack = vec![Value::Ptr(bcs)];
+        assert_eq!(vm.try_builtin_sys_with_api(&mut TraceApi, 0x81, 0x27).unwrap(), Some(Value::Int(0)));
+        let character = test_instruction(0, 0x6c, "char", vec![0x6c], Vec::new());
+        vm.stack = vec![Value::Ptr(bcs)];
+        vm.dispatch(&character, &mut TraceApi).unwrap();
+        assert_eq!(vm.stack, [Value::Int(2), Value::Int(0xc4b8), Value::Int(1), Value::Int(0)]);
+        vm.stack = vec![Value::Ptr(system)];
+        vm.dispatch(&character, &mut TraceApi).unwrap();
+        assert_eq!(vm.stack, [Value::Int(1), Value::Int(0xb8), Value::Int(0), Value::Int(0)]);
+        assert_eq!(vm.read_c_string(system).unwrap(), "ｸｸ");
+
+        vm.stack = vec![Value::Ptr(converted), Value::Ptr(bcs)];
+        vm.try_builtin_sys_with_api(&mut TraceApi, 0x81, 0x21).unwrap();
+        vm.copy_buffer(copied, converted, "母".len() + 1).unwrap();
+        assert_eq!(vm.guest_string_encoding(copied), Some(UTF_8));
+        assert_eq!(vm.read_c_string(copied).unwrap(), "母");
+
+        vm.stack = vec![Value::Ptr(converted), Value::Ptr(bcs), Value::Int(2)];
+        assert_eq!(vm.try_builtin_sys_with_api(&mut TraceApi, 0x81, 0x20).unwrap(), Some(Value::Int(1)));
+        assert_eq!(vm.read_int(converted, 1).unwrap(), u32::from('母'));
+
+        let sprintf = test_instruction(0, 0x6f, "sprintf", vec![0x6f], Vec::new());
+        vm.stack = vec![
+            Value::Ptr(bcs), Value::Ptr(formatted), Value::Str("[%s]".into()),
+        ];
+        vm.dispatch(&sprintf, &mut TraceApi).unwrap();
+        assert_eq!(vm.read_c_string_bytes(formatted).unwrap(), GBK.encode("[母]").0.as_ref());
+        assert_eq!(vm.read_c_string(formatted).unwrap(), "[母]");
+
+        let find = test_instruction(0, 0x66, "find", vec![0x66], Vec::new());
+        vm.stack = vec![Value::Ptr(formatted), Value::Ptr(copied)];
+        vm.dispatch(&find, &mut TraceApi).unwrap();
+        assert_eq!(vm.stack, [Value::Int(1)]);
+
+        let replace = test_instruction(0, 0x67, "replace", vec![0x67], Vec::new());
+        vm.stack = vec![
+            Value::Ptr(converted), Value::Ptr(formatted), Value::Ptr(copied), Value::Str("A".into()),
+        ];
+        vm.dispatch(&replace, &mut TraceApi).unwrap();
+        assert_eq!(vm.stack, [Value::Int(1)]);
+        assert_eq!(vm.read_c_string(converted).unwrap(), "[A]");
+    }
+
+    #[test]
+    fn structured_history_keeps_bcs_field_bytes_and_system_names() {
+        let mut vm = Vm::new();
+        vm.set_game_encodings(encoding_rs::SHIFT_JIS, encoding_rs::GBK);
+        let (bcs, dst, copy) = (0x2000, 0x3000, 0x4000);
+        let text = "简".repeat(100);
+        let bytes = encoding_rs::GBK.encode(&text).0;
+        vm.write_raw_c_string_bytes(bcs, &bytes).unwrap();
+        vm.remember_guest_string(bcs, bytes.len() + 1, encoding_rs::GBK);
+
+        vm.stack.push(Value::Int(2));
+        vm.try_builtin_sys(0x80, 0x90).unwrap();
+        vm.stack.extend(std::iter::repeat_n(Value::Int(0), 9));
+        vm.stack.extend([
+            Value::Str("ｸｸ.arc".into()), Value::Str("scene".into()),
+            Value::Str(String::new()), Value::Ptr(bcs),
+        ]);
+        vm.try_builtin_sys(0x80, 0x94).unwrap();
+        vm.stack.extend([Value::Ptr(dst), Value::Int(0)]);
+        vm.try_builtin_sys(0x80, 0x95).unwrap();
+        vm.stack.push(Value::Ptr(dst));
+        vm.try_builtin_sys(0x80, 0x96).unwrap();
+        vm.stack.extend([Value::Ptr(copy), Value::Int(0)]);
+        vm.try_builtin_sys(0x80, 0x97).unwrap();
+        assert_eq!(vm.read_c_string_bytes(copy + 256).unwrap(), bytes.as_ref());
+        assert_eq!(vm.read_c_string(copy + 256).unwrap(), text);
+        assert_eq!(vm.read_c_string(copy + 160).unwrap(), "ｸｸ.arc");
     }
 
     #[test]
