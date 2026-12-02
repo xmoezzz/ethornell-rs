@@ -1,0 +1,72 @@
+# 0010. Cache BP API set detection by script fingerprint
+
+**Status** — Accepted
+
+**Date** — 2026-12-02
+
+## Context
+
+An API set is a known combination of BP instruction formats and native call
+contracts, including argument counts, immediate results, and procedures.
+ADR 0008 identifies these contracts from the original BGI executable. A
+wrapper such as SteamStub can leave the version resource readable while
+the native dispatch code is unavailable to the static inspector. The game
+archives can still provide BP scripts for API set selection.
+
+## Decision
+
+Use a confirmed executable layout first, including a compatible sibling
+runtime. An exact match for a previously confirmed pair of BP resources
+can also supply the profile when the executable layout is unavailable.
+For other games, compare the bootstrap and visible archived BP modules
+against the known API sets. Check instruction boundaries and static branch
+targets, call availability, and stack effects in the straight-line
+bootstrap prefix where the incoming stack is known.
+Keep display modes independently identified in an executable's data sections
+available to the selected profile.
+
+Select an API set when exactly one candidate matches. Cache a new result
+after the VM reaches a successful startup milestone. When analysis is
+inconclusive, report the original layout error for an identified Ethornell
+executable. Games without executable evidence retain the legacy default in
+that case. Conflicting declarations and other hard executable errors are
+reported directly. This extends the fallback in ADR 0008.
+
+The generated file is named `api-profile-<fingerprint>.toml`. The fingerprint
+is a 16-digit lowercase hexadecimal FNV-1a digest. Its inputs are the
+analysis revision, the bootstrap name and decoded bytes, and the
+archive-relative path, entry name, and decoded bytes of each analyzed BP
+module in sorted order. Each input is length-prefixed. Update the analysis
+revision when the selection rules or relevant API set contracts change.
+The TOML body contains one key, `api-set`, with the stable ID from the
+repository's API set table.
+
+### Storage by platform
+
+| Platform | Generated file location |
+|---|---|
+| Nintendo Switch | `sdmc:/switch/ethornell/saves/api-profile-<fingerprint>.toml` |
+| PS Vita | `ux0:data/ethornell/saves/api-profile-<fingerprint>.toml` |
+| iOS | App container `Library/Application Support/userdata/<game>/api-profile-<fingerprint>.toml` |
+| Android | App files directory `userdata/<game>/api-profile-<fingerprint>.toml` |
+| macOS | `~/Library/Application Support/Ethornell/api-profiles/` |
+| Windows | `%LOCALAPPDATA%/Ethornell/api-profiles/` |
+| Linux and FreeBSD | `$XDG_STATE_HOME/ethornell/api-profiles/` or `~/.local/state/ethornell/api-profiles/` |
+| Web | The user storage supplied by the page |
+
+Console builds use the existing saves backend and its interrupted-write
+recovery. Cache writes are best-effort. The portable text-encoding
+configuration, `config.toml`, stays alongside the game archives as defined
+by ADR 0009.
+
+## Consequences
+
+Games can reuse the selected API set across launches. Replacing a game in
+the Switch or Vita `game/` directory, changing a BP translation, or
+updating the analysis revision produces a different cache filename. Cache
+hits still read and decode the BP inputs to calculate the fingerprint, then
+skip the candidate analysis pass.
+
+The selected API set describes the behavior needed to run the observed
+scripts. New or ambiguous native contracts still require separate
+verification. See [the BP profile implementation](../../crates/ethornell-app/src/script_api_profile.rs).

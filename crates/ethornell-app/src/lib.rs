@@ -283,7 +283,10 @@ fn confirmed_native_profile(
         return Ok((profile, None));
     }
     match script_api_profile::detect(manager, script, bootstrap) {
-        Ok(Some(selected)) => return Ok(selected),
+        Ok(Some((mut selected, pending))) => {
+            selected.display_modes = profile.display_modes;
+            return Ok((selected, pending));
+        }
         Err(error) => tracing::warn!(%error, "could not analyze BP modules for API set selection"),
         Ok(None) => {}
     }

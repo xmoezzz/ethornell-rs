@@ -20,6 +20,8 @@ Install using VitaShell. Copy the original game into
 `ux0:data/ethornell/font.ttf`. Saves are separate at `ux0:data/ethornell/saves/`;
 diagnostics are in `player.log`. Put the optional
 [`config.toml`](../../README.md#game-configuration) inside `game/` beside the archives.
+An automatically selected BP API set is stored as
+`ux0:data/ethornell/saves/api-profile-<fingerprint>.toml`.
 
 Left stick moves the pointer: a light tilt for buttons, full tilt crosses
 the screen in under a second. Cross clicks, Circle sends Escape, Square
