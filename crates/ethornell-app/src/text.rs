@@ -322,20 +322,22 @@ impl RuntimeTraceApi {
                             color,
                         )
                         .is_some();
-                tracing::info!(
-                    target,
-                    x,
-                    y,
-                    size,
-                    spacing,
-                    horizontal_scale,
-                    style_mode = ?(args.len() == 15).then(|| value_to_i32(&args[0])),
-                    packed_color = format_args!("0x{packed_color:06X}"),
-                    rasterized,
-                    pixel_stats = ?self.graph_bitmap_pixel_stats(target),
-                    text = %normalized,
-                    "GraphDrawBitmapText"
-                );
+                if tracing::enabled!(tracing::Level::INFO) {
+                    tracing::info!(
+                        target,
+                        x,
+                        y,
+                        size,
+                        spacing,
+                        horizontal_scale,
+                        style_mode = ?(args.len() == 15).then(|| value_to_i32(&args[0])),
+                        packed_color = format_args!("0x{packed_color:06X}"),
+                        rasterized,
+                        pixel_stats = ?self.graph_bitmap_pixel_stats(target),
+                        text = %normalized,
+                        "GraphDrawBitmapText"
+                    );
+                }
                 self.trace_graph(format!(
                     "draw text into bitmap #{target} at ({x},{y}) rasterized={rasterized} {normalized:?}"
                 ));

@@ -82,7 +82,7 @@ pub(crate) fn target_decode_resource(bytes: &[u8], offset: u32, length: u32) -> 
             Ok(decoded) if decoded.len() == size => Cow::Owned(decoded),
             _ => return Err(5),
         }
-    } else if bytes.starts_with(b"CompressedBG___") {
+    } else if ethornell_image::is_cbg_header(bytes) {
         match ethornell_image::decode_cbg_native_buffer(bytes) {
             Ok(decoded) => Cow::Owned(decoded),
             Err(_) => return Err(5),

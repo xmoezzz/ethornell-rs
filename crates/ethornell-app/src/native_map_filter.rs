@@ -28,6 +28,7 @@ pub(crate) struct FilterCacheSignature {
     items: Vec<RuntimeGraphDrawItem>,
     revisions: Vec<(String, u64)>,
     filters: Vec<(i32, NativeFilter, i32, Option<(String, u64, Option<RuntimeClipRect>)>)>,
+    effectors: Vec<crate::native_effector::EffectorCacheKey>,
 }
 
 /// The composited display prefix below the first destination-reading effect.
@@ -403,12 +404,15 @@ impl RuntimeTraceApi {
         let first_effect = items.iter().position(is_effect).unwrap_or(last_effect);
         items.truncate(last_effect + 1);
         let (w, h) = snapshot::runtime_frame_size(self);
-        // Feedback effectors and landscapes must keep ticking even with
-        // unchanged inputs. Cache only ordinary filters, whose output is a
-        // pure function of this display prefix and its resource revisions.
+        // Feedback effectors (mode 4) and landscapes must keep ticking even with
+        // unchanged inputs. Cache ordinary filters and pure effectors (modes 0..=3),
+        // whose output is a pure function of this display prefix and their inputs.
         let cacheable = items.iter().all(|item| {
             !item.key.starts_with("runtime:landscape:")
-                && !item.owner_object.is_some_and(|o| self.native_effector_rasters.contains_key(&o))
+                && !item.owner_object.is_some_and(|o| {
+                    self.native_effector_rasters.contains_key(&o)
+                        && self.effector_cache_key(o).is_none()
+                })
         });
         let mut signature = cacheable.then(|| {
             let mut revisions = items.iter().map(|item| {
@@ -426,7 +430,14 @@ impl RuntimeTraceApi {
                 }
                 Some((object, state, parameter, mask))
             }).collect();
-            FilterCacheSignature { size: (w, h), items: items.clone(), revisions, filters }
+            let effectors = items.iter().filter_map(|item| {
+                let object = item.owner_object?;
+                if !self.native_effector_rasters.contains_key(&object) {
+                    return None;
+                }
+                self.effector_cache_key(object)
+            }).collect();
+            FilterCacheSignature { size: (w, h), items: items.clone(), revisions, filters, effectors }
         });
         if signature.is_some() && self.native_filter_cache == signature {
             return;
@@ -688,6 +699,107 @@ mod tests {
         assert_eq!(
             &snapshot::compose_runtime_frame(&api, false).rgba[..4],
             &[0, 0, 255, 255]
+        );
+    }
+
+    #[test]
+    fn lower_priority_filters_stay_behind_backgrounds() {
+        let manager = ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = RuntimeTraceApi::new(manager);
+        api.screen_width = 1;
+        api.screen_height = 1;
+        for (background, kind) in [
+            (10, NativeDisplayKind::BackF),
+            (11, NativeDisplayKind::BackMl),
+        ] {
+            api.display_tree.register(background, kind);
+            api.store_graph_image(
+                "verify:opaque-bg".into(),
+                DecodedImage {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![0, 0, 0, 255],
+                },
+            );
+            api.install_native_map_filter_layer(background, "verify:opaque-bg".into(), 1, 1);
+            api.graph_layers.get_mut(&background).unwrap().z = 1152;
+            let filter = GraphApi::call_graph(
+                &mut api,
+                &mut NativeCallFrame::new(
+                    NativeOpcode {
+                        group: 0x90,
+                        id: 0x60,
+                    },
+                    Vec::new(),
+                ),
+            )
+            .unwrap()
+            .as_i32();
+            api.configure_native_filter(0x66, &[filter, 3, 0xffffff, -1, 0, 256, 200])
+                .unwrap();
+            let raw = api.graph_draw_items();
+            assert_eq!(
+                raw.iter().map(|item| item.owner_object).collect::<Vec<_>>(),
+                [Some(filter), Some(background)]
+            );
+            assert_eq!(
+                snapshot::compose_runtime_frame(&api, false).rgba,
+                [0, 0, 0, 255],
+                "{kind:?}"
+            );
+            api.graph_layers.remove(&background);
+            api.graph_layers.remove(&filter);
+        }
+    }
+
+    #[test]
+    fn filter_base_keeps_layers_below_additive_and_transparent_items() {
+        let manager = ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = RuntimeTraceApi::new(manager);
+        api.screen_width = 1;
+        api.screen_height = 1;
+        for (layer, key, pixel) in [
+            (10, "verify:under", [80, 0, 0, 255]),
+            (11, "verify:over", [0, 40, 0, 0]),
+        ] {
+            api.store_graph_image(
+                key.into(),
+                DecodedImage {
+                    width: 1,
+                    height: 1,
+                    rgba: pixel.to_vec(),
+                },
+            );
+            api.install_native_map_filter_layer(layer, key.into(), 1, 1);
+            api.graph_layers.get_mut(&layer).unwrap().z = layer;
+        }
+        let overlay = api.graph_object_properties.entry(11).or_default();
+        overlay.blend_mode = 2;
+        overlay.format_resource = Some(22);
+        api.bitmap_formats.insert(22, 1);
+        let filter = GraphApi::call_graph(
+            &mut api,
+            &mut NativeCallFrame::new(
+                NativeOpcode {
+                    group: 0x90,
+                    id: 0x60,
+                },
+                Vec::new(),
+            ),
+        )
+        .unwrap()
+        .as_i32();
+        api.configure_native_filter(0x66, &[filter, 0, 0, -1, 0, 0, 32])
+            .unwrap();
+        let additive = api.native_filter_base.as_ref().unwrap().frame.rgba.clone();
+        let overlay = api.graph_object_properties.get_mut(&11).unwrap();
+        overlay.blend_mode = 128;
+        overlay.format_resource = None;
+        api.refresh_native_filters();
+        let transparent = api.native_filter_base.as_ref().unwrap().frame.rgba.clone();
+        assert_eq!(
+            (additive, transparent),
+            (vec![80, 40, 0, 255], vec![80, 0, 0, 255])
         );
     }
 
