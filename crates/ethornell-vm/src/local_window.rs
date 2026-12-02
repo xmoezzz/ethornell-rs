@@ -426,6 +426,20 @@ impl LocalWindow {
         outgoing: [RegionSpans; 2],
     ) {
         debug_assert_eq!(live.len(), WINDOW_BYTES);
+        // A whole-buffer borrow (DerefMut, resize) marks a region fully dirty,
+        // and the parked spans become the live marks again when the thread
+        // resumes, so every later switch of that thread would copy, clear and
+        // restore the whole 12 MiB window. Rescan a heavily marked region for
+        // the pages actually in use before parking it; the scan costs far less
+        // than moving the region out and back.
+        const RESCAN_BYTES: usize = 256 * 1024;
+        let mut outgoing = outgoing;
+        if outgoing[0].byte_len() > RESCAN_BYTES {
+            outgoing[0] = nonzero_spans(&live[..REGION_BYTES]);
+        }
+        if outgoing[1].byte_len() > RESCAN_BYTES {
+            outgoing[1] = nonzero_spans(&live[REGION_BYTES..]);
+        }
         scratch.clear();
         append_spans(scratch, &live[..REGION_BYTES], &outgoing[0]);
         let data_len = scratch.len();
@@ -743,5 +757,50 @@ mod tests {
         let mut copied = vec![0; WINDOW_BYTES];
         compact.restore(&mut copied);
         assert_eq!(copied, restored);
+    }
+
+    #[test]
+    fn fully_marked_regions_park_only_the_bytes_in_use() {
+        let mut live = vec![0u8; WINDOW_BYTES];
+        live[100..4000].fill(7);
+        live[REGION_BYTES + 10..REGION_BYTES + 200_000].fill(9);
+        let original = live.clone();
+        let mut window = LocalWindow::default();
+        let mut scratch = Vec::new();
+        let full = [
+            RegionSpans::full(REGION_BYTES),
+            RegionSpans::full(CODE_BYTES),
+        ];
+        window.exchange_spanned(&mut live, &mut scratch, full);
+        assert!(live.iter().all(|&byte| byte == 0));
+        assert_eq!(window.spans()[0].as_slice(), &[[0, 4000]]);
+        assert_eq!(window.spans()[1].as_slice(), &[[0, 200_000]]);
+        assert_eq!(window.bytes.len(), 4000 + 200_000);
+        window.exchange_spanned(&mut live, &mut scratch, [RegionSpans::default(); 2]);
+        assert_eq!(live, original);
+    }
+
+    // cargo test --release -p ethornell-vm bench_exchange_with_fully_marked_spans -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_exchange_with_fully_marked_spans() {
+        let mut live = vec![0u8; WINDOW_BYTES];
+        live[100..4000].fill(7);
+        live[REGION_BYTES + 10..REGION_BYTES + 200_000].fill(9);
+        let mut window = LocalWindow::default();
+        let mut scratch = Vec::new();
+        let full = [
+            RegionSpans::full(REGION_BYTES),
+            RegionSpans::full(CODE_BYTES),
+        ];
+        let started = std::time::Instant::now();
+        for _ in 0..200 {
+            window.exchange_spanned(&mut live, &mut scratch, full);
+            let spans = window.spans();
+            window.exchange_spanned(&mut live, &mut scratch, spans);
+        }
+        eprintln!("per switch pair {:?}", started.elapsed() / 200);
+        assert_eq!(live[150], 7);
+        assert_eq!(live[REGION_BYTES + 100], 9);
     }
 }
