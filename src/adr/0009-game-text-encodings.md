@@ -32,8 +32,8 @@ configured code page directly. A missing file uses the defaults. A malformed
 configuration or unsupported code page is a startup error.
 
 Native execution retains BCS bytes at their original offsets. Typed reads
-decode those bytes with `nls`, and guest string and block copies carry the
-BCS code page when they copy a complete string. Native string conversion,
+decode those bytes with the resource's code page. Guest string and block
+copies carry that code page when they copy a complete string. Native string conversion,
 formatting, and history operations use the code page associated with the
 source bytes. A native conversion that explicitly produces UTF-8 records
 that result as UTF-8, including when native UTF-8 mode is disabled.
@@ -43,6 +43,11 @@ splitting characters.
 The desktop command-line and environment encoding overrides apply to
 `nls`. The hosted GBK switch remains a fallback for `nls` when that key
 is absent.
+
+For a translation that replaces only some scripts, `[game.script_nls]` can
+override `nls` for individual BCS resources. Its keys are the archive entry
+names, including any extension. Lookup is ASCII case-insensitive. Resources
+without an entry inherit the scenario default.
 
 ## Consequences
 
