@@ -202,7 +202,6 @@ pub struct Renderer<'w> {
     nearest_sampler: wgpu::Sampler,
     textures: BTreeMap<TextureId, TextureRecord>,
     text_cache: BTreeMap<TextCacheKey, TextureHandle>,
-    glyph_cache: GlyphBitmapCache,
     next_texture_id: TextureId,
     commands: Vec<RenderCommand>,
     font: FontArc,
@@ -434,7 +433,6 @@ impl<'w> Renderer<'w> {
             nearest_sampler,
             textures: BTreeMap::new(),
             text_cache: BTreeMap::new(),
-            glyph_cache: GlyphBitmapCache::default(),
             next_texture_id: 1,
             commands: Vec::new(),
             font,
@@ -960,7 +958,7 @@ impl<'w> Renderer<'w> {
                             line_height,
                             color,
                             &styles,
-                            Some(&mut self.glyph_cache),
+                            None,
                         );
                         if let Some(glow) = glow {
                             image = apply_text_glow(&image, glow);

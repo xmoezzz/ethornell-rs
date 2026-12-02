@@ -57,6 +57,7 @@ pub struct Renderer<'w> {
     gpu: NativeGpu,
     textures: BTreeMap<TextureId, Texture>,
     text_cache: BTreeMap<TextKey, TextureHandle>,
+    #[cfg(target_os = "vita")]
     glyph_cache: GlyphBitmapCache,
     next: TextureId,
     font: FontArc,
@@ -166,6 +167,7 @@ impl Renderer<'static> {
             gpu,
             textures: BTreeMap::new(),
             text_cache: BTreeMap::new(),
+            #[cfg(target_os = "vita")]
             glyph_cache: GlyphBitmapCache::default(),
             next: 1,
             font,
@@ -496,7 +498,10 @@ impl Renderer<'_> {
                         line_height,
                         color,
                         &styles,
+                        #[cfg(target_os = "vita")]
                         Some(&mut self.glyph_cache),
+                        #[cfg(not(target_os = "vita"))]
+                        None,
                     );
                     if let Some(glow) = glow {
                         img = apply_text_glow(&img, glow);
