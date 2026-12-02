@@ -384,33 +384,82 @@ fn modern_blur_horizontal_rows(
     reciprocal: u32,
     clamp: bool,
 ) {
-    let row_bytes = w * 4;
+    let src_px = src_rgba.as_chunks::<4>().0;
+    let dst_px = out_rgba.as_chunks_mut::<4>().0;
     let length = w as i32;
-    for (local_line, out_row) in out_rgba.chunks_exact_mut(row_bytes).enumerate() {
+    let r = radius as usize;
+    let left_end = r.min(w);
+    let right_start = w.saturating_sub(r + 1).max(left_end);
+    for (local_line, out_row) in dst_px.chunks_exact_mut(w).enumerate() {
         let line = y_start + local_line;
-        let src_row = &src_rgba[line * row_bytes..(line + 1) * row_bytes];
-        let sample = |position: i32, channel: usize| -> u32 {
-            let position = if clamp {
-                position.clamp(0, length - 1)
+        let row = &src_px[line * w..(line + 1) * w];
+        let sample = |position: i32| -> [u32; 4] {
+            let p = if clamp {
+                position.clamp(0, length - 1) as usize
             } else if position < 0 || position >= length {
-                return 0;
+                return [0; 4];
             } else {
-                position
+                position as usize
             };
-            u32::from(src_row[position as usize * 4 + channel] >> 1)
+            let px = row[p];
+            [
+                u32::from(px[0] >> 1),
+                u32::from(px[1] >> 1),
+                u32::from(px[2] >> 1),
+                u32::from(px[3] >> 1),
+            ]
         };
         let mut sums = [0u32; 4];
         for position in -radius..=radius {
-            for c in 0..4 {
-                sums[c] += sample(position, c);
-            }
+            let s = sample(position);
+            sums[0] += s[0];
+            sums[1] += s[1];
+            sums[2] += s[2];
+            sums[3] += s[3];
         }
-        for position in 0..length {
-            let base = position as usize * 4;
-            for c in 0..4 {
-                out_row[base + c] = ((sums[c] * reciprocal) >> 16).min(255) as u8;
-                sums[c] = sums[c] - sample(position - radius, c) + sample(position + radius + 1, c);
-            }
+        for x in 0..left_end {
+            out_row[x] = [
+                ((sums[0] * reciprocal) >> 16).min(255) as u8,
+                ((sums[1] * reciprocal) >> 16).min(255) as u8,
+                ((sums[2] * reciprocal) >> 16).min(255) as u8,
+                ((sums[3] * reciprocal) >> 16).min(255) as u8,
+            ];
+            let xi = x as i32;
+            let old = sample(xi - radius);
+            let add = sample(xi + radius + 1);
+            sums[0] = sums[0] - old[0] + add[0];
+            sums[1] = sums[1] - old[1] + add[1];
+            sums[2] = sums[2] - old[2] + add[2];
+            sums[3] = sums[3] - old[3] + add[3];
+        }
+        for x in left_end..right_start {
+            out_row[x] = [
+                ((sums[0] * reciprocal) >> 16).min(255) as u8,
+                ((sums[1] * reciprocal) >> 16).min(255) as u8,
+                ((sums[2] * reciprocal) >> 16).min(255) as u8,
+                ((sums[3] * reciprocal) >> 16).min(255) as u8,
+            ];
+            let old = row[x - r];
+            let add = row[x + r + 1];
+            sums[0] = sums[0] - u32::from(old[0] >> 1) + u32::from(add[0] >> 1);
+            sums[1] = sums[1] - u32::from(old[1] >> 1) + u32::from(add[1] >> 1);
+            sums[2] = sums[2] - u32::from(old[2] >> 1) + u32::from(add[2] >> 1);
+            sums[3] = sums[3] - u32::from(old[3] >> 1) + u32::from(add[3] >> 1);
+        }
+        for x in right_start..w {
+            out_row[x] = [
+                ((sums[0] * reciprocal) >> 16).min(255) as u8,
+                ((sums[1] * reciprocal) >> 16).min(255) as u8,
+                ((sums[2] * reciprocal) >> 16).min(255) as u8,
+                ((sums[3] * reciprocal) >> 16).min(255) as u8,
+            ];
+            let xi = x as i32;
+            let old = sample(xi - radius);
+            let add = sample(xi + radius + 1);
+            sums[0] = sums[0] - old[0] + add[0];
+            sums[1] = sums[1] - old[1] + add[1];
+            sums[2] = sums[2] - old[2] + add[2];
+            sums[3] = sums[3] - old[3] + add[3];
         }
     }
 }
@@ -426,11 +475,10 @@ fn modern_blur_vertical_band(
     reciprocal: u32,
     clamp: bool,
 ) {
-    let row_bytes = w * 4;
-    let band_bytes = band_w * 4;
-    let x_byte_start = x_start * 4;
+    let src_px = src_rgba.as_chunks::<4>().0;
+    let dst_px = out_band.as_chunks_mut::<4>().0;
     let length = h as i32;
-    let row_slice = |y: i32| -> Option<&[u8]> {
+    let row_slice = |y: i32| -> Option<&[[u8; 4]]> {
         let ry = if clamp {
             y.clamp(0, length - 1) as usize
         } else if y < 0 || y >= length {
@@ -438,39 +486,82 @@ fn modern_blur_vertical_band(
         } else {
             y as usize
         };
-        let base = ry * row_bytes + x_byte_start;
-        Some(&src_rgba[base..base + band_bytes])
+        let base = ry * w + x_start;
+        Some(&src_px[base..base + band_w])
     };
     let mut sums = vec![[0u32; 4]; band_w];
     for y in -radius..=radius {
         if let Some(row) = row_slice(y) {
-            for (sum, px) in sums.iter_mut().zip(row.chunks_exact(4)) {
-                for c in 0..4 {
-                    sum[c] += u32::from(px[c] >> 1);
-                }
+            for (sum, &px) in sums.iter_mut().zip(row.iter()) {
+                sum[0] += u32::from(px[0] >> 1);
+                sum[1] += u32::from(px[1] >> 1);
+                sum[2] += u32::from(px[2] >> 1);
+                sum[3] += u32::from(px[3] >> 1);
             }
         }
     }
     for y in 0..length {
-        let out_row = &mut out_band[y as usize * band_bytes..(y as usize + 1) * band_bytes];
-        for (sum, out_px) in sums.iter().zip(out_row.chunks_exact_mut(4)) {
-            for c in 0..4 {
-                out_px[c] = ((sum[c] * reciprocal) >> 16).min(255) as u8;
-            }
-        }
-        if y + 1 < length {
-            if let Some(sub_row) = row_slice(y - radius) {
-                for (sum, px) in sums.iter_mut().zip(sub_row.chunks_exact(4)) {
-                    for c in 0..4 {
-                        sum[c] -= u32::from(px[c] >> 1);
-                    }
+        let out_row = &mut dst_px[y as usize * band_w..(y as usize + 1) * band_w];
+        let sub_row = (y + 1 < length).then(|| row_slice(y - radius)).flatten();
+        let add_row = (y + 1 < length).then(|| row_slice(y + radius + 1)).flatten();
+        match (sub_row, add_row) {
+            (Some(old_r), Some(add_r)) => {
+                for (((out, sum), &old), &add) in out_row
+                    .iter_mut()
+                    .zip(sums.iter_mut())
+                    .zip(old_r.iter())
+                    .zip(add_r.iter())
+                {
+                    *out = [
+                        ((sum[0] * reciprocal) >> 16).min(255) as u8,
+                        ((sum[1] * reciprocal) >> 16).min(255) as u8,
+                        ((sum[2] * reciprocal) >> 16).min(255) as u8,
+                        ((sum[3] * reciprocal) >> 16).min(255) as u8,
+                    ];
+                    sum[0] = sum[0] - u32::from(old[0] >> 1) + u32::from(add[0] >> 1);
+                    sum[1] = sum[1] - u32::from(old[1] >> 1) + u32::from(add[1] >> 1);
+                    sum[2] = sum[2] - u32::from(old[2] >> 1) + u32::from(add[2] >> 1);
+                    sum[3] = sum[3] - u32::from(old[3] >> 1) + u32::from(add[3] >> 1);
                 }
             }
-            if let Some(add_row) = row_slice(y + radius + 1) {
-                for (sum, px) in sums.iter_mut().zip(add_row.chunks_exact(4)) {
-                    for c in 0..4 {
-                        sum[c] += u32::from(px[c] >> 1);
-                    }
+            (Some(old_r), None) => {
+                for ((out, sum), &old) in out_row.iter_mut().zip(sums.iter_mut()).zip(old_r.iter())
+                {
+                    *out = [
+                        ((sum[0] * reciprocal) >> 16).min(255) as u8,
+                        ((sum[1] * reciprocal) >> 16).min(255) as u8,
+                        ((sum[2] * reciprocal) >> 16).min(255) as u8,
+                        ((sum[3] * reciprocal) >> 16).min(255) as u8,
+                    ];
+                    sum[0] -= u32::from(old[0] >> 1);
+                    sum[1] -= u32::from(old[1] >> 1);
+                    sum[2] -= u32::from(old[2] >> 1);
+                    sum[3] -= u32::from(old[3] >> 1);
+                }
+            }
+            (None, Some(add_r)) => {
+                for ((out, sum), &add) in out_row.iter_mut().zip(sums.iter_mut()).zip(add_r.iter())
+                {
+                    *out = [
+                        ((sum[0] * reciprocal) >> 16).min(255) as u8,
+                        ((sum[1] * reciprocal) >> 16).min(255) as u8,
+                        ((sum[2] * reciprocal) >> 16).min(255) as u8,
+                        ((sum[3] * reciprocal) >> 16).min(255) as u8,
+                    ];
+                    sum[0] += u32::from(add[0] >> 1);
+                    sum[1] += u32::from(add[1] >> 1);
+                    sum[2] += u32::from(add[2] >> 1);
+                    sum[3] += u32::from(add[3] >> 1);
+                }
+            }
+            (None, None) => {
+                for (out, sum) in out_row.iter_mut().zip(sums.iter()) {
+                    *out = [
+                        ((sum[0] * reciprocal) >> 16).min(255) as u8,
+                        ((sum[1] * reciprocal) >> 16).min(255) as u8,
+                        ((sum[2] * reciprocal) >> 16).min(255) as u8,
+                        ((sum[3] * reciprocal) >> 16).min(255) as u8,
+                    ];
                 }
             }
         }
@@ -485,13 +576,20 @@ fn modern_blur_pass(source: &DecodedImage, alpha: i32, vertical: bool, clamp: bo
     let h = source.height as usize;
     let row_bytes = w * 4;
     let mut output = crate::native_map_filter::blank(source.width, source.height);
-    let threads = if w * h >= 65_536 {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-    } else {
-        1
+    let max_workers = {
+        #[cfg(target_os = "vita")]
+        {
+            3usize
+        }
+        #[cfg(not(target_os = "vita"))]
+        {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(8)
+        }
     };
+    let threads = if w * h >= 65_536 { max_workers } else { 1 };
     if !vertical {
         let threads = threads.min(h).max(1);
         if threads <= 1 {
@@ -499,15 +597,37 @@ fn modern_blur_pass(source: &DecodedImage, alpha: i32, vertical: bool, clamp: bo
         } else {
             let rows_per_chunk = h.div_ceil(threads);
             let chunk_bytes = rows_per_chunk * row_bytes;
+            let src_rgba = &source.rgba;
+            let jobs: std::sync::Mutex<Vec<(usize, &mut [u8])>> = std::sync::Mutex::new(
+                output
+                    .rgba
+                    .chunks_mut(chunk_bytes)
+                    .enumerate()
+                    .map(|(idx, chunk)| (idx * rows_per_chunk, chunk))
+                    .rev()
+                    .collect(),
+            );
+            let run_worker = || loop {
+                let job = {
+                    let mut guard = jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.pop()
+                };
+                let Some((y_start, chunk)) = job else { break };
+                modern_blur_horizontal_rows(src_rgba, chunk, w, y_start, radius, reciprocal, clamp);
+            };
             std::thread::scope(|scope| {
-                for (idx, chunk) in output.rgba.chunks_mut(chunk_bytes).enumerate() {
-                    let y_start = idx * rows_per_chunk;
-                    let src_rgba = &source.rgba;
-                    scope.spawn(move || {
-                        modern_blur_horizontal_rows(
-                            src_rgba, chunk, w, y_start, radius, reciprocal, clamp,
-                        );
-                    });
+                let mut handles = Vec::with_capacity(threads.saturating_sub(1));
+                for _ in 0..threads.saturating_sub(1) {
+                    if let Ok(handle) = std::thread::Builder::new()
+                        .stack_size(128 * 1024)
+                        .spawn_scoped(scope, || run_worker())
+                    {
+                        handles.push(handle);
+                    }
+                }
+                run_worker();
+                for handle in handles {
+                    let _ = handle.join();
                 }
             });
         }
@@ -524,15 +644,37 @@ fn modern_blur_pass(source: &DecodedImage, alpha: i32, vertical: bool, clamp: bo
                 bands.push((x, bw, vec![0u8; h * bw * 4]));
                 x += bw;
             }
+            let src_rgba = &source.rgba;
+            let jobs: std::sync::Mutex<Vec<(usize, usize, &mut [u8])>> = std::sync::Mutex::new(
+                bands
+                    .iter_mut()
+                    .map(|(x_start, bw, buf)| (*x_start, *bw, buf.as_mut_slice()))
+                    .rev()
+                    .collect(),
+            );
+            let run_worker = || loop {
+                let job = {
+                    let mut guard = jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.pop()
+                };
+                let Some((x_start, bw, band_buf)) = job else { break };
+                modern_blur_vertical_band(
+                    src_rgba, band_buf, w, h, x_start, bw, radius, reciprocal, clamp,
+                );
+            };
             std::thread::scope(|scope| {
-                let src_rgba = &source.rgba;
-                for (x_start, bw, band_buf) in &mut bands {
-                    let (x_start, bw) = (*x_start, *bw);
-                    scope.spawn(move || {
-                        modern_blur_vertical_band(
-                            src_rgba, band_buf, w, h, x_start, bw, radius, reciprocal, clamp,
-                        );
-                    });
+                let mut handles = Vec::with_capacity(threads.saturating_sub(1));
+                for _ in 0..threads.saturating_sub(1) {
+                    if let Ok(handle) = std::thread::Builder::new()
+                        .stack_size(128 * 1024)
+                        .spawn_scoped(scope, || run_worker())
+                    {
+                        handles.push(handle);
+                    }
+                }
+                run_worker();
+                for handle in handles {
+                    let _ = handle.join();
                 }
             });
             for (x_start, bw, band_buf) in &bands {
