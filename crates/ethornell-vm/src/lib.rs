@@ -1743,6 +1743,10 @@ pub trait GraphApi {
         false
     }
 
+    fn set_window_text_overlay_mask(&mut self, _window: i32, _enabled: bool) -> bool {
+        false
+    }
+
     fn graph_input_object_exists(&self, _object: i32) -> bool {
         false
     }
@@ -4613,14 +4617,8 @@ impl Vm {
                 {
                     let mode = self.pop_int()?;
                     let window = self.pop_int()?;
-                    if !api.graph_window_exists(window) {
+                    if !api.set_window_text_overlay_mask(window, mode != 0) {
                         return Err(VmError::Runtime("無効なウィンドウハンドルが指定されました".into()));
-                    }
-                    // Mode zero selects direct text composition, the
-                    // compositor's default path. Nonzero uses a separate
-                    // pass incorporating the window's auxiliary bitmaps.
-                    if mode != 0 {
-                        return Err(VmError::Runtime(format!("unsupported legacy window text composition mode {mode}")));
                     }
                     Some(Value::None)
                 } else {

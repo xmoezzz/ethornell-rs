@@ -30714,6 +30714,18 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
         Self::is_window_surface_handle(window) && self.graph_surfaces.contains_key(&window)
     }
 
+    fn set_window_text_overlay_mask(&mut self, window: i32, enabled: bool) -> bool {
+        if !Self::is_window_surface_handle(window) {
+            return false;
+        }
+        let Some(surface) = self.graph_surfaces.get_mut(&window) else {
+            return false;
+        };
+        surface.mask_text_under_overlays = enabled;
+        self.graph_redraw_requested = Some(false);
+        true
+    }
+
     fn graph_input_object_exists(&self, object: i32) -> bool {
         self.graph_input_objects.contains_key(&object)
     }

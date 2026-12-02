@@ -358,6 +358,8 @@ pub(crate) struct RuntimeSurface {
     /// CDspObjWindow+0x3C0/+0x3C4/+0x3C8. The target stores one of six
     /// permutations of the three window composition passes.
     pub(crate) composition_order: [i32; 3],
+    /// Early windows clear their text under active selection overlays when set.
+    pub(crate) mask_text_under_overlays: bool,
     /// Native blend selector written by Graph90:85.
     pub(crate) blend_mode: i32,
     /// CDspObjWindow+956. When set, the backing bitmap and child layers are
@@ -396,6 +398,7 @@ impl RuntimeSurface {
             valid_bottom: height.max(1.0).round() as i32 - 1,
             resource_id: None,
             composition_order: [0, 1, 2],
+            mask_text_under_overlays: false,
             blend_mode: 0,
             isolated_group: false,
             line_spacing_percent: 0,
