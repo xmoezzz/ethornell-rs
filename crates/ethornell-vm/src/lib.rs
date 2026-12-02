@@ -4598,8 +4598,9 @@ impl Vm {
                 next_pc = self.jump_target_index(dest_program_index, 0x10)?;
             }
             BpOpcode::Known { code: 0x90 | 0x91 | 0x92, .. } => {
-                let id = instruction.raw.get(1).copied().unwrap_or_default() as u16;
-                self.note_call("graph", code, id);
+                let raw_id = instruction.raw.get(1).copied().unwrap_or_default() as u16;
+                self.note_call("graph", code, raw_id);
+                let (code, id) = native_abi::canonical_graph_call(self.native_abi_profile, code, raw_id);
                 api.observe_dispatch(NativeOpcode { group: code, id });
                 if fail_on_stub
                     && !self.effective_strict_support(NativeOpcode { group: code, id })

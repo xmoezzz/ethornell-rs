@@ -33,6 +33,7 @@ pub enum NativeAbiProfile {
     /// version resource's Compatibility 1.72 alone does not select this
     /// profile.
     ModernFused,
+    LegacyWindowText,
 }
 
 impl NativeAbiProfile {
@@ -45,11 +46,41 @@ impl NativeAbiProfile {
     }
 
     pub fn supports_graph91_resource_mode(self) -> bool {
-        self != Self::Tayutama
+        !matches!(self, Self::Tayutama | Self::LegacyWindowText)
+    }
+}
+
+/// Translate legacy window selectors before interpreting their operand stack.
+pub const fn canonical_graph_call(profile: NativeAbiProfile, group: u8, id: u16) -> (u8, u16) {
+    if matches!(profile, NativeAbiProfile::LegacyWindowText) && group == 0x90 {
+        match id {
+            0x87 => (0x91, 0x88),
+            0x89 => (0x91, 0x8a),
+            0x8a => (0x91, 0x89),
+            _ => (group, id),
+        }
+    } else {
+        (group, id)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_window_text_reuses_font_style_and_spacing_contracts() {
+    for (old, new) in [(0x87, 0x88), (0x89, 0x8a), (0x8a, 0x89)] {
+        assert_eq!(
+            lookup_profile(NativeAbiProfile::LegacyWindowText, 0x90, old),
+            lookup(0x91, new),
+        );
+        assert_eq!(
+            lookup_profile(NativeAbiProfile::Tayutama, 0x90, old),
+            lookup(0x90, old),
+        );
     }
 }
 
 pub fn lookup_profile(profile: NativeAbiProfile, group:u8, id:u16)->Option<NativeCallAbi> {
+    let (group, id) = canonical_graph_call(profile, group, id);
     if matches!(profile, NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused) {
         let extension = match (group,id) {
             (0x80,0x03|0x9f|0xec) | (0x81,0xd8) => Some((2,1)),

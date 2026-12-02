@@ -12,6 +12,7 @@ struct Capabilities {
     fused_bp: bool,
     legacy_graph_extensions: bool,
     legacy_utf8_strings: bool,
+    legacy_window_text: bool,
 }
 
 /// BGI's declared compatibility line is a baseline, not a complete native ABI.
@@ -113,9 +114,13 @@ struct Executable<'a> {
 
 impl<'a> Executable<'a> {
     fn code(&self, va: u64) -> Option<&'a [u8]> {
+        self.mapped_bytes(va, true)
+    }
+
+    fn mapped_bytes(&self, va: u64, executable: bool) -> Option<&'a [u8]> {
         let rva = u32::try_from(va.checked_sub(self.base)?).ok()?;
         let section = self.pe.section_headers().iter().find(|s| {
-            s.Characteristics & 0x20000000 != 0
+            (!executable || s.Characteristics & 0x20000000 != 0)
                 && rva >= s.VirtualAddress
                 && rva - s.VirtualAddress < s.SizeOfRawData
         })?;
@@ -174,6 +179,40 @@ impl<'a> Executable<'a> {
                 self.code(address).map(|_| address)
             })
             .collect()
+    }
+
+    fn legacy_window_text(&self, graph: u64) -> bool {
+        let Some(code) = self.code(graph) else { return false };
+        code[..code.len().min(192)].windows(7).any(|instruction| {
+            // call dword ptr [esi*4 + table]
+            if !instruction.starts_with(&[0xff, 0x14, 0xb5]) {
+                return false;
+            }
+            let address = u32::from_le_bytes(instruction[3..].try_into().unwrap());
+            let Some(table) = self.mapped_bytes(u64::from(address), false) else {
+                return false;
+            };
+            let handler = |selector: usize| -> Option<u64> {
+                let cursor = selector * 4;
+                Some(u64::from(u32::from_le_bytes(
+                    table.get(cursor..cursor + 4)?.try_into().ok()?,
+                )))
+            };
+            let Some(pop) = handler(0x87)
+                .and_then(|font| self.calls(font).first().copied())
+            else {
+                return false;
+            };
+            // Font, valid rectangle, text style and spacing pop 7/5/2/2
+            // values through the same operand-ring accessor in this layout.
+            [(0x87, 7), (0x88, 5), (0x89, 2), (0x8a, 2)]
+                .into_iter()
+                .all(|(selector, count)| {
+                    handler(selector).is_some_and(|entry| {
+                        self.calls(entry).into_iter().filter(|&call| call == pop).count() == count
+                    })
+                })
+        })
     }
 
     fn sound_bound(&self, function: u64) -> Option<usize> {
@@ -380,6 +419,18 @@ fn versions_compatible(detected: NativeVersion, companion: NativeVersion) -> boo
     engine_ok && compat_ok
 }
 
+fn inspect_unversioned_legacy(pe: pelite::PeFile<'_>) -> InspectOutcome {
+    if !matches!(pe.optional_header(), pelite::Wrap::T32(_)) {
+        return InspectOutcome::Ignored;
+    }
+    match inspect_layout(pe, NativeVersion::default()) {
+        Ok(InspectOutcome::Detected(caps)) if caps.legacy_window_text => {
+            InspectOutcome::Detected(caps)
+        }
+        _ => InspectOutcome::Ignored,
+    }
+}
+
 fn inspect_image(bytes: &[u8]) -> Result<InspectOutcome> {
     let Ok(pe) = pelite::PeFile::from_bytes(bytes) else { return Ok(InspectOutcome::Ignored) };
     if pe.section_headers().as_slice().len() > 96
@@ -392,14 +443,14 @@ fn inspect_image(bytes: &[u8]) -> Result<InspectOutcome> {
     {
         return Ok(InspectOutcome::Ignored);
     }
-    let Ok(resources) = pe.resources() else { return Ok(InspectOutcome::Ignored) };
-    let Ok(version) = resources.version_info() else { return Ok(InspectOutcome::Ignored) };
+    let Ok(resources) = pe.resources() else { return Ok(inspect_unversioned_legacy(pe)) };
+    let Ok(version) = resources.version_info() else { return Ok(inspect_unversioned_legacy(pe)) };
     if !version
         .translation()
         .iter()
         .any(|&lang| version.value(lang, "InternalName").as_deref() == Some("Ethornell"))
     {
-        return Ok(InspectOutcome::Ignored);
+        return Ok(inspect_unversioned_legacy(pe));
     }
     let fixed = version.fixed().map(|fixed| {
         let v = fixed.dwFileVersion;
@@ -436,11 +487,15 @@ fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Insp
     // Later compatibility-declaring builds still require that dispatcher.
     let tables: Vec<_> = tables.into_iter().filter(|t|
         version.compatibility.is_none() || exe.code(t[0x81]).is_some()).collect();
+    let legacy_window_text = width == 4 && tables.iter().any(|table| {
+        table[0x81] == 0 && exe.legacy_window_text(table[0x90])
+    });
     let mut tags = tables.iter().filter_map(|table| {
         let code = exe.code(table[4])?;
         let code = &code[..code.len().min(40)];
         // Native BP04: OR EAX,08000000/20000000, or BTS EAX,29 on x64.
         let old = code.windows(5).any(|s| s == [0x0d, 0, 0, 0, 8])
+            || (legacy_window_text && code.windows(5).any(|s| s == [0x0d, 0, 0, 0, 0x10]))
             // KiraKira BP04 at 43E670 uses the early 24-bit 0x12 frame
             // tag. Retain this family's existing canonical VM handling;
             // it must not be classified as the later 28-bit pointer ABI.
@@ -490,6 +545,7 @@ fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Insp
         fused_bp,
         legacy_graph_extensions: exe.legacy_graph_extensions(),
         legacy_utf8_strings: exe.legacy_utf8_strings(),
+        legacy_window_text,
     }))
 }
 
@@ -688,6 +744,9 @@ pub(super) fn apply(
     }
     profile.modern_pointer_tags = caps.modern_tags;
     profile.display_modes = caps.display_modes;
+    if caps.legacy_window_text {
+        profile.abi = ethornell_vm::NativeAbiProfile::LegacyWindowText;
+    }
     if caps.legacy_graph_extensions && profile.abi == ethornell_vm::NativeAbiProfile::Tayutama {
         profile.abi = ethornell_vm::NativeAbiProfile::Anipani;
     }
@@ -731,6 +790,7 @@ mod tests {
             fused_bp: false,
             legacy_graph_extensions: false,
             legacy_utf8_strings: false,
+            legacy_window_text: false,
         };
         let caps_modern = Capabilities {
             version: v1687,
