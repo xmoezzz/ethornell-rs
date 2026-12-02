@@ -57,6 +57,9 @@ pub const fn canonical_graph_call(profile: NativeAbiProfile, group: u8, id: u16)
             0x87 => (0x91, 0x88),
             0x89 => (0x91, 0x8a),
             0x8a => (0x91, 0x89),
+            0x8c => (0x92, 0x88),
+            0x8d => (0x92, 0x89),
+            0x8e => (0x92, 0x8a),
             _ => (group, id),
         }
     } else {
@@ -67,10 +70,17 @@ pub const fn canonical_graph_call(profile: NativeAbiProfile, group: u8, id: u16)
 #[cfg(test)]
 #[test]
 fn legacy_window_text_reuses_font_style_and_spacing_contracts() {
-    for (old, new) in [(0x87, 0x88), (0x89, 0x8a), (0x8a, 0x89)] {
+    for (old, group, new) in [
+        (0x87, 0x91, 0x88),
+        (0x89, 0x91, 0x8a),
+        (0x8a, 0x91, 0x89),
+        (0x8c, 0x92, 0x88),
+        (0x8d, 0x92, 0x89),
+        (0x8e, 0x92, 0x8a),
+    ] {
         assert_eq!(
             lookup_profile(NativeAbiProfile::LegacyWindowText, 0x90, old),
-            lookup(0x91, new),
+            lookup(group, new),
         );
         assert_eq!(
             lookup_profile(NativeAbiProfile::Tayutama, 0x90, old),
