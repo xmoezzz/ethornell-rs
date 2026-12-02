@@ -298,6 +298,7 @@ impl Vm {
         let range = self.resolve_write_range(destination, bytes.len())?;
         self.memory[range].copy_from_slice(&bytes);
         self.clear_shadow_values(destination, bytes.len());
+        self.scenario_loaded_file_preprocess(&file, destination, &bytes)?;
         tracing::info!(?archive, file, size = bytes.len(), "Sys80_30_ReadFileBytes");
         Ok(Value::Int(bytes.len() as i32))
     }

@@ -1608,7 +1608,6 @@ name = "ethornell-app"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
- "chardetng",
  "encoding_rs",
  "ethornell-archive",
  "ethornell-audio",
@@ -1634,6 +1633,7 @@ dependencies = [
  "rusty_av1d",
  "rusty_vp9",
  "serde_json",
+ "toml_edit",
  "tracing",
  "vitasdk-sys",
  "wgpu",

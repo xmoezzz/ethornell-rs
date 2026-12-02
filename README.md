@@ -52,9 +52,26 @@ including the Android and iOS apps and the console ports.
 The window uses the game's icon from `icon.png`, an `.ico` file, or the icon
 resources embedded in its Windows executable, in that order.
 
-For a GBK Chinese translation, also set `ETHORNELL_TEXT_ENCODING=gbk`.
-The default is Shift-JIS (`cp932`). It does not change the encoding of resource names or BP system strings.
+## Game configuration
 
+An optional `config.toml` sits in the game directory beside its ARC files.
+For a translation with GBK BCS strings and CP932 system files, use this example.
+
+```toml
+[game]
+system_nls = "sjis"
+nls = "gbk"
+```
+
+- `system_nls` is the default code page for system script strings and archive
+  entry names. It defaults to `sjis` (CP932).
+- `nls` is the code page for the BCS string pool. It inherits `system_nls` when
+  omitted. Use one encoding for the entire pool.
+
+Both keys accept `sjis`, `gbk`, and `utf8`. On Android and iOS, the launcher's
+GBK preference supplies a per-game fallback when `nls` is omitted. A value in
+`config.toml` takes precedence. See [ADR 0009](src/adr/0009-game-text-encodings.md)
+for details.
 
 ## Claims
 <p align="center">

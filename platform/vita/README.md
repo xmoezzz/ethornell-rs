@@ -18,7 +18,8 @@ Output: `player/target/armv7-sony-vita-newlibeabihf/release/ethornell_vita.vpk`.
 Install using VitaShell. Copy the original game into
 `ux0:data/ethornell/game/` and a Japanese/CJK TrueType font to
 `ux0:data/ethornell/font.ttf`. Saves are separate at `ux0:data/ethornell/saves/`;
-diagnostics are in `player.log`.
+diagnostics are in `player.log`. Put the optional
+[`config.toml`](../../README.md#game-configuration) inside `game/` beside the archives.
 
 Left stick moves the pointer: a light tilt for buttons, full tilt crosses
 the screen in under a second. Cross clicks, Circle sends Escape, Square

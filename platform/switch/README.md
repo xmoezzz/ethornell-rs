@@ -24,8 +24,10 @@ Output: `runtime/ethornell_switch.nro`. Copy it to
 `sdmc:/switch/ethornell/ethornell_switch.nro`, the unmodified game directory
 to `sdmc:/switch/ethornell/game/`, and a Japanese/CJK TrueType font to
 `sdmc:/switch/ethornell/font.ttf`. Saves go into the separate `saves/` folder;
-startup/runtime errors go to `player.log`. Applet memory may be insufficient
-for large games: use a full-memory homebrew launch.
+startup/runtime errors go to `player.log`. Put the optional
+[`config.toml`](../../README.md#game-configuration) inside `game/` beside the archives.
+Applet memory may be insufficient for large games: use a full-memory homebrew
+launch.
 
 The left stick moves the pointer (a light tilt for buttons, full tilt
 crosses the screen in under a second); A clicks, B sends Escape, X Space, Y Enter,

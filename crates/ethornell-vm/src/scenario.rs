@@ -1,5 +1,5 @@
 use crate::{Value, Vm, VmResult};
-use ethornell_script::bcs::{BcsCommand, BcsValue, parse_bcs};
+use ethornell_script::bcs::{BcsCommand, BcsProgram, BcsValue, parse_bcs_with_encoding};
 
 const BCS_MAGIC: &[u8] = b"BurikoCompiledScriptVer1.00\0";
 const BCS_RET_OPCODE: u32 = 0x1b;
@@ -24,12 +24,12 @@ impl Vm {
         base: u32,
         bytes: &[u8],
     ) -> VmResult<()> {
-        let Some(program) = parse_bcs(bytes) else {
+        let Some(program) = self.parse_scenario(bytes) else {
             return Ok(());
         };
 
         self.remember_loaded_bcs_range(script_name, base, bytes.len(), &program);
-        let direct_strings = self.shadow_bcs_string_refs(base, &program.commands);
+        let direct_strings = self.shadow_bcs_string_refs(base, bytes.as_ref(), &program.commands);
         let (sound_strings, text_strings, visual_strings) =
             self.shadow_bcs_command_refs(base, &program.commands);
         let registered_subs = self.register_bcs_subs(base, &program)?;
@@ -65,7 +65,7 @@ impl Vm {
             );
             return Ok(());
         };
-        let Some(program) = parse_bcs(&bytes) else {
+        let Some(program) = self.parse_scenario(&bytes) else {
             tracing::warn!(
                 script_name,
                 body_length,
@@ -76,7 +76,7 @@ impl Vm {
         };
 
         self.remember_loaded_bcs_range(script_name, base, bytes.len(), &program);
-        let direct_strings = self.shadow_bcs_string_refs(base, &program.commands);
+        let direct_strings = self.shadow_bcs_string_refs(base, bytes.as_ref(), &program.commands);
         let (sound_strings, text_strings, visual_strings) =
             self.shadow_bcs_command_refs(base, &program.commands);
         let registered_subs = self.register_bcs_subs(base, &program)?;
@@ -190,17 +190,31 @@ impl Vm {
         (sound_strings, text_strings, visual_strings)
     }
 
-    fn shadow_bcs_string_refs(&mut self, bcs_base: u32, commands: &[BcsCommand]) -> usize {
+    fn parse_scenario(&self, bytes: &[u8]) -> Option<BcsProgram> {
+        parse_bcs_with_encoding(bytes, self.system_encoding(), self.scenario_encoding())
+    }
+
+    fn shadow_bcs_string_refs(
+        &mut self,
+        bcs_base: u32,
+        bytes: &[u8],
+        commands: &[BcsCommand],
+    ) -> usize {
         let mut written = 0usize;
         for command in commands {
             for string_ref in &command.string_refs {
-                if string_ref.text.is_empty() {
-                    continue;
-                }
                 let addr = bcs_base.saturating_add(string_ref.offset);
-                self.mem_values
-                    .insert(self.value_key(addr), Value::Str(string_ref.text.clone()));
-                written += 1;
+                if let Some(len) = bytes
+                    .get(string_ref.offset as usize..)
+                    .and_then(|tail| tail.iter().position(|byte| *byte == 0))
+                {
+                    self.remember_bcs_string(addr, len + 1);
+                }
+                if !string_ref.text.is_empty() {
+                    self.mem_values
+                        .insert(self.value_key(addr), Value::Str(string_ref.text.clone()));
+                    written += 1;
+                }
             }
         }
         written
@@ -222,7 +236,7 @@ impl Vm {
             let total_len = body_start.checked_add(body_length)?;
             if start.checked_add(total_len)? <= self.memory.len() {
                 let bytes = self.memory[start..start + total_len].to_vec();
-                if let Some(program) = parse_bcs(&bytes) {
+                if let Some(program) = self.parse_scenario(&bytes) {
                     fallback = Some((start as u32, bytes.clone()));
                     if bcs_matches_script_name(&program, script_name) {
                         matched = Some((start as u32, bytes));
