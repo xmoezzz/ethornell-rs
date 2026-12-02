@@ -505,11 +505,28 @@ impl FilePolicy {
                     unix::{ffi::OsStrExt, fs::{OpenOptionsExt, MetadataExt}},
                 },
             };
-            // Resolve a host-authorized alias once (e.g. /sdcard or macOS
-            // /var), then bind every canonical component without following
-            // links. A replaced ancestor cannot redirect the subsequent open.
+            // Resolve a host-authorized alias once, such as /sdcard or /var.
             let absolute = path.canonicalize().map_err(|e|policy_error(stage,e))?;
             let expected = std::fs::metadata(&absolute).map_err(|e|policy_error(stage+1,e))?;
+            let validate_root = |dir: std::fs::File| -> io::Result<std::fs::File> {
+                let bound = dir.metadata().map_err(|e| policy_error(stage + 5, e))?;
+                if !bound.is_dir() || (bound.dev(), bound.ino()) != (expected.dev(), expected.ino()) {
+                    return Err(policy_error(stage + 6, io::Error::from(io::ErrorKind::PermissionDenied)));
+                }
+                Ok(dir)
+            };
+
+            // The iOS sandbox permits opening the final directory in the app's
+            // container but can deny directory descriptors for its ancestors.
+            if cfg!(target_os = "ios") {
+                let dir = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(&absolute)
+                    .map_err(|e| policy_error(stage + 4, e))?;
+                return Ok((absolute, validate_root(dir)?));
+            }
+
             // Android's /data and /data/user/0 can be execute-only to an app.
             // O_RDONLY would require unrelated ancestor listing permission.
             // O_PATH retains only traversal capability; nofollow still rejects
@@ -552,11 +569,7 @@ impl FilePolicy {
             let fd = unsafe {libc::openat(dir.as_raw_fd(),dot.as_ptr(),libc::O_RDONLY|libc::O_DIRECTORY|libc::O_NOFOLLOW|libc::O_CLOEXEC)};
             if fd<0 {return Err(policy_error(stage+4,io::Error::last_os_error()));}
             let dir = unsafe {std::fs::File::from_raw_fd(fd)};
-            let bound = dir.metadata().map_err(|e|policy_error(stage+5,e))?;
-            if !bound.is_dir() || (bound.dev(),bound.ino()) != (expected.dev(),expected.ino()) {
-                return Err(policy_error(stage+6,io::Error::from(io::ErrorKind::PermissionDenied)));
-            }
-            Ok((normalized, dir))
+            Ok((normalized, validate_root(dir)?))
         }
         let (resource, resource_dir) = open_root(resource,101)?;
         let (user, user_dir) = open_root(user,111)?;
@@ -1431,7 +1444,7 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
     #[test]
-    #[cfg(any(target_os="linux",target_os="android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
     fn execute_only_ancestor_does_not_require_directory_listing_permission() {
         use std::os::unix::fs::PermissionsExt;
         let (base,p)=roots("execute-only");
