@@ -78,6 +78,7 @@ mod native_particle;
 mod native_projected_source;
 mod native_selection;
 mod native_sound;
+mod native_sprite_aux_mode5;
 mod native_sprite_filters;
 mod native_sprite_mask;
 mod native_sprite_link;
@@ -1090,12 +1091,16 @@ struct RuntimeTraceApi {
     graph_active_input_handle: i32,
     background_effects: BTreeMap<i32, native_background_effect::BackgroundEffect>,
     native_sprite_filtered_draws: BTreeMap<i32, native_sprite_filters::FilteredSpriteDraw>,
+    /// Mode-5 sprites drawn through their Graph90:55 aux mask, rasterized
+    /// in game coordinates.
+    aux_masked_mode5_draws: BTreeMap<i32, native_sprite_aux_mode5::AuxMaskedMode5Draw>,
     native_landscapes: BTreeMap<i32, native_landscape::LandscapeRaster>,
     native_landscape_next_layer: i32,
     native_effector_rasters: BTreeMap<i32, native_effector::EffectorRaster>,
     native_maps: BTreeMap<i32, native_map_filter::NativeMap>,
     native_filters: BTreeMap<i32, native_map_filter::NativeFilter>,
     native_filter_cache: Option<native_map_filter::FilterCacheSignature>,
+    native_filter_base: Option<native_map_filter::FilterBaseFrame>,
     native_projection_mips: BTreeMap<i32, native_projected_source::ProjectionMipCache>,
     native_mode6_rasters: BTreeMap<i32, native_sprite_perspective::Mode6Raster>,
     native_vm_effect_bindings: BTreeMap<i32, [(i32, u64); 2]>,
@@ -1204,6 +1209,8 @@ struct RuntimeTraceApi {
     graph91_object_transforms: BTreeMap<i32, native_graph_sys91::Graph91ObjectTransformState>,
     /// Target System91:40-4A singleton CDspObjBackML state with eight 84-byte layer records.
     graph91_multilayer_background: native_graph_sys91::Graph91MultiLayerBackgroundState,
+    /// BackML inputs changed since its composite was last rebuilt.
+    native_backml_dirty: bool,
     /// Target System91:55 Sprite-to-Sprite relation registry.
     graph91_sprite_relations: BTreeMap<i32, i32>,
     /// Sprite+0x154 raised by a 91:55 link (sub_4290F0) rather than by a
@@ -1585,12 +1592,14 @@ impl RuntimeTraceApi {
             graph_active_input_handle: 0,
             background_effects: BTreeMap::new(),
             native_sprite_filtered_draws: BTreeMap::new(),
+            aux_masked_mode5_draws: BTreeMap::new(),
             native_landscapes: BTreeMap::new(),
             native_landscape_next_layer: -0x31000000,
             native_effector_rasters: BTreeMap::new(),
             native_maps: BTreeMap::new(),
             native_filters: BTreeMap::new(),
             native_filter_cache: None,
+            native_filter_base: None,
             native_projection_mips: BTreeMap::new(),
             native_mode6_rasters: BTreeMap::new(),
             native_vm_effect_bindings: BTreeMap::new(),
@@ -1656,6 +1665,7 @@ impl RuntimeTraceApi {
             graph91_object_transforms: BTreeMap::new(),
             graph91_multilayer_background:
                 native_graph_sys91::Graph91MultiLayerBackgroundState::default(),
+            native_backml_dirty: false,
             graph91_sprite_relations: BTreeMap::new(),
             graph91_sprite_link_masks: BTreeSet::new(),
             linked_sprite_draws: BTreeMap::new(),
@@ -2059,6 +2069,22 @@ impl RuntimeTraceApi {
         Some(result)
     }
 
+    #[cfg(feature = "console")]
+    fn load_console_movie(&mut self, archive: &str, resource: &str) -> Option<MovieBytes> {
+        let entry = find_runtime_resource(&self.manager, archive, resource)?;
+        // Stream uncompressed MP4 containers directly from their archive slice
+        // instead of copying them into the 12 MiB MPEG read buffer.
+        if let Ok(Some(slice)) = self.manager.open_raw_slice_by_entry(&entry) {
+            let movie = MovieBytes::ArchiveSlice(slice);
+            if movie.probe_mp4() {
+                return Some(movie);
+            }
+        }
+        self.movie_read_buffer
+            .load_decoded(&self.manager, &entry)
+            .ok()
+    }
+
     fn open_movie_process(
         &mut self,
         archive: &str,
@@ -2069,8 +2095,7 @@ impl RuntimeTraceApi {
         #[cfg(feature = "console")]
         let bytes = {
             self.sweep_unreferenced_archive_images();
-            let entry = find_runtime_resource(&self.manager, archive, resource)?;
-            self.movie_read_buffer.load_decoded(&self.manager, &entry).ok()?
+            self.load_console_movie(archive, resource)?
         };
         #[cfg(not(feature = "console"))]
         let bytes = read_runtime_movie_bytes(&self.manager, archive, resource)?;
@@ -2154,6 +2179,7 @@ impl RuntimeTraceApi {
         // sub_442EE0 (CreateWorkBitmap) copies the whole current back buffer
         // into the new bitmap; sub_442F80 (CreatePrioritizedWorkBitmap)
         // renders the display tree up to the given priority into it.
+        self.refresh_aux_masked_mode5_sprites();
         self.refresh_linked_sprite_masks();
         self.refresh_native_sprite_filters();
         self.refresh_native_filters();
@@ -2270,6 +2296,21 @@ impl RuntimeTraceApi {
         self.bitmap_dimensions
             .get(&bitmap)
             .is_some_and(|dimensions| *dimensions == screen_dimensions)
+    }
+
+    /// Like `graph_bitmap_image`, but borrows a resource that covers its
+    /// whole stored image instead of copying it.
+    fn graph_bitmap_image_cow(&self, bitmap: i32) -> Option<std::borrow::Cow<'_, DecodedImage>> {
+        if let Some((key, region)) = self.resource_image_region(bitmap)
+            && let Some(image) = self.graph_images.get(key)
+            && region.x == 0.0
+            && region.y == 0.0
+            && region.width == image.width as f32
+            && region.height == image.height as f32
+        {
+            return Some(std::borrow::Cow::Borrowed(image));
+        }
+        self.graph_bitmap_image(bitmap).map(std::borrow::Cow::Owned)
     }
 
     fn graph_bitmap_image(&self, bitmap: i32) -> Option<DecodedImage> {
@@ -4188,6 +4229,7 @@ impl RuntimeTraceApi {
         removed |= self.native_projection_mips.remove(&object).is_some();
         removed |= self.native_mode6_rasters.remove(&object).is_some();
         removed |= self.native_sprite_filtered_draws.remove(&object).is_some();
+        self.discard_aux_masked_mode5_draw(object);
         removed |= self.native_maps.remove(&object).is_some();
         removed |= self.native_filters.remove(&object).is_some();
         removed |= self.native_effector_rasters.remove(&object).is_some();
@@ -6426,6 +6468,7 @@ impl RuntimeTraceApi {
             return false;
         }
         self.graph_layers.remove(&target);
+        self.refresh_aux_masked_mode5_sprites();
         self.refresh_linked_sprite_masks();
         self.refresh_native_sprite_filters();
         self.refresh_native_filters();
@@ -6780,7 +6823,7 @@ impl RuntimeTraceApi {
 
     fn tick_timelines(&mut self, elapsed_ms: u64) {
         self.tick_mode6_rasters();
-        self.refresh_native_backml();
+        self.flush_native_backml();
         if self.native_vm_effect_revision != self.effects.vector_revision {
             self.native_vm_effect_revision = self.effects.vector_revision;
             let objects = self
@@ -7443,6 +7486,8 @@ impl RuntimeTraceApi {
 
     fn render_graph_object_to_bitmap(&mut self, object_id: i32, bitmap_id: i32) -> bool {
         let target_size = self.bitmap_dimensions.get(&bitmap_id).copied();
+        self.flush_native_backml();
+        self.refresh_aux_masked_mode5_sprites();
         self.refresh_linked_sprite_masks();
         self.refresh_native_sprite_filters();
         let Some(image) = snapshot::compose_graph_object(self, object_id, target_size) else {
@@ -8840,6 +8885,7 @@ impl RuntimeTraceApi {
         items.retain_mut(|item| include_masks || self.apply_linked_sprite_draw(item));
         for item in &mut items {
             if !include_masks {
+                self.apply_aux_masked_mode5_draw(item);
                 self.apply_filtered_sprite_draw(item);
             }
             if let Some(object) = item.owner_object {
@@ -8932,6 +8978,12 @@ impl RuntimeTraceApi {
         // CDspObj priority is numerically lower (the standing portrait path is
         // mode 5 at priority 267).  Restrict the reorder to that class instead
         // of treating every low-priority object as equivalent.
+        //
+        // Mode 3 (90:5A masked bitmap) belongs to the same class: the
+        // "Another View" card reveals the character name as a mode-3 sprite at
+        // priority 258 between its mode-5 frame (257) and quill (259), and
+        // mtnmngrsf reconfigures it as mode 5 once the threshold motion ends.
+        // Leaving mode 3 behind BackF hid the whole reveal.
         let Some(backf_index) = raw.iter().rposition(|item| {
             item.owner_object.is_some_and(|owner| {
                 self.display_tree.kind(owner) == Some(NativeDisplayKind::BackF)
@@ -8952,7 +9004,7 @@ impl RuntimeTraceApi {
                         .and_then(|properties| {
                             properties.named_properties.get("target-object-mode")
                         })
-                        .is_some_and(|mode| matches!(*mode, 5 | 6))
+                        .is_some_and(|mode| matches!(*mode, 3 | 5 | 6))
                 });
             if projected_sprite_before_backf {
                 foreground_projected.push(item);
@@ -10123,6 +10175,7 @@ impl RuntimeEngine {
         }
         self.api.sync_display_tree_from_runtime();
         self.api.refresh_aux_masked_sprites();
+        self.api.refresh_aux_masked_mode5_sprites();
         self.api.refresh_linked_sprite_masks();
         self.api.refresh_native_sprite_filters();
         self.api.refresh_native_filters();
@@ -16522,6 +16575,7 @@ mod input_tests {
             (0x1_8000, -0x0_8000)
         );
         let render_id = 0;
+        api.flush_native_backml();
         assert_eq!(
             (
                 api.graph_layers[&render_id].x,
@@ -29352,23 +29406,16 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                             let _ = self.graph_effects.close_movie_slot(bitmap);
                             self.graph_process_handles.remove(&bitmap);
                         }
-                        let result = match find_runtime_resource(&self.manager, &archive, &resource)
-                        {
-                            Some(entry) => self
-                                .movie_read_buffer
-                                .load_decoded(&self.manager, &entry)
-                                .map(|bytes| {
-                                    self.graph_effects.configure_media(
-                                        bitmap,
-                                        archive.clone(),
-                                        resource.clone(),
-                                        bytes,
-                                    )
-                                })
-                                .unwrap_or(2),
-                            None => 2,
-                        };
-                        result
+                        self.load_console_movie(&archive, &resource)
+                            .map(|bytes| {
+                                self.graph_effects.configure_media(
+                                    bitmap,
+                                    archive.clone(),
+                                    resource.clone(),
+                                    bytes,
+                                )
+                            })
+                            .unwrap_or(2)
                     }
                     #[cfg(not(feature = "console"))]
                     {
