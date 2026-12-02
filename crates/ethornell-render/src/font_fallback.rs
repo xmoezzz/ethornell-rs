@@ -1,0 +1,215 @@
+use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont};
+use ethornell_core::{EthornellError, Result};
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, HashMap},
+    sync::{Arc, Mutex},
+};
+
+use crate::FontProvider;
+
+#[derive(Clone, Default)]
+pub struct FontFallback(Option<Arc<FallbackState>>);
+
+struct FallbackState {
+    strict: bool,
+    find_face: Box<dyn Fn(char) -> Option<FontArc> + Send + Sync>,
+    resolved: Mutex<HashMap<char, Option<FontArc>>>,
+}
+
+pub struct ResolvedGlyph<'a> {
+    pub font: Cow<'a, FontArc>,
+    pub id: GlyphId,
+    pub missing: bool,
+}
+
+impl ResolvedGlyph<'_> {
+    pub fn scale(&self, size: f32) -> PxScale {
+        FontProvider::pixel_em_scale(&self.font, size)
+    }
+
+    pub fn advance(&self, size: f32) -> f32 {
+        self.font.as_scaled(self.scale(size)).h_advance(self.id)
+    }
+}
+
+impl FontFallback {
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn new(
+        strict: bool,
+        find_face: impl Fn(char) -> Option<FontArc> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Some(Arc::new(FallbackState {
+            strict,
+            find_face: Box::new(find_face),
+            resolved: Mutex::new(HashMap::new()),
+        })))
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn ios(gbk: bool, strict: bool) -> Self {
+        let faces = Mutex::new(HashMap::new());
+        Self::new(strict, move |ch| {
+            let mut faces = faces.lock().ok()?;
+            crate::ios_font::fallback_face(gbk, ch, &mut faces)
+        })
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn ios_primary(gbk: bool) -> Result<FontArc> {
+        crate::ios_font::load_primary(crate::ios_font::preferred_family(gbk))
+            .or_else(|| FontProvider::load_system_cjk_font().ok())
+            .ok_or_else(|| EthornellError::Other("could not load an iOS system font".into()))
+    }
+
+    pub fn resolve<'a>(&self, primary: &'a FontArc, ch: char) -> ResolvedGlyph<'a> {
+        let id = primary.glyph_id(ch);
+        if id.0 != 0 || ch.is_control() {
+            return ResolvedGlyph {
+                font: Cow::Borrowed(primary),
+                id,
+                missing: false,
+            };
+        }
+        let Some(state) = &self.0 else {
+            return ResolvedGlyph {
+                font: Cow::Borrowed(primary),
+                id,
+                missing: true,
+            };
+        };
+        let face = state.resolved.lock().ok().and_then(|mut resolved| {
+            resolved
+                .entry(ch)
+                .or_insert_with(|| {
+                    let face = (state.find_face)(ch).filter(|font| {
+                        let id = font.glyph_id(ch);
+                        id.0 != 0 && (ch.is_whitespace() || font.outline(id).is_some())
+                    });
+                    if face.is_none() && !state.strict {
+                        tracing::warn!(
+                            codepoint = u32::from(ch),
+                            "displaying a placeholder for a missing glyph"
+                        );
+                    }
+                    face
+                })
+                .clone()
+        });
+        if let Some(face) = face {
+            return ResolvedGlyph {
+                id: face.glyph_id(ch),
+                font: Cow::Owned(face),
+                missing: false,
+            };
+        }
+
+        let replacement = primary.glyph_id('\u{fffd}');
+        let id = if replacement.0 == 0 {
+            primary.glyph_id('?')
+        } else {
+            replacement
+        };
+        ResolvedGlyph {
+            font: Cow::Borrowed(primary),
+            id,
+            missing: true,
+        }
+    }
+
+    pub(crate) fn require_coverage(&self, primary: &FontArc, text: &str) -> Result<()> {
+        let Some(state) = &self.0 else {
+            return FontProvider::require_coverage(primary, text);
+        };
+        if !state.strict {
+            return Ok(());
+        }
+        let missing: BTreeSet<_> = text
+            .chars()
+            .filter(|&ch| self.resolve(primary, ch).missing)
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(EthornellError::Other(format!(
+            "font missing {} required glyphs: {missing:?}",
+            missing.len()
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn without_cmap(font: &FontArc) -> FontArc {
+        let mut bytes = font.font_data().to_vec();
+        let face = if bytes.starts_with(b"ttcf") {
+            u32::from_be_bytes(bytes[12..16].try_into().unwrap()) as usize
+        } else {
+            0
+        };
+        let count = u16::from_be_bytes(bytes[face + 4..face + 6].try_into().unwrap()) as usize;
+        let table = bytes[face + 12..face + 12 + count * 16]
+            .chunks_exact(16)
+            .find(|table| &table[..4] == b"cmap")
+            .unwrap();
+        let offset = u32::from_be_bytes(table[8..12].try_into().unwrap()) as usize;
+        bytes[offset + 2..offset + 4].fill(0);
+        FontProvider::load_bytes(bytes, 0).unwrap()
+    }
+
+    #[test]
+    fn rasterization_and_measurement_use_the_same_fallback_face() {
+        let font = FontProvider::load_system_cjk_font().unwrap();
+        let primary = without_cmap(&font);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fallback = FontFallback::new(true, {
+            let font = font.clone();
+            let calls = calls.clone();
+            move |ch| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                (ch == 'A').then(|| font.clone())
+            }
+        });
+        assert_eq!(primary.glyph_id('A').0, 0);
+        fallback.require_coverage(&primary, "A").unwrap();
+        let actual =
+            crate::shared::rasterize_text(&primary, &fallback, "A", 20.0, None, [1.0; 4], &[]);
+        let expected = crate::shared::rasterize_text(
+            &font,
+            &FontFallback::default(),
+            "A",
+            20.0,
+            None,
+            [1.0; 4],
+            &[],
+        );
+        assert_eq!(
+            (actual.width, actual.height),
+            (expected.width, expected.height)
+        );
+        assert_eq!(actual.rgba, expected.rgba);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn normal_playback_uses_a_placeholder_and_strict_playback_reports_missing_coverage() {
+        let font = FontProvider::load_system_cjk_font().unwrap();
+        let character = '\u{10ffff}';
+        let normal = FontFallback::new(false, |_| None);
+        let resolved = normal.resolve(&font, character);
+        assert!(resolved.missing);
+        assert_ne!(resolved.id.0, 0);
+        normal
+            .require_coverage(&font, &character.to_string())
+            .unwrap();
+        let strict = FontFallback::new(true, |_| None);
+        assert!(
+            strict
+                .require_coverage(&font, &character.to_string())
+                .is_err()
+        );
+    }
+}

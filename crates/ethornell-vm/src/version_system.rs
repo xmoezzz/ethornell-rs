@@ -1,6 +1,82 @@
 //! BGI 1.653 / 1.687 system-table extensions. Native buffers remain guest
 //! memory; strings are converted without exposing host pointers.
 use crate::*;
+use encoding_rs::{Encoding, GBK, SHIFT_JIS, UTF_8};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct GuestStringBytes {
+    pub bytes: Vec<u8>,
+    pub encoding: Option<&'static Encoding>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CharacterEncoding {
+    Ascii,
+    Utf8,
+    Legacy(&'static Encoding),
+}
+
+impl GuestStringBytes {
+    pub(super) fn character_encoding(
+        &self,
+        limit: Option<usize>,
+        system: &'static Encoding,
+    ) -> CharacterEncoding {
+        match self.encoding {
+            Some(encoding) if encoding == UTF_8 => CharacterEncoding::Utf8,
+            Some(encoding) => CharacterEncoding::Legacy(encoding),
+            None => match limit.map_or(0, |limit| encoding_kind(&self.bytes, limit)) {
+                1 => CharacterEncoding::Utf8,
+                i32::MIN => CharacterEncoding::Ascii,
+                _ if system == UTF_8 => CharacterEncoding::Utf8,
+                _ => CharacterEncoding::Legacy(system),
+            },
+        }
+    }
+
+    pub(super) fn decode(&self, limit: usize, system: &'static Encoding) -> String {
+        self.character_encoding(Some(limit), system)
+            .encoding()
+            .decode_without_bom_handling(&self.bytes)
+            .0
+            .into_owned()
+    }
+
+    pub(super) fn matching_bytes(
+        &self,
+        target: CharacterEncoding,
+        limit: usize,
+        system: &'static Encoding,
+    ) -> Option<Cow<'_, [u8]>> {
+        let source = self.character_encoding(Some(limit), system);
+        if source == target || source == CharacterEncoding::Ascii {
+            return Some(Cow::Borrowed(&self.bytes));
+        }
+        let text = source.encoding().decode_without_bom_handling(&self.bytes).0;
+        let (encoded, _, errors) = target.encoding().encode(&text);
+        (!errors).then(|| Cow::Owned(encoded.into_owned()))
+    }
+}
+
+impl CharacterEncoding {
+    pub(super) fn encoding(self) -> &'static Encoding {
+        match self {
+            Self::Ascii | Self::Utf8 => UTF_8,
+            Self::Legacy(encoding) => encoding,
+        }
+    }
+
+    fn kind(self, bytes: &[u8]) -> i32 {
+        if bytes.is_ascii() {
+            i32::MIN
+        } else if self == Self::Utf8 {
+            1
+        } else {
+            0
+        }
+    }
+}
+
 
 /// 49E690 / 1400F94B0: a bounded, deliberately non-strict UTF-8 probe.
 /// ASCII is ambiguous (80000000); a non-UTF-8 prefix selects CP932 (0).
@@ -33,29 +109,23 @@ pub(super) fn encoding_kind(bytes: &[u8], limit: usize) -> i32 {
     if count == 0 { i32::MIN } else { 1 }
 }
 
-pub(super) fn decode_auto(bytes: &[u8], limit: usize) -> String {
-    let encoding = if encoding_kind(bytes, limit) == 0 {
-        encoding_rs::SHIFT_JIS
-    } else {
-        encoding_rs::UTF_8
-    };
-    encoding.decode(bytes).0.into_owned()
-}
-
-/// WideCharToMultiByte(CP932) uses the default '?' byte for unmappable
-/// characters. encoding_rs::encode alone would emit HTML numeric entities.
-pub(super) fn encode_cp932(text: &str) -> Vec<u8> {
+/// WideCharToMultiByte uses the default '?' byte for unmappable characters.
+pub(super) fn encode_text<'a>(text: &'a str, encoding: &'static Encoding) -> Cow<'a, [u8]> {
+    let (encoded, _, errors) = encoding.encode(text);
+    if !errors {
+        return encoded;
+    }
     let mut output = Vec::new();
     for ch in text.chars() {
         let mut buffer = [0; 4];
-        let (bytes, _, error) = encoding_rs::SHIFT_JIS.encode(ch.encode_utf8(&mut buffer));
+        let (bytes, _, error) = encoding.encode(ch.encode_utf8(&mut buffer));
         if error {
             output.push(b'?');
         } else {
             output.extend_from_slice(&bytes);
         }
     }
-    output
+    Cow::Owned(output)
 }
 
 /// 4F4640 encodes the original unsigned delimiter, including the older
@@ -92,10 +162,10 @@ fn utf8_character(bytes: &[u8]) -> VmResult<(u32, usize)> {
 
 /// 49EE40 / 1400F61C0: consumed byte count, native character value and
 /// full-cell flag. UTF-8 also accepts the target's CESU-8 surrogate pairs.
-pub(super) fn character_info(bytes: &[u8], kind: i32) -> VmResult<(usize, u32, bool)> {
+pub(super) fn character_info(bytes: &[u8], kind: CharacterEncoding) -> VmResult<(usize, u32, bool)> {
     let first = bytes.first().copied().unwrap_or(0);
     match kind {
-        1 => {
+        CharacterEncoding::Utf8 => {
             let (mut value, mut width) = utf8_character(bytes)?;
             if (0xd800..=0xdbff).contains(&value) && width < bytes.len() {
                 let (low, tail) = utf8_character(&bytes[width..])?;
@@ -106,14 +176,38 @@ pub(super) fn character_info(bytes: &[u8], kind: i32) -> VmResult<(usize, u32, b
             }
             Ok((width, value, value.wrapping_sub(128) <= 0xfee0 || value >= 0xffa0))
         }
-        i32::MIN => Ok((1, u32::from(first), false)),
-        _ => {
-            // The native CP932 lead test includes FF, but excludes FD/FE.
-            let double = first.wrapping_add(96) > 0x3f && first > 0x80 && !matches!(first, 0xfd | 0xfe);
+        CharacterEncoding::Ascii => Ok((1, u32::from(first), false)),
+        CharacterEncoding::Legacy(encoding) => {
+            let double = is_legacy_lead(first, encoding)
+                && (encoding != GBK || bytes.get(1).is_some_and(|&trail| {
+                    (0x40..=0xfe).contains(&trail) && trail != 0x7f
+                }));
             let value = if double { (u32::from(first) << 8) | u32::from(bytes.get(1).copied().unwrap_or(0)) }
                 else { u32::from(first) };
             Ok((if double { 2 } else { 1 }, value, double))
         }
+    }
+}
+
+pub(super) fn is_legacy_lead(byte: u8, encoding: &'static Encoding) -> bool {
+    if encoding == GBK {
+        (0x81..=0xfe).contains(&byte)
+    } else {
+        // The native CP932 lead test includes FF, but excludes FD/FE.
+        byte.wrapping_add(96) > 0x3f && byte > 0x80 && !matches!(byte, 0xfd | 0xfe)
+    }
+}
+
+pub(super) fn character_delimiter(bytes: &[u8], value: u32, kind: CharacterEncoding) -> bool {
+    match kind {
+        CharacterEncoding::Legacy(encoding) if encoding == SHIFT_JIS => is_sjis_delimiter(value as u16),
+        CharacterEncoding::Legacy(encoding) => encoding
+            .decode_without_bom_handling(bytes)
+            .0
+            .chars()
+            .next()
+            .is_some_and(|ch| unicode_delimiter(ch as u32)),
+        _ => unicode_delimiter(value),
     }
 }
 
@@ -124,11 +218,11 @@ pub(super) fn unicode_delimiter(value: u32) -> bool {
 
 /// 49EF90 / 1400F5E20 compares native characters and returns a BYTE
 /// offset. It resets after a mismatch without retrying an overlapping start.
-pub(super) fn find_native_string(haystack: &[u8], needle: &[u8], kind: i32) -> VmResult<Option<usize>> {
+pub(super) fn find_native_string(haystack: &[u8], needle: &[u8], kind: CharacterEncoding) -> VmResult<Option<usize>> {
     // The original multibyte helper reads an uninitialized item for an empty
     // needle. Define the portable result consistently with its ASCII strstr.
     if needle.is_empty() { return Ok(Some(0)); }
-    if kind == i32::MIN {
+    if kind == CharacterEncoding::Ascii {
         return Ok(haystack.windows(needle.len()).position(|part| part == needle));
     }
     let mut characters = Vec::new();
@@ -151,23 +245,20 @@ pub(super) fn find_native_string(haystack: &[u8], needle: &[u8], kind: i32) -> V
     Ok(None)
 }
 
-pub(super) fn replace_native_string(haystack: &[u8], needle: &[u8], replacement: &[u8], limit: usize, utf8: bool) -> VmResult<(Vec<u8>, i32)> {
-    // The native empty-needle replacement loop never advances. Keep the
-    // portable runtime's defined no-op instead of reproducing that fault.
-    if needle.is_empty() { return Ok((haystack.to_vec(), 0)); }
-    let kind = encoding_kind(haystack, limit);
-    let target_utf8 = if kind == i32::MIN { utf8 } else { kind == 1 };
-    let replacement_kind = encoding_kind(replacement, limit);
-    let converted = if replacement_kind == i32::MIN || (replacement_kind == 1) == target_utf8 {
-        replacement.to_vec()
-    } else {
-        let text = decode_auto(replacement, limit);
-        if target_utf8 { text.into_bytes() } else { encode_cp932(&text) }
-    };
+pub(super) fn replace_native_string(
+    haystack: &[u8],
+    needle: &[u8],
+    replacement: &[u8],
+    kind: CharacterEncoding,
+) -> VmResult<(Vec<u8>, i32)> {
+    // The native empty-needle replacement loop never advances.
+    if needle.is_empty() {
+        return Ok((haystack.to_vec(), 0));
+    }
     let (mut output, mut rest, mut count) = (Vec::new(), haystack, 0);
     while let Some(at) = find_native_string(rest, needle, kind)? {
         output.extend_from_slice(&rest[..at]);
-        output.extend_from_slice(&converted);
+        output.extend_from_slice(replacement);
         rest = rest.get(at + needle.len()..).ok_or_else(|| VmError::Runtime("native replacement span exceeds source".into()))?;
         count += 1;
     }
@@ -302,13 +393,30 @@ impl Vm {
                 // 494DD0 returns success; 1400EC6F0 returns the payload
                 // length and additionally accepts UTF-16 (mode 2).
                 let mode = self.pop_int()?;
-                let bytes = self.pop_native_string_bytes()?;
+                let source = self.pop_guest_string()?;
                 let output = self.pop_ptr()?;
                 if !matches!(mode, -1..=1) && !(modern && mode == 2) {
                     Value::Int(0)
                 } else {
-                    let text = decode_auto(&bytes, probe_limit);
-                    let (bytes, length) = if mode == 2 {
+                    let text = source.decode(probe_limit, self.system_encoding());
+                    let target = match mode {
+                        2 => None,
+                        1 => Some(UTF_8),
+                        -1 if self.native_utf8_enabled() => Some(UTF_8),
+                        _ => Some(source.encoding.filter(|&encoding| encoding != UTF_8)
+                            .unwrap_or(self.system_encoding())),
+                    };
+                    let (bytes, length) = if let Some(target) = target {
+                        let kind = source.character_encoding(Some(probe_limit), self.system_encoding());
+                        let mut encoded = if kind == CharacterEncoding::Ascii || kind.encoding() == target {
+                            source.bytes
+                        } else {
+                            encode_text(&text, target).into_owned()
+                        };
+                        let length = encoded.len();
+                        encoded.push(0);
+                        (encoded, length)
+                    } else {
                         let words: Vec<u16> = text.encode_utf16().collect();
                         let length = words.len();
                         let bytes = words
@@ -317,38 +425,36 @@ impl Vm {
                             .flat_map(u16::to_le_bytes)
                             .collect();
                         (bytes, length)
-                    } else {
-                        let utf8 = mode == 1 || (mode == -1 && self.native_utf8_enabled());
-                        let kind = encoding_kind(&bytes, probe_limit);
-                        let mut encoded = if kind == i32::MIN || (kind == 1) == utf8 {
-                            bytes.clone()
-                        } else if utf8 {
-                            text.as_bytes().to_vec()
-                        } else {
-                            encode_cp932(&text)
-                        };
-                        let length = encoded.len();
-                        encoded.push(0);
-                        (encoded, length)
                     };
                     if output != 0 {
                         let range = self.resolve_write_range(output, bytes.len())?;
                         self.memory[range].copy_from_slice(&bytes);
                         self.clear_shadow_values(output, bytes.len());
+                        if let Some(encoding) = target
+                            && (source.encoding.is_some() || encoding == UTF_8)
+                        {
+                            self.remember_guest_string(output, bytes.len(), encoding);
+                        }
                     }
                     Value::Int(if modern { length as i32 } else { 1 })
                 }
             }
             (0x81, 0x21) => {
-                // 494E20 ->49ECC0 / 1400EC6B0 ->F7D30 always CP932->UTF8.
-                let bytes = self.pop_native_string_bytes()?;
+                // 494E20 -> 49ECC0 / 1400EC6B0 -> F7D30 explicitly converts legacy text to UTF-8.
+                let source = self.pop_guest_string()?;
                 let output = self.pop_ptr()?;
-                let text = encoding_rs::SHIFT_JIS.decode(&bytes).0.into_owned();
+                let text = source.encoding.unwrap_or(self.system_encoding())
+                    .decode_without_bom_handling(&source.bytes).0;
                 self.write_version_utf8(output, &text)?;
                 Value::None
             }
             (0x81, 0x27) => {
-                Value::Int(encoding_kind(&self.pop_native_string_bytes()?, probe_limit))
+                let source = self.pop_guest_string()?;
+                Value::Int(if source.encoding.is_some() {
+                    source.character_encoding(Some(probe_limit), self.system_encoding()).kind(&source.bytes)
+                } else {
+                    encoding_kind(&source.bytes, probe_limit)
+                })
             }
             (0x81, 0xd8) => {
                 // 4A2EF0 / 1400FDAD0: registration replaces named groups,
@@ -384,8 +490,8 @@ impl Vm {
             }
             (0x81, 0xda) => {
                 // 4A3100 / 1400FDA40 normalize both lookup keys to UTF-8.
-                let key = decode_auto(&self.pop_native_string_bytes()?, probe_limit);
-                let group = decode_auto(&self.pop_native_string_bytes()?, probe_limit);
+                let key = self.pop_guest_string()?.decode(probe_limit, self.system_encoding());
+                let group = self.pop_guest_string()?.decode(probe_limit, self.system_encoding());
                 let output = self.pop_ptr()?;
                 let text = self
                     .system81_shared
@@ -408,12 +514,11 @@ impl Vm {
     }
 
     fn write_version_utf8(&mut self, output: u32, text: &str) -> VmResult<()> {
-        let range = self.resolve_write_range(output, text.len() + 1)?;
-        self.memory[range.start..range.end - 1].copy_from_slice(text.as_bytes());
-        self.memory[range.end - 1] = 0;
-        self.clear_shadow_values(output, text.len() + 1);
-        self.mem_values
-            .insert(self.value_key(output), Value::Str(text.into()));
+        self.write_guest_string(output, &GuestStringBytes {
+            bytes: text.as_bytes().to_vec(),
+            encoding: Some(UTF_8),
+        })?;
+        self.mem_values.insert(self.value_key(output), Value::Str(text.to_owned()));
         Ok(())
     }
 }
@@ -472,7 +577,7 @@ mod tests {
         prefix.push(0xff);
         assert_eq!(encoding_kind(&prefix, 3), 1);
         assert_eq!(encoding_kind(&prefix, 6), 0);
-        assert_eq!(encode_cp932("😀"), b"?");
+        assert_eq!(encode_text("😀", SHIFT_JIS).as_ref(), b"?");
         let mut vm = Vm::new();
         vm.set_native_abi_profile(NativeAbiProfile::ModernFused);
         let bytes = encoding_rs::SHIFT_JIS.encode("日本").0.into_owned();
@@ -526,6 +631,35 @@ mod tests {
         assert_eq!(vm.read_shadowed_c_string(340).unwrap(), "日本");
         assert_eq!(call(&mut vm, 0x00, vec![Value::Int(1)]), Value::Int(1));
     }
+    #[test]
+    fn sentence_lookup_decodes_bcs_keys_and_publishes_utf8() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::ModernFused);
+        vm.set_game_encodings(SHIFT_JIS, GBK);
+        let (input, key, output) = (0x2000, 0x3000, 0x4000);
+
+        let mut table = 1u32.to_le_bytes().to_vec();
+        table.extend(b"chapter\0");
+        table.extend(1u32.to_le_bytes());
+        table.extend("母\0简体\0".as_bytes());
+        let range = vm.resolve_write_range(input, table.len()).unwrap();
+        vm.memory[range].copy_from_slice(&table);
+        assert_eq!(
+            call(&mut vm, 0xd8, vec![Value::Ptr(input), Value::Int(table.len() as i32)]),
+            Value::Int(1),
+        );
+        vm.write_raw_c_string_bytes(key, &[0xc4, 0xb8]).unwrap();
+        vm.remember_guest_string(key, 3, GBK);
+        assert_eq!(
+            call(&mut vm, 0xda, vec![
+                Value::Ptr(output), Value::Str("chapter".into()), Value::Ptr(key),
+            ]),
+            Value::Int("简体".len() as i32),
+        );
+        assert_eq!(vm.read_c_string(output).unwrap(), "简体");
+        assert_eq!(vm.guest_string_encoding(output), Some(UTF_8));
+    }
+
     #[test]
     fn version_system_history_entropy_and_incremental_sentence_groups() {
         let mut vm = Vm::new();

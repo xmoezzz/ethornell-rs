@@ -918,4 +918,21 @@ mod tests {
             let _ = decode_frame(&damaged, 1, &mut image);
         }
     }
+
+    #[test]
+    fn high_luma_keeps_the_original_clamp_result() {
+        let movie = movie(
+            0x10001,
+            8,
+            8,
+            32,
+            &[frame(
+                &[(vec![1], vec![block(&[(0, 1870), (1, 128)], 0, 0)])],
+                Some(alpha_fill(0xff, 64, true)),
+            )],
+        );
+        let mut output = image(8, 8, 0);
+        decode_frame(&movie, 0, &mut output).unwrap();
+        assert_eq!(pixel(&output, 0, 0), [255; 4]);
+    }
 }

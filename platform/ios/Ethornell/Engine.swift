@@ -1,4 +1,3 @@
-import CoreText
 import Foundation
 
 /// The engine in libethornell_mobile.a (crates/ethornell-mobile), through the C ABI
@@ -31,23 +30,20 @@ final class Engine {
     private var generation: UInt64 = 0
 
     init(resourceRoot: URL, userRoot: URL, gbk: Bool) throws {
-        let font = Engine.systemFont(postScriptName: gbk ? "PingFangSC-Regular" : "HiraginoSans-W3")
         let status = Engine.withStringV1(resourceRoot.path) { resource in
             Engine.withStringV1(userRoot.path) { user in
-                Engine.withStringV1(font?.path ?? "") { fontPath in
-                    var config = EthornellConfigV1(
-                        struct_size: UInt32(MemoryLayout<EthornellConfigV1>.size),
-                        abi_version: ETHORNELL_IOS_ABI_VERSION,
-                        resource_root: resource,
-                        user_root: user,
-                        font_path: fontPath,
-                        text_encoding: gbk ? 1 : 0,
-                        font_face_index: font?.face ?? 0,
-                        backend: 0,
-                        flags: 0,
-                        reserved: (0, 0, 0, 0))
-                    return ethornell_ios_create(&config, &handle)
-                }
+                var config = EthornellConfigV1(
+                    struct_size: UInt32(MemoryLayout<EthornellConfigV1>.size),
+                    abi_version: ETHORNELL_IOS_ABI_VERSION,
+                    resource_root: resource,
+                    user_root: user,
+                    font_path: EthornellStringV1(ptr: nil, len: 0, reserved: 0),
+                    text_encoding: gbk ? 1 : 0,
+                    font_face_index: 0,
+                    backend: 0,
+                    flags: 0,
+                    reserved: (0, 0, 0, 0))
+                return ethornell_ios_create(&config, &handle)
             }
         }
         if status != 0 {
@@ -168,16 +164,4 @@ final class Engine {
     /// The file and face index of an installed font. iOS keeps PingFang
     /// outside /System/Library/Fonts, so the engine's own search can't
     /// find it.
-    private static func systemFont(postScriptName: String) -> (path: String, face: UInt32)? {
-        let font = CTFontCreateWithName(postScriptName as CFString, 16, nil)
-        guard CTFontCopyPostScriptName(font) as String == postScriptName,
-              let url = CTFontCopyAttribute(font, kCTFontURLAttribute) as? URL else {
-            return nil
-        }
-        let faces = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor] ?? []
-        let face = faces.firstIndex { descriptor in
-            CTFontDescriptorCopyAttribute(descriptor, kCTFontNameAttribute) as? String == postScriptName
-        } ?? 0
-        return (url.path, UInt32(face))
-    }
 }

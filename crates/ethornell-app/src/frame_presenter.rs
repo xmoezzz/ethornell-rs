@@ -115,7 +115,7 @@ fn validate_text(text: &str, size: f32) -> Result<()> {
 /// originate in the same native display tree.
 fn prepare_scene_frame(
     renderer: &mut Renderer<'_>,
-    api: &RuntimeTraceApi,
+    api: &mut RuntimeTraceApi,
     textures: &mut BTreeMap<String, CachedGraphTexture>,
     frame_counter: u64,
 ) -> Result<Vec<RenderCommand>> {
@@ -126,8 +126,14 @@ fn prepare_scene_frame(
         0,
         0,
     )?;
+    api.materialize_active_draw_images();
     let mut items = api.graph_output_draw_items();
     items.extend(api.native_control_draw_items());
+    for item in &items {
+        if !api.graph_images.contains_key(&item.key) {
+            api.ensure_graph_image_materialized(&item.key);
+        }
+    }
     let used = items
         .iter()
         .map(|i| i.key.as_str())

@@ -33,6 +33,18 @@ pub(super) fn item_quad(item: &RuntimeGraphDrawItem) -> Option<[[f32; 2]; 4]> {
 }
 impl RuntimeTraceApi {
     pub(super) fn refresh_native_sprite_filters(&mut self) {
+        let any_sprite_filter = self.graph_object_properties.iter().any(|(&object, properties)| {
+            !properties.properties.is_empty()
+                && self.display_tree.kind(object) == Some(NativeDisplayKind::Sprite)
+                && properties
+                    .properties
+                    .range(0x1100..=0x110f)
+                    .any(|(_, &(packed, _))| ((packed as u32 >> 8) & 255) != 0)
+        });
+        if !any_sprite_filter {
+            self.native_sprite_filtered_draws.clear();
+            return;
+        }
         // Build raw draw items without applying last frame's filtered pixels.
         let mut previous = std::mem::take(&mut self.native_sprite_filtered_draws);
         let candidates = self
@@ -60,6 +72,7 @@ impl RuntimeTraceApi {
                 self.native_sprite_filtered_draws.insert(object, old);
                 continue;
             }
+            self.ensure_graph_image_materialized(&item.key);
             let Some(source) = self.graph_images.get(&item.key) else {
                 continue;
             };

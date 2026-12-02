@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use winit::window::Window;
 
 use crate::shared::*;
-use crate::{FontProvider, TextureId};
+use crate::{FontFallback, TextureId};
 
 fn validate_surface_size(width: u32, height: u32, limit: u32) -> Result<()> {
     if width == 0 || height == 0 || width > limit || height > limit {
@@ -205,6 +205,7 @@ pub struct Renderer<'w> {
     next_texture_id: TextureId,
     commands: Vec<RenderCommand>,
     font: FontArc,
+    font_fallback: FontFallback,
     virtual_width: f32,
     virtual_height: f32,
     surface_suspended: bool,
@@ -435,6 +436,7 @@ impl<'w> Renderer<'w> {
             next_texture_id: 1,
             commands: Vec::new(),
             font,
+            font_fallback: FontFallback::default(),
             virtual_width: 1280.0,
             virtual_height: 720.0,
             surface_suspended: false,
@@ -517,6 +519,7 @@ impl<'w> Renderer<'w> {
         width: u32,
         height: u32,
         font: FontArc,
+        font_fallback: FontFallback,
     ) -> Result<Self> {
         let view = std::ptr::NonNull::new(ui_view)
             .ok_or_else(|| EthornellError::Other("null UIView".into()))?;
@@ -537,7 +540,9 @@ impl<'w> Renderer<'w> {
             })
         }
         .map_err(|err| EthornellError::Other(format!("create iOS surface failed: {err}")))?;
-        Self::from_surface(&instance, surface, width, height, font).await
+        let mut renderer = Self::from_surface(&instance, surface, width, height, font).await?;
+        renderer.font_fallback = font_fallback;
+        Ok(renderer)
     }
 
     pub fn set_presentation_scale(&mut self, scale: PresentationScale) {
@@ -939,14 +944,22 @@ impl<'w> Renderer<'w> {
                     clip,
                     ..
                 } => {
-                    FontProvider::require_coverage(&self.font, &text)?;
                     let key = TextCacheKey::new(&text, size, line_height, color, &styles, glow);
                     active_text_keys.insert(key.clone());
                     let handle = if let Some(handle) = self.text_cache.get(&key).cloned() {
                         handle
                     } else {
-                        let mut image =
-                            rasterize_text(&self.font, &text, size, line_height, color, &styles);
+                        self.font_fallback.require_coverage(&self.font, &text)?;
+                        let mut image = rasterize_text_with_cache(
+                            &self.font,
+                            &self.font_fallback,
+                            &text,
+                            size,
+                            line_height,
+                            color,
+                            &styles,
+                            None,
+                        );
                         if let Some(glow) = glow {
                             image = apply_text_glow(&image, glow);
                         }
@@ -1319,8 +1332,8 @@ mod font_tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let one = rasterize_text(&font, "H", 28.0, Some(35.0), [1.0; 4], &[]);
-        let two = rasterize_text(&font, "H\nH", 28.0, Some(35.0), [1.0; 4], &[]);
+        let one = rasterize_text(&font, &FontFallback::default(), "H", 28.0, Some(35.0), [1.0; 4], &[]);
+        let two = rasterize_text(&font, &FontFallback::default(), "H\nH", 28.0, Some(35.0), [1.0; 4], &[]);
         let first = ink_rows(&one);
         let both = ink_rows(&two);
         assert_eq!(both.len(), 2 * first.len());
@@ -1333,6 +1346,7 @@ mod font_tests {
         let font = load_system_cjk_font().expect("system CJK font");
         let image = rasterize_text(
             &font,
+            &FontFallback::default(),
             "AB",
             32.0,
             None,

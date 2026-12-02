@@ -108,18 +108,22 @@ impl Vm {
 
     pub(super) fn execute_quote_string(&mut self) -> VmResult<()> {
         let delimiter = self.pop_int()? as u32;
-        let mut source = self.pop_native_string_bytes()?;
+        let mut source = self.pop_guest_string()?;
         let destination = self.pop_ptr()?;
-        source.truncate(source.iter().position(|&b| b == 0).unwrap_or(source.len()));
+        source.bytes.truncate(source.bytes.iter().position(|&b| b == 0).unwrap_or(source.bytes.len()));
         // 4746E0's %c uses the low byte. 4F4FD0 keeps the source bytes
         // and uses 4F4640 for the delimiter when UTF-8 mode is selected.
-        let delimiter = if self.native_utf8_enabled() {
+        let delimiter = if source.encoding.map_or_else(
+            || self.native_utf8_enabled(),
+            |encoding| encoding == encoding_rs::UTF_8,
+        ) {
             crate::version_system::encode_utf8_codepoint(delimiter)
         } else { vec![delimiter as u8] };
         let mut output = delimiter.clone();
-        output.extend_from_slice(&source);
+        output.extend_from_slice(&source.bytes);
         output.extend_from_slice(&delimiter);
-        self.write_c_string_native_bytes(destination, &output)
+        source.bytes = output;
+        self.write_guest_string(destination, &source)
     }
 
     pub(super) fn execute_set_memory_mode(&mut self) -> VmResult<()> {

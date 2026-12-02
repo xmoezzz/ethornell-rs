@@ -240,6 +240,7 @@ mod tests {
         let manager = ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut runtime = RuntimeEngine {
             encoding: Default::default(),
+            pending_api_profile: None,
             vm: ethornell_vm::Vm::new(),
             api: RuntimeTraceApi::new(manager),
             options: ethornell_vm::VmRunOptions::default(),

@@ -4,23 +4,23 @@ use crate::*;
 
 impl Vm {
     pub(super) fn encode_buffer_text(&self, text: &str) -> Vec<u8> {
-        if self.native_utf8_enabled() {
-            text.as_bytes().to_vec()
-        } else {
-            crate::version_system::encode_cp932(text)
-        }
+        self.encode_native_string(text).into_owned()
     }
 
-    pub(super) fn render_buffer_format(&mut self, format: &str) -> VmResult<Vec<u8>> {
-        let mut output = Vec::new();
+    pub(super) fn render_buffer_format(
+        &mut self,
+        format: &str,
+        mut encoding: Option<&'static encoding_rs::Encoding>,
+    ) -> VmResult<version_system::GuestStringBytes> {
+        let mut output = String::new();
+        let mut byte_characters = Vec::new();
         let mut chars = format.chars().peekable();
         while let Some(ch) = chars.next() {
             if ch != '%' {
-                let mut text = [0; 4];
-                output.extend_from_slice(&self.encode_buffer_text(ch.encode_utf8(&mut text)));
+                output.push(ch);
             } else if chars.peek() == Some(&'%') {
                 chars.next();
-                output.push(b'%');
+                output.push('%');
             } else {
                 // The native scanner's 03FF600100000000h mask permits
                 // space, '-', '.', digits; '+' and '#' are not flags here.
@@ -60,7 +60,7 @@ impl Vm {
                     .next()
                     .ok_or_else(|| VmError::Runtime("unterminated native buffer format".into()))?;
                 let mut wide_length = None;
-                let (prefix, mut value, numeric) = match spec {
+                let (prefix, value, numeric) = match spec {
                     'd' | 'x' | 'X' => {
                         let raw = self.pop_int()?;
                         let negative = spec == 'd' && raw < 0;
@@ -103,8 +103,9 @@ impl Vm {
                     }
                     'c' => (Vec::new(), vec![self.pop_int()? as u8], false),
                     's' => {
-                        let bytes = self.pop_native_string_bytes()?;
-                        let text = crate::version_system::decode_auto(&bytes, 6);
+                        let string = self.pop_guest_string()?;
+                        encoding = encoding.or(string.encoding);
+                        let text = string.decode(6, self.system_encoding());
                         let text = if let Some(limit) = precision {
                             let mut used = 0;
                             text.chars()
@@ -117,7 +118,7 @@ impl Vm {
                             text
                         };
                         wide_length = Some(text.encode_utf16().count());
-                        (Vec::new(), self.encode_buffer_text(&text), false)
+                        (Vec::new(), text.into_bytes(), false)
                     }
                     _ => {
                         return Err(VmError::Runtime(format!(
@@ -128,24 +129,49 @@ impl Vm {
                 let padding =
                     width.saturating_sub(prefix.len() + wide_length.unwrap_or(value.len()));
                 if !left && !(zero && numeric && (precision.is_none() || spec == 'f')) {
-                    output.extend(std::iter::repeat_n(b' ', padding));
+                    output.extend(std::iter::repeat_n(' ', padding));
                 }
-                output.extend(prefix);
+                output.push_str(std::str::from_utf8(&prefix).expect("ASCII prefix"));
                 if !left && zero && numeric && (precision.is_none() || spec == 'f') {
-                    output.extend(std::iter::repeat_n(b'0', padding));
+                    output.extend(std::iter::repeat_n('0', padding));
                 }
-                output.append(&mut value);
+                if spec == 'c' {
+                    byte_characters.push((output.len(), value[0]));
+                } else {
+                    output.push_str(std::str::from_utf8(&value).expect("Unicode field"));
+                }
                 if left {
-                    output.extend(std::iter::repeat_n(b' ', padding));
+                    output.extend(std::iter::repeat_n(' ', padding));
                 }
             }
-            if output.len() >= 65536 {
+            // Every character contributes at least one byte in a supported
+            // code page. Check a lower bound before collecting more fields.
+            if output.len() / 4 + byte_characters.len() >= 65536 {
                 return Err(VmError::Runtime("native formatted buffer limit".into()));
             }
         }
-        if let Some(end) = output.iter().position(|b| *b == 0) {
-            output.truncate(end);
+        let mut result = self.format_guest_text(&output, encoding);
+        if !byte_characters.is_empty() {
+            let target = result.encoding.unwrap_or(self.native_string_encoding());
+            result.bytes.clear();
+            let mut start = 0;
+            for (end, byte) in byte_characters {
+                result
+                    .bytes
+                    .extend_from_slice(&version_system::encode_text(&output[start..end], target));
+                result.bytes.push(byte);
+                start = end;
+            }
+            result
+                .bytes
+                .extend_from_slice(&version_system::encode_text(&output[start..], target));
         }
-        Ok(output)
+        if result.bytes.len() >= 65536 {
+            return Err(VmError::Runtime("native formatted buffer limit".into()));
+        }
+        if let Some(end) = result.bytes.iter().position(|b| *b == 0) {
+            result.bytes.truncate(end);
+        }
+        Ok(result)
     }
 }

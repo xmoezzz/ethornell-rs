@@ -18,7 +18,7 @@ fn font_directory(name: &str) -> bool {
     name.eq_ignore_ascii_case("font") || name.eq_ignore_ascii_case("fonts")
 }
 
-pub(super) fn load(root: &Path, required: &str) -> Option<FontArc> {
+pub(super) fn load(root: &Path, required: &str, allow_partial: bool) -> Option<FontArc> {
     let policy = file_policy::active();
     let mut names = if let Some(policy) = &policy {
         let mut names = policy
@@ -71,6 +71,7 @@ pub(super) fn load(root: &Path, required: &str) -> Option<FontArc> {
     names.retain(|name| font_name(name));
     names.sort_by_cached_key(|name| (name.to_lowercase(), name.clone()));
     let mut remaining = 64 * 1024 * 1024u64;
+    let mut partial = None;
     for name in names.into_iter().take(128) {
         let limit = remaining.min(32 * 1024 * 1024);
         if limit == 0 {
@@ -113,9 +114,12 @@ pub(super) fn load(root: &Path, required: &str) -> Option<FontArc> {
             tracing::info!(name, "loaded game-folder font");
             return Some(font);
         }
+        if allow_partial && partial.is_none() {
+            partial = Some(font);
+        }
         tracing::warn!(name, "game font lacks the session's required glyphs");
     }
-    None
+    partial
 }
 
 #[cfg(test)]
@@ -135,14 +139,14 @@ mod tests {
         std::fs::write(root.join("00-broken.ttf"), b"not a font").unwrap();
         std::fs::create_dir(root.join("Font")).unwrap();
         std::fs::write(root.join("Font/10-text.TTC"), bytes).unwrap();
-        let font = load(&root, "A日本語中文").unwrap();
+        let font = load(&root, "A日本語中文", false).unwrap();
         assert_eq!(font.glyph_id('A'), expected.glyph_id('A'));
         assert_eq!(
             font.h_advance_unscaled(font.glyph_id('A')),
             expected.h_advance_unscaled(expected.glyph_id('A'))
         );
         std::fs::remove_file(root.join("Font/10-text.TTC")).unwrap();
-        assert!(load(&root, "A日本語中文").is_none());
+        assert!(load(&root, "A日本語中文", false).is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -2,6 +2,7 @@
 //! mutation, and no Send/Sync promises for VM/Ruffle/GPU state.
 use super::*;
 use ab_glyph::FontArc;
+use ethornell_render::FontFallback;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn elapsed_ms_with_carry(delta_ns: u64, remainder: &mut u64) -> u64 {
@@ -120,6 +121,20 @@ pub(super) struct HostServices {
     input_trace_count: u32,
 }
 impl HostServices {
+    pub(super) fn has_fatal_error(&self) -> bool {
+        self.fatal.is_some()
+    }
+
+    #[cfg(target_os = "vita")]
+    pub(super) fn log_diagnostic(&mut self, text: String) {
+        self.events.push_back(HostEvent {
+            kind: 4,
+            code: 0,
+            request_id: 0,
+            text,
+        });
+    }
+
     pub(super) fn input_gate(&mut self, values: [u32; 9]) {
         if !self.enabled || !self.input_trace || self.input_trace_count >= 64 {
             return;
@@ -202,6 +217,7 @@ pub struct HostRuntime {
     textures: BTreeMap<String, CachedGraphTexture>,
     presenter: frame_presenter::GpuPresenter,
     font: FontArc,
+    font_fallback: FontFallback,
     audio: Option<AudioSystem>,
     backend: u32,
     input_queue: VecDeque<RuntimeInputEvent>,
@@ -212,6 +228,8 @@ pub struct HostRuntime {
     last_tick: Option<u64>,
     tick_remainder_ns: u64,
     engine_frames: u64,
+    #[cfg(target_os = "vita")]
+    last_slow_frame_log: u64,
     closed: bool,
     audio_suspended: bool,
     vm_budget: ethornell_vm::VmResourceBudget,
@@ -240,6 +258,10 @@ impl HostRuntime {
         if config.gbk && encoding.nls.is_none() {
             encoding.nls = Some(TextEncoding::Gbk);
         }
+        #[cfg(target_os = "ios")]
+        let font_fallback = FontFallback::ios(encoding.scenario() == encoding_rs::GBK, config.strict);
+        #[cfg(not(target_os = "ios"))]
+        let font_fallback = FontFallback::default();
         let manager = policy.open_manager_with_encoding(encoding.system())?.for_native_bootstrap(None)?;
         let font = match (config.font_data, config.font_path.as_deref()) {
             (Some(bytes), _) => {
@@ -254,8 +276,14 @@ impl HostRuntime {
                 } else {
                     "A日本語中文"
                 };
-                match file_policy::scope(&policy, || game_font::load(&policy.resource, required)) {
+                let game_font = file_policy::scope(&policy, || {
+                    game_font::load(&policy.resource, required, cfg!(target_os = "ios"))
+                });
+                match game_font {
                     Some(font) => font,
+                    #[cfg(target_os = "ios")]
+                    None => FontFallback::ios_primary(encoding.scenario() == encoding_rs::GBK)?,
+                    #[cfg(not(target_os = "ios"))]
                     None => ethornell_render::FontProvider::load_system_for_text_preferring(
                         &[crate::native_user::STOCK_FONT_FACES[0]],
                         required,
@@ -265,7 +293,7 @@ impl HostRuntime {
         };
         let bytes = manager.read_decoded_from_archive("system.arc", "ipl._bp")?;
         let mut runtime = file_policy::scope(&policy, || {
-            snapshot::with_font(&font, || {
+            snapshot::with_font_fallback(&font, &font_fallback, || {
                 let runtime = RuntimeEngine::new_explicit(
                     "system.arc:ipl._bp",
                     &bytes,
@@ -278,7 +306,7 @@ impl HostRuntime {
                 if let Some(error) = snapshot::take_raster_error() {
                     return Err(EthornellError::Other(error));
                 }
-                if snapshot::take_missing_glyphs() {
+                if snapshot::take_missing_glyphs() && (!cfg!(target_os = "ios") || config.strict) {
                     return Err(EthornellError::Other("font lacks bootstrap glyphs".into()));
                 }
                 Ok(runtime)
@@ -321,6 +349,7 @@ impl HostRuntime {
             textures: BTreeMap::new(),
             presenter: frame_presenter::GpuPresenter::default(),
             font,
+            font_fallback,
             audio,
             backend: config.backend,
             input_queue: VecDeque::new(),
@@ -330,6 +359,8 @@ impl HostRuntime {
             last_tick: None,
             tick_remainder_ns: 0,
             engine_frames: 0,
+            #[cfg(target_os = "vita")]
+            last_slow_frame_log: 0,
             closed: false,
             audio_suspended: false,
             vm_budget: host_vm_budget(host_physical_memory()),
@@ -338,7 +369,8 @@ impl HostRuntime {
     pub fn scope<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let policy = self.policy.clone();
         let font = self.font.clone();
-        file_policy::scope(&policy, || snapshot::with_font(&font, || f(self)))
+        let fallback = self.font_fallback.clone();
+        file_policy::scope(&policy, || snapshot::with_font_fallback(&font, &fallback, || f(self)))
     }
     fn sync_audio(&mut self) -> Result<()> {
         let output_ready = match self.audio.as_mut() {
@@ -391,8 +423,9 @@ impl HostRuntime {
             })?
         };
         #[cfg(target_os = "ios")]
-        let renderer =
-            pollster::block_on(unsafe { Renderer::new_ios(ptr, w, h, self.font.clone()) })?;
+        let renderer = pollster::block_on(unsafe {
+            Renderer::new_ios(ptr, w, h, self.font.clone(), self.font_fallback.clone())
+        })?;
         self.install_renderer(renderer, w, h, generation)
     }
     #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
@@ -742,7 +775,10 @@ impl HostRuntime {
         };
         self.engine_frames += 1;
         let elapsed = raw_elapsed;
-        #[cfg(feature = "console")]
+        #[cfg(target_os = "vita")]
+        let elapsed =
+            timing::vita_engine_elapsed_ms(elapsed, self.runtime.vm.clock_jump_threshold_ms());
+        #[cfg(all(feature = "console", not(target_os = "vita")))]
         let elapsed =
             timing::console_engine_elapsed_ms(elapsed, self.runtime.vm.clock_jump_threshold_ms());
         self.runtime
@@ -750,6 +786,8 @@ impl HostRuntime {
             .check_resource_budget(self.vm_budget)
             .map_err(|e| EthornellError::Other(e.to_string()))?;
         let audio_required = self.audio.is_some();
+        #[cfg(target_os = "vita")]
+        let update_start = Instant::now();
         let report = runtime_frontend::drive_runtime_frame_checked(
             &mut self.runtime,
             &mut self.input_queue,
@@ -768,11 +806,10 @@ impl HostRuntime {
         if let Some(error) = snapshot::take_raster_error() {
             return Err(EthornellError::Other(error));
         }
-        // Font selection already rejects unusable faces. On Android an
-        // individual unmapped character uses the current face's .notdef
-        // glyph in normal playback. Strict runs still detect missing coverage.
+        // Normal mobile playback can continue with a placeholder for one
+        // missing glyph. Strict runs still detect missing coverage.
         if snapshot::take_missing_glyphs()
-            && (!cfg!(target_os = "android") || self.runtime.options.fail_on_stub)
+            && (!cfg!(any(target_os = "android", target_os = "ios")) || self.runtime.options.fail_on_stub)
         {
             return Err(EthornellError::Other(
                 "font lacks required CPU bitmap/text glyphs".into(),
@@ -814,6 +851,8 @@ impl HostRuntime {
             self.runtime.api.screen_width.max(1) as f32,
             self.runtime.api.screen_height.max(1) as f32,
         );
+        #[cfg(target_os = "vita")]
+        let compose_start = Instant::now();
         self.runtime.api.performance_profile.begin();
         let commands = frame_presenter::prepare_frame(
             renderer, &mut self.runtime.api, &mut self.textures, &mut self.presenter,
@@ -823,7 +862,38 @@ impl HostRuntime {
             renderer.submit(&commands);
         }
         self.runtime.api.performance_profile.end(changed);
+        #[cfg(target_os = "vita")]
+        let render_start = Instant::now();
         renderer.render()?;
+        #[cfg(target_os = "vita")]
+        if update_start.elapsed() >= Duration::from_millis(80)
+            && (self.last_slow_frame_log == 0
+                || now.saturating_sub(self.last_slow_frame_log) >= 1_000_000_000)
+        {
+            self.last_slow_frame_log = now;
+            let last = self.runtime.last_report.as_ref();
+            let img_kb = self
+                .runtime
+                .api
+                .graph_images
+                .values()
+                .map(|i| i.rgba.len())
+                .sum::<usize>()
+                / 1024;
+            self.runtime.api.host.log_diagnostic(format!(
+                "slow_step frame={} update_ms={} compose_ms={} render_ms={} steps={} passes={} img_kb={} lazy={} program={:?} pc={:?}",
+                self.engine_frames,
+                compose_start.duration_since(update_start).as_millis(),
+                render_start.duration_since(compose_start).as_millis(),
+                render_start.elapsed().as_millis(),
+                report.total_steps,
+                report.scheduler_passes,
+                img_kb,
+                self.runtime.api.lazy_graph_images.len(),
+                last.map(|report| report.program.as_str()),
+                last.map(|report| report.pc),
+            ));
+        }
         self.runtime.api.presentation_state =
             self.runtime
                 .api
@@ -964,7 +1034,7 @@ impl RuntimeEngine {
         strict: bool,
         encoding: GameEncodings,
     ) -> Result<Self> {
-        let profile = confirmed_native_profile(&manager, bytes)?;
+        let (profile, pending_api_profile) = confirmed_native_profile(&manager, script, bytes)?;
         let program = ethornell_script::parse_bp_program_profile(Some(script.into()),bytes,profile.abi);
         let mut vm = ethornell_vm::Vm::with_main_thread_regions(
             profile.main_code_bytes,
@@ -989,10 +1059,11 @@ impl RuntimeEngine {
                 max_steps: ethornell_vm::DEFAULT_COOPERATIVE_WATCHDOG_STEPS,
                 trace,
                 fail_on_stub: strict,
-                collect_diagnostics: true,
+                collect_diagnostics: trace,
             },
             last_report: None,
             encoding,
+            pending_api_profile,
         })
     }
 }
@@ -1163,12 +1234,11 @@ mod tests {
                 trace: false,
                 silent: true,
             })?;
-            host.runtime.options.collect_diagnostics = true;
             host.scope(|host| -> Result<()> {
                 let mut input = HeadlessInputScript::from_env();
                 let frames = parse_usize_env("ETHORNELL_RESTRICTED_REPRO_FRAMES")
                     .unwrap_or(2000)
-                    .min(5000);
+                    .min(10000);
                 for frame in 0..frames {
                     let report = runtime_frontend::drive_runtime_frame_checked(
                         &mut host.runtime,
@@ -1268,7 +1338,7 @@ mod tests {
                 let mut peak_capacity=0;let mut peak_vms=0;
                 let mut input=HeadlessInputScript::from_env();
                 let measure_only=std::env::var_os("ETHORNELL_RESTRICTED_REPRO_MEASURE").is_some();
-                let frames=std::env::var("ETHORNELL_RESTRICTED_REPRO_FRAMES").ok().and_then(|v|v.parse::<usize>().ok()).unwrap_or(1200).min(5000);
+                let frames=std::env::var("ETHORNELL_RESTRICTED_REPRO_FRAMES").ok().and_then(|v|v.parse::<usize>().ok()).unwrap_or(1200).min(60000);
                 for frame in 0..frames {
                     if frame==1950 && std::env::var_os("ETHORNELL_RESTRICTED_INVOKE_SAVE").is_some(){
                         let bytes=host.runtime.api.manager.read_decoded_from_archive("sysprg.arc",if std::env::var_os("ETHORNELL_RESTRICTED_INVOKE_ENCODE").is_some(){"encdusdt._bp"}else{"usdtwnd._bp"})?;
@@ -1524,7 +1594,6 @@ mod tests {
     fn minimal_host(label: &str) -> (PathBuf, HostRuntime) {
         minimal_host_with(label, false, None)
     }
-
     #[test]
     #[cfg(unix)]
     fn host_loads_game_code_pages_and_preserves_them_on_restart() {
@@ -1649,4 +1718,5 @@ mod tests {
         api.native_system.native_close_mode = 1;
         assert!(api.handle_host_window_close("android-test"));
     }
+
 }

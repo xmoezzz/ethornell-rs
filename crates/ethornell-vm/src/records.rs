@@ -1,4 +1,5 @@
 use crate::{Value, Vm, VmResult};
+use std::borrow::Cow;
 
 #[derive(Debug, Clone)]
 pub(crate) struct RecordTableState {
@@ -7,13 +8,48 @@ pub(crate) struct RecordTableState {
     pub(crate) cursor: u32,
     pub(crate) keys: std::collections::BTreeMap<u32, String>,
     /// Record bytes live in host memory (operator new in sub_452CD0).
-    pub(crate) records: std::collections::BTreeMap<u32, IndexedRecordEntry>,
+    pub(crate) records: std::collections::BTreeMap<u32, RecordEntry<Vec<u8>>>,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct IndexedRecordEntry {
-    pub(crate) bytes: Vec<u8>,
+pub(crate) struct RecordEntry<Bytes> {
+    pub(crate) bytes: Bytes,
     pub(crate) shadow_values: std::collections::BTreeMap<u32, Value>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum IndexedRecordBytes {
+    Stored(Box<[u8]>),
+    // Internal storage for raw records. The current guest table mode is
+    // applied only after this representation has been unpacked.
+    ZeroPacked {
+        raw_len: usize,
+        packed: Box<[u8]>,
+    },
+}
+
+impl IndexedRecordBytes {
+    fn compact_raw(bytes: &[u8]) -> Self {
+        if bytes.len() >= 4096 {
+            let packed = encode_indexed_record(bytes);
+            if packed.len() < bytes.len() {
+                return Self::ZeroPacked {
+                    raw_len: bytes.len(),
+                    packed: packed.into_boxed_slice(),
+                };
+            }
+        }
+        Self::Stored(bytes.into())
+    }
+
+    fn materialize(&self) -> VmResult<Cow<'_, [u8]>> {
+        match self {
+            Self::Stored(bytes) => Ok(Cow::Borrowed(bytes)),
+            Self::ZeroPacked { raw_len, packed } => {
+                Ok(Cow::Owned(decode_indexed_record(packed, *raw_len)?))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -22,24 +58,35 @@ pub(crate) struct IndexedRecordState {
     pub(crate) slot: u32,
     pub(crate) capacity: u32,
     pub(crate) record_size: u32,
-    pub(crate) records: std::collections::VecDeque<IndexedRecordEntry>,
+    pub(crate) records: std::collections::VecDeque<RecordEntry<IndexedRecordBytes>>,
 }
 
 impl Vm {
-    pub(crate) fn bcs_string_end(&self, ptr: u32) -> Option<u32> {
+    fn guest_string_range(&self, ptr: u32) -> Option<(u32, &'static encoding_rs::Encoding)> {
         let address = self.value_key(ptr);
-        let (_, &end) = self.bcs_strings.range(..=address).next_back()?;
-        (address < end).then_some(end)
+        let (_, &(end, encoding)) = self.guest_strings.range(..=address).next_back()?;
+        (address < end).then_some((end, encoding))
     }
 
-    pub(crate) fn remember_bcs_string(&mut self, ptr: u32, size: usize) {
+    pub(crate) fn guest_string_encoding(&self, ptr: u32) -> Option<&'static encoding_rs::Encoding> {
+        self.guest_string_range(ptr).map(|(_, encoding)| encoding)
+    }
+
+    pub(crate) fn remember_guest_string(
+        &mut self,
+        ptr: u32,
+        size: usize,
+        encoding: &'static encoding_rs::Encoding,
+    ) {
         let start = self.value_key(ptr);
         let end = start.saturating_add(size as u32);
-        if self.bcs_string_end(ptr).is_some() {
+        if self.guest_string_range(ptr).is_some() {
             return;
         }
-        self.bcs_strings.extract_if(start..end, |_, _| true).for_each(drop);
-        self.bcs_strings.insert(start, end);
+        self.guest_strings
+            .extract_if(start..end, |_, _| true)
+            .for_each(drop);
+        self.guest_strings.insert(start, (end, encoding));
     }
 
     pub(crate) fn clear_shadow_values(&mut self, ptr: u32, size: usize) {
@@ -52,19 +99,19 @@ impl Vm {
         self.mem_values
             .extract_if(start..end, |_, _| true)
             .for_each(drop);
-        self.clear_bcs_strings(ptr, size);
+        self.clear_guest_strings(ptr, size);
     }
 
-    pub(crate) fn clear_bcs_strings(&mut self, ptr: u32, size: usize) {
+    pub(crate) fn clear_guest_strings(&mut self, ptr: u32, size: usize) {
         let start = self.value_key(ptr);
         let end = start.saturating_add(size as u32);
-        if let Some((&previous, &previous_end)) = self.bcs_strings.range(..start).next_back()
+        if let Some((&previous, &(previous_end, _))) = self.guest_strings.range(..start).next_back()
             && previous_end > start
         {
-            self.bcs_strings.remove(&previous);
+            self.guest_strings.remove(&previous);
             self.mem_values.remove(&previous);
         }
-        for (address, _) in self.bcs_strings.extract_if(start..end, |_, _| true) {
+        for (address, _) in self.guest_strings.extract_if(start..end, |_, _| true) {
             self.mem_values.remove(&address);
         }
     }
@@ -81,24 +128,28 @@ impl Vm {
             .range(src_start..end)
             .map(|(addr, value)| (dst_start.saturating_add(*addr - src_start), value.clone()))
             .collect();
-        let covered_start = self
-            .bcs_string_end(src)
-            .filter(|_| !self.bcs_strings.contains_key(&src_start));
-        let mut bcs: Vec<_> = self
-            .bcs_strings
+        let mut strings: Vec<_> = self
+            .guest_strings
             .range(src_start..end)
-            .filter(|(_, string_end)| **string_end <= end)
-            .map(|(&start, &end)| (start, end))
+            .filter(|(_, (string_end, _))| *string_end <= end)
+            .map(|(&start, &(end, encoding))| (start, end, encoding))
             .collect();
-        if let Some(string_end) = covered_start.filter(|&string_end| string_end <= end) {
-            bcs.push((src_start, string_end));
+        if !self.guest_strings.contains_key(&src_start)
+            && let Some((string_end, encoding)) = self.guest_string_range(src)
+            && string_end <= end
+        {
+            strings.push((src_start, string_end, encoding));
         }
         // Capture first: memcpy to the same address (or an overlapping
         // destination) must not erase its own typed BP source values.
         self.clear_shadow_values(dst, size);
         self.mem_values.extend(copied);
-        for (start, end) in bcs {
-            self.remember_bcs_string(dst.wrapping_add(start - src_start), (end - start) as usize);
+        for (start, end, encoding) in strings {
+            self.remember_guest_string(
+                dst.wrapping_add(start - src_start),
+                (end - start) as usize,
+                encoding,
+            );
         }
     }
 
@@ -415,11 +466,11 @@ impl Vm {
     }
 
     /// memcpy out of VM memory, keeping the typed shadow values.
-    fn capture_record(&self, src: u32, size: u32) -> VmResult<IndexedRecordEntry> {
+    fn capture_record(&self, src: u32, size: u32) -> VmResult<RecordEntry<Vec<u8>>> {
         let range = self.resolve_range(src, size as usize)?;
         let start = self.value_key(src);
         let end = start.saturating_add(size);
-        Ok(IndexedRecordEntry {
+        Ok(RecordEntry {
             bytes: self.memory[range].to_vec(),
             shadow_values: self
                 .mem_values
@@ -430,7 +481,7 @@ impl Vm {
     }
 
     /// memcpy back into VM memory with the record's shadow values.
-    fn restore_record(&mut self, dst: u32, entry: &IndexedRecordEntry) -> VmResult<()> {
+    fn restore_record(&mut self, dst: u32, entry: &RecordEntry<Vec<u8>>) -> VmResult<()> {
         let range = self.resolve_write_range(dst, entry.bytes.len())?;
         self.memory[range].copy_from_slice(&entry.bytes);
         self.clear_shadow_values(dst, entry.bytes.len());
@@ -749,8 +800,13 @@ impl Vm {
             .range(src_start..src_end)
             .map(|(addr, value)| (*addr - src_start, value.clone()))
             .collect();
-        let entry = IndexedRecordEntry {
-            bytes: if compressed { encode_indexed_record(&self.memory[src_range]) } else { self.memory[src_range].to_vec() },
+        let source = &self.memory[src_range];
+        let entry = RecordEntry {
+            bytes: if compressed {
+                IndexedRecordBytes::Stored(encode_indexed_record(source).into_boxed_slice())
+            } else {
+                IndexedRecordBytes::compact_raw(source)
+            },
             shadow_values,
         };
         let state = self.indexed_record_tables.get_mut(&key).unwrap();
@@ -782,15 +838,27 @@ impl Vm {
         let Some(entry) = usize::try_from(index)
             .ok()
             .and_then(|index| state.records.get(index))
-            .cloned()
         else {
             return Ok(2);
         };
         // 476090 deliberately consults the table mode, not the saved entry mode.
         let size = state.record_size as usize;
-        let bytes = if state.compression_mode == 1 { decode_indexed_record(&entry.bytes, size)? } else {
-            entry.bytes.get(..size).ok_or_else(|| crate::VmError::Runtime("indexed record mode changed: raw read exceeds stored record".into()))?.to_vec()
+        let stored = entry.bytes.materialize()?;
+        let bytes = if state.compression_mode == 1 {
+            decode_indexed_record(&stored, size)?
+        } else {
+            let raw = stored.get(..size).ok_or_else(|| {
+                crate::VmError::Runtime("indexed record mode changed: raw read exceeds stored record".into())
+            })?;
+            match stored {
+                Cow::Borrowed(_) => raw.to_vec(),
+                Cow::Owned(mut bytes) => {
+                    bytes.truncate(size);
+                    bytes
+                }
+            }
         };
+        let shadow_values = entry.shadow_values.clone();
         let record_size = state.record_size;
         let capacity = state.capacity;
         let range = self.resolve_write_range(dst, size)?;
@@ -798,8 +866,7 @@ impl Vm {
         self.clear_shadow_values(dst, size);
         let dst_start = self.value_key(dst);
         self.mem_values.extend(
-            entry
-                .shadow_values
+            shadow_values
                 .into_iter()
                 .map(|(offset, value)| (dst_start.saturating_add(offset), value)),
         );
@@ -1167,6 +1234,45 @@ fn decode_indexed_record(bytes: &[u8], capacity: usize) -> VmResult<Vec<u8>> {
 #[cfg(test)]
 mod version_record_tests {
     use super::*;
+    #[test]
+    fn indexed_records_pack_sparse_bytes_and_keep_guest_mode_semantics() {
+        let mut vm = Vm::new();
+        let size = 8192;
+        let (slot, source, destination) = (0x100, 0x2000, 0x5000);
+        let shadow = Value::Str("typed record field".into());
+        vm.write_value(source + 12, 2, &shadow).unwrap();
+        vm.write_int(source + size - 4, 2, 0x1234_5678).unwrap();
+        let source_range = vm.resolve_range(source, size as usize).unwrap();
+        let expected = vm.memory[source_range].to_vec();
+        assert_eq!(vm.sys_indexed_record_open(slot, 2, size).unwrap(), 0);
+        let handle = vm.read_int(slot, 2).unwrap();
+        assert_eq!(vm.sys_indexed_record_push(handle, source).unwrap(), 0);
+        let record = &vm.indexed_record_tables[&vm.value_key(handle)].records[0];
+        let IndexedRecordBytes::ZeroPacked { raw_len, packed } = &record.bytes else {
+            panic!("the sparse record should be packed");
+        };
+        assert_eq!(*raw_len, size as usize);
+        assert!(packed.len() < expected.len());
+        assert!(matches!(
+            IndexedRecordBytes::compact_raw(&vec![1; size as usize]),
+            IndexedRecordBytes::Stored(_)
+        ));
+
+        assert_eq!(vm.sys_indexed_record_mode(handle, 1), 0);
+        assert!(vm.sys_indexed_record_load(destination, handle, 0).is_err());
+        assert_eq!(vm.sys_indexed_record_push(handle, source).unwrap(), 0);
+        assert_eq!(vm.sys_indexed_record_load(destination, handle, 0).unwrap(), 0);
+        let destination_range = vm.resolve_range(destination, size as usize).unwrap();
+        assert_eq!(vm.memory[destination_range.clone()], expected);
+
+        assert_eq!(vm.sys_indexed_record_mode(handle, 0), 0);
+        assert!(vm.sys_indexed_record_load(destination, handle, 0).is_err());
+        vm.memory[destination_range.clone()].fill(0xff);
+        assert_eq!(vm.sys_indexed_record_load(destination, handle, 1).unwrap(), 0);
+        assert_eq!(vm.memory[destination_range], expected);
+        assert_eq!(vm.read_value(destination + 12, 2).unwrap(), shadow);
+    }
+
     #[test]
     fn version_records_compression_search_and_shadow_roundtrip() {
         let source = [0,0,0,9,0,5,0,0,4,8,0,0,0,0,0,0];
