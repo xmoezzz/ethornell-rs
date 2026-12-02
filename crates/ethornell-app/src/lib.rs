@@ -1166,8 +1166,11 @@ struct RuntimeTraceApi {
     deferred_backf_objects: Vec<i32>,
     defer_mode5_resync: bool,
     deferred_mode5_objects: Vec<i32>,
+    #[cfg(target_os = "vita")]
     immutable_archive_image_keys: BTreeSet<String>,
+    #[cfg(target_os = "vita")]
     decoded_image_lru: VecDeque<(String, DecodedImage, i32, Option<[i32; 2]>)>,
+    #[cfg(target_os = "vita")]
     decoded_image_lru_bytes: usize,
     native_projection_mips: BTreeMap<i32, native_projected_source::ProjectionMipCache>,
     native_mode6_rasters: BTreeMap<i32, native_sprite_perspective::Mode6Raster>,
@@ -1674,8 +1677,11 @@ impl RuntimeTraceApi {
             deferred_backf_objects: Vec::new(),
             defer_mode5_resync: false,
             deferred_mode5_objects: Vec::new(),
+            #[cfg(target_os = "vita")]
             immutable_archive_image_keys: BTreeSet::new(),
+            #[cfg(target_os = "vita")]
             decoded_image_lru: VecDeque::new(),
+            #[cfg(target_os = "vita")]
             decoded_image_lru_bytes: 0,
             native_projection_mips: BTreeMap::new(),
             native_mode6_rasters: BTreeMap::new(),
@@ -1996,9 +2002,8 @@ impl RuntimeTraceApi {
 
     /// Decoded archive images stay cached after their bitmap slot is released
     /// or reloaded; on consoles that alone exhausts memory within minutes.
-    /// Every 60 frames, drop the `archive:resource` images nothing refers to
-    /// (bitmap slots, layers, node sources, the current draw list); a later
-    /// load decodes them again. Generated `runtime:` images are never dropped.
+    /// Every 60 frames, remove unreferenced `archive:resource` images from the
+    /// active set. Vita can retain eligible images in the decoded-image LRU.
     fn sweep_unreferenced_archive_images(&mut self) {
         if self.image_sweep_countdown > 0 {
             self.image_sweep_countdown -= 1;
@@ -2030,12 +2035,7 @@ impl RuntimeTraceApi {
             .collect::<Vec<_>>();
         let mut freed = 0usize;
         for key in &unreferenced {
-            if let Some(image) = self.graph_images.remove(key) {
-                let bytes = image.rgba.len();
-                if !self.stash_decoded_image_lru(key, image) {
-                    freed += bytes;
-                }
-            }
+            freed += self.release_graph_image_pixels(key);
             self.graph_image_revisions.remove(key);
         }
         tracing::debug!(
@@ -2051,15 +2051,22 @@ impl RuntimeTraceApi {
         );
     }
 
+    fn release_graph_image_pixels(&mut self, key: &str) -> usize {
+        let Some(image) = self.graph_images.remove(key) else {
+            return 0;
+        };
+        let bytes = image.rgba.len();
+        #[cfg(target_os = "vita")]
+        if self.stash_decoded_image_lru(key, image) {
+            return 0;
+        }
+        bytes
+    }
+
+    #[cfg(target_os = "vita")]
     fn stash_decoded_image_lru(&mut self, key: &str, image: DecodedImage) -> bool {
-        #[cfg(target_os = "vita")]
         const MAX_LRU_BYTES: usize = 64 * 1024 * 1024;
-        #[cfg(target_os = "vita")]
         const MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
-        #[cfg(not(target_os = "vita"))]
-        const MAX_LRU_BYTES: usize = 128 * 1024 * 1024;
-        #[cfg(not(target_os = "vita"))]
-        const MAX_ENTRY_BYTES: usize = MAX_LRU_BYTES / 2;
 
         if !self.immutable_archive_image_keys.remove(key) {
             return false;
@@ -2085,6 +2092,7 @@ impl RuntimeTraceApi {
         true
     }
 
+    #[cfg(target_os = "vita")]
     fn remove_from_decoded_image_lru(&mut self, key: &str) {
         if let Some(pos) = self.decoded_image_lru.iter().position(|(k, ..)| k == key) {
             if let Some((_, evicted, _, _)) = self.decoded_image_lru.remove(pos) {
@@ -2095,6 +2103,7 @@ impl RuntimeTraceApi {
         }
     }
 
+    #[cfg(target_os = "vita")]
     fn take_from_decoded_image_lru(
         &mut self,
         key: &str,
@@ -2123,9 +2132,7 @@ impl RuntimeTraceApi {
 
     pub(crate) fn evict_graph_image_if_unreferenced(&mut self, key: &str) {
         if !self.is_graph_image_referenced(key) {
-            if let Some(image) = self.graph_images.remove(key) {
-                let _ = self.stash_decoded_image_lru(key, image);
-            }
+            self.release_graph_image_pixels(key);
             self.lazy_graph_images.remove(key);
             self.graph_image_revisions.remove(key);
         }
@@ -2233,6 +2240,7 @@ impl RuntimeTraceApi {
         // Decoding supplies the pixels for the existing revision. Any later
         // replacement or edit still gets a new revision from store_graph_image.
         self.store_graph_image_at_revision(key.to_owned(), image, revision);
+        #[cfg(target_os = "vita")]
         if matches!(recipe, LazyGraphImage::Archive { .. })
             && !key.starts_with("runtime:")
             && key.contains(':')
@@ -2292,8 +2300,11 @@ impl RuntimeTraceApi {
             self.image_sweep_countdown = 0;
         }
         self.lazy_graph_images.remove(&key);
-        self.immutable_archive_image_keys.remove(&key);
-        self.remove_from_decoded_image_lru(&key);
+        #[cfg(target_os = "vita")]
+        {
+            self.immutable_archive_image_keys.remove(&key);
+            self.remove_from_decoded_image_lru(&key);
+        }
         self.graph_images.insert(key.clone(), image);
         self.graph_image_revisions.insert(key, revision);
     }
@@ -3212,6 +3223,7 @@ impl RuntimeTraceApi {
             trace_graph!(self, "load image #{target_id:?} {key} (cached)");
             return true;
         }
+        #[cfg(target_os = "vita")]
         if self.graph_bitmap_unblend_color == 0 && !resource_name.contains('/') {
             if let Some((image, native_bitmap_format, auxiliary_pair)) =
                 self.take_from_decoded_image_lru(&key)
@@ -3455,11 +3467,13 @@ impl RuntimeTraceApi {
             surface.resource_id = Some(target_id);
             self.graph_surfaces.insert(target_id, surface);
         }
+        #[cfg(target_os = "vita")]
         let cacheable_archive = self.graph_bitmap_unblend_color == 0
             && !resource_name.contains('/')
             && !key.starts_with("runtime:")
             && key.contains(':');
         self.store_graph_image(key.clone(), image);
+        #[cfg(target_os = "vita")]
         if cacheable_archive {
             self.immutable_archive_image_keys.insert(key);
         }
@@ -19140,6 +19154,7 @@ mod input_tests {
         assert!(api.load_graph_image_resource(101, "ui.arc", "sheet"));
         // Exercise the deferred path on test hosts as well as Vita.
         if api.graph_images.remove(ATLAS).is_some() {
+            #[cfg(target_os = "vita")]
             api.immutable_archive_image_keys.remove(ATLAS);
             api.lazy_graph_images.insert(
                 ATLAS.into(),
