@@ -1022,6 +1022,7 @@ pub(crate) enum LazyGraphImage {
     Crop {
         source: Box<LazyGraphImage>,
         source_key: String,
+        source_revision: u64,
         x: i32,
         y: i32,
         width: u32,
@@ -2149,6 +2150,7 @@ impl RuntimeTraceApi {
             LazyGraphImage::Crop {
                 source,
                 source_key,
+                source_revision,
                 x,
                 y,
                 width,
@@ -2166,7 +2168,12 @@ impl RuntimeTraceApi {
                     height: *height,
                     rgba,
                 };
-                if let Some(src_img) = self.graph_images.get(source_key) {
+                // The source slot can be replaced before the crop is drawn.
+                if let Some(src_img) = self
+                    .graph_images
+                    .get(source_key)
+                    .filter(|_| self.graph_image_revisions.get(source_key) == Some(source_revision))
+                {
                     bitmap_blend::blit_copy(&mut dst, *format, src_img, *format, -*x, -*y);
                 } else {
                     let src_img = self.eval_lazy_recipe(source)?;
@@ -2181,80 +2188,58 @@ impl RuntimeTraceApi {
         if self.graph_images.contains_key(key) {
             return true;
         }
+        let Some(&revision) = self.graph_image_revisions.get(key) else {
+            return false;
+        };
         let Some(recipe) = self.lazy_graph_images.remove(key) else {
             return false;
         };
-        match recipe {
+        let image = match &recipe {
             LazyGraphImage::Archive { entry, .. } => {
                 let mut bytes = std::mem::take(&mut self.image_decode_buffer);
                 if bytes.capacity() > IMAGE_DECODE_BUFFER_MAX_CAPACITY {
                     bytes = Vec::new();
                 }
-                let ok = self
+                let image = self
                     .manager
-                    .read_by_entry_decoded_into(&entry, &mut bytes)
-                    .is_ok()
-                    && match decode_image(&bytes) {
-                        Ok(image) => {
-                            let cacheable_archive =
-                                !key.starts_with("runtime:") && key.contains(':');
-                            self.store_graph_image(key.to_string(), image);
-                            if cacheable_archive {
-                                self.immutable_archive_image_keys.insert(key.to_string());
-                            }
-                            true
-                        }
-                        Err(_) => false,
-                    };
+                    .read_by_entry_decoded_into(entry, &mut bytes)
+                    .and_then(|()| decode_image(&bytes))
+                    .ok();
                 self.image_decode_buffer = if bytes.capacity() <= IMAGE_DECODE_BUFFER_MAX_CAPACITY {
                     bytes
                 } else {
                     Vec::new()
                 };
-                ok
+                image
             }
             LazyGraphImage::Crop {
-                source,
                 source_key,
-                x,
-                y,
-                width,
-                height,
-                format,
+                source_revision,
+                ..
             } => {
-                if !self.graph_images.contains_key(&source_key) {
-                    if !self.lazy_graph_images.contains_key(&source_key) {
-                        self.lazy_graph_images.insert(source_key.clone(), *source);
-                    }
-                    if !self.ensure_graph_image_materialized(&source_key) {
-                        return false;
-                    }
-                }
-                let Some(pixel_count) = (width as usize)
-                    .checked_mul(height as usize)
-                    .and_then(|n| n.checked_mul(4))
-                else {
-                    return false;
-                };
-                let mut rgba = Vec::new();
-                if rgba.try_reserve_exact(pixel_count).is_err() {
+                // Sibling crops can share a decoded source while its binding is current.
+                if self.graph_image_revisions.get(source_key) == Some(source_revision)
+                    && self.lazy_graph_images.contains_key(source_key)
+                    && !self.ensure_graph_image_materialized(source_key)
+                {
                     return false;
                 }
-                rgba.resize(pixel_count, 0);
-                let mut dst = DecodedImage {
-                    width,
-                    height,
-                    rgba,
-                };
-                if let Some(src_img) = self.graph_images.get(&source_key) {
-                    bitmap_blend::blit_copy(&mut dst, format, src_img, format, -x, -y);
-                } else {
-                    return false;
-                }
-                self.store_graph_image(key.to_string(), dst);
-                true
+                self.eval_lazy_recipe(&recipe)
             }
+        };
+        let Some(image) = image else {
+            return false;
+        };
+        // Decoding supplies the pixels for the existing revision. Any later
+        // replacement or edit still gets a new revision from store_graph_image.
+        self.store_graph_image_at_revision(key.to_owned(), image, revision);
+        if matches!(recipe, LazyGraphImage::Archive { .. })
+            && !key.starts_with("runtime:")
+            && key.contains(':')
+        {
+            self.immutable_archive_image_keys.insert(key.to_owned());
         }
+        true
     }
 
     pub(crate) fn materialize_active_draw_images(&mut self) {
@@ -2293,6 +2278,12 @@ impl RuntimeTraceApi {
     }
 
     fn store_graph_image(&mut self, key: String, image: DecodedImage) {
+        let revision = self.next_graph_image_revision;
+        self.next_graph_image_revision = self.next_graph_image_revision.wrapping_add(1).max(1);
+        self.store_graph_image_at_revision(key, image, revision);
+    }
+
+    fn store_graph_image_at_revision(&mut self, key: String, image: DecodedImage, revision: u64) {
         // Vita cannot retain whole startup atlases for another 60 frames while
         // the next scene is loading. Sweep after this VM pass, once all newly
         // loaded images have been bound to their bitmap slots/layers.
@@ -2300,8 +2291,6 @@ impl RuntimeTraceApi {
         if !key.starts_with("runtime:") && key.contains(':') {
             self.image_sweep_countdown = 0;
         }
-        let revision = self.next_graph_image_revision;
-        self.next_graph_image_revision = self.next_graph_image_revision.wrapping_add(1).max(1);
         self.lazy_graph_images.remove(&key);
         self.immutable_archive_image_keys.remove(&key);
         self.remove_from_decoded_image_lru(&key);
@@ -19120,6 +19109,74 @@ mod input_tests {
             api.graph_bitmap_image(destination).unwrap().rgba,
             vec![80, 90, 100, 255, 110, 120, 130, 255]
         );
+    }
+
+    #[test]
+    fn deferred_bitmap_crop_keeps_its_source_pixels_after_replacement_and_release() {
+        const ATLAS: &str = "ui.arc:sheet";
+        const RED: [u8; 4] = [255, 0, 0, 255];
+        const GREEN: [u8; 4] = [0, 255, 0, 255];
+        let root = std::env::temp_dir().join(format!("ethornell-lazy-crop-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut image = vec![0; 16];
+        image[0..2].copy_from_slice(&2u16.to_le_bytes());
+        image[2..4].copy_from_slice(&1u16.to_le_bytes());
+        image[4..6].copy_from_slice(&32u16.to_le_bytes());
+        image[8..10].copy_from_slice(&2u16.to_le_bytes());
+        image.extend([0, 0, 255, 255, 0, 255, 0, 255]);
+        let mut archive = b"PackFile    ".to_vec();
+        archive.extend(1u32.to_le_bytes());
+        let mut record = [0; 0x20];
+        record[..5].copy_from_slice(b"sheet");
+        record[0x14..0x18].copy_from_slice(&(image.len() as u32).to_le_bytes());
+        archive.extend(record);
+        archive.extend(image);
+        std::fs::write(root.join("ui.arc"), archive).unwrap();
+
+        let manager = ethornell_archive::ResourceManager::open_game(&root).unwrap();
+        let entry = manager.find_in_archive("ui.arc", "sheet").unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        assert!(api.load_graph_image_resource(101, "ui.arc", "sheet"));
+        // Exercise the deferred path on test hosts as well as Vita.
+        if api.graph_images.remove(ATLAS).is_some() {
+            api.immutable_archive_image_keys.remove(ATLAS);
+            api.lazy_graph_images.insert(
+                ATLAS.into(),
+                super::LazyGraphImage::Archive {
+                    entry,
+                    width: 2,
+                    height: 1,
+                },
+            );
+        }
+        let atlas_revision = api.graph_image_revisions[ATLAS];
+        assert_eq!(api.create_native_bitmap_region(102, 101, 0, 0, 1, 1), 0);
+        assert_eq!(api.create_native_bitmap_region(103, 102, 0, 0, 1, 1), 0);
+        assert_eq!(api.create_native_bitmap_region(104, 102, 0, 0, 1, 1), 0);
+        assert_eq!(api.create_native_bitmap_region(105, 101, 1, 0, 1, 1), 0);
+
+        api.recreate_native_bitmap(102, 1, 1, 2);
+        assert_eq!(api.graph_bitmap_image(103).unwrap().rgba, RED);
+        assert!(api.ensure_graph_image_materialized("runtime:bitmap:103"));
+        assert_eq!(api.graph_bitmap_image(103).unwrap().rgba, RED);
+        assert_eq!(api.graph_bitmap_image(102).unwrap().rgba, [0; 4]);
+
+        assert!(api.ensure_graph_image_materialized("runtime:bitmap:105"));
+        assert_eq!(api.graph_bitmap_image(105).unwrap().rgba, GREEN);
+        assert_eq!(api.graph_image_revisions[ATLAS], atlas_revision);
+
+        for bitmap in [101, 102] {
+            call_graph(&mut api, 0x90, 0x12, &mut vec![Value::Int(bitmap)]).unwrap();
+        }
+        assert!(api.ensure_graph_image_materialized("runtime:bitmap:104"));
+        assert_eq!(api.graph_bitmap_image(104).unwrap().rgba, RED);
+        for released in [ATLAS, "runtime:bitmap:102"] {
+            assert!(!api.graph_images.contains_key(released));
+            assert!(!api.lazy_graph_images.contains_key(released));
+        }
+        drop(api);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

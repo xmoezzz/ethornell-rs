@@ -170,14 +170,15 @@ impl RuntimeTraceApi {
             && !self.surface_text_states.contains_key(&source)
             && !self.surface_text_buffers.contains_key(&source)
         {
-            if let Some((src_key, src_lazy)) = self
+            if let Some((src_key, src_revision, src_lazy)) = self
                 .graph_resources
                 .get(&source)
                 .filter(|r| r.source_rect.is_none() && !self.graph_images.contains_key(&r.key))
                 .and_then(|r| {
+                    let revision = *self.graph_image_revisions.get(&r.key)?;
                     self.lazy_graph_images
                         .get(&r.key)
-                        .map(|lazy| (r.key.clone(), lazy.clone()))
+                        .map(|lazy| (r.key.clone(), revision, lazy.clone()))
                 })
             {
                 let key =
@@ -190,6 +191,7 @@ impl RuntimeTraceApi {
                     crate::LazyGraphImage::Crop {
                         source: Box::new(src_lazy),
                         source_key: src_key,
+                        source_revision: src_revision,
                         x,
                         y,
                         width,
