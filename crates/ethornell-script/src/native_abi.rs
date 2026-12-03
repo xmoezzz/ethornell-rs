@@ -94,10 +94,21 @@ fn legacy_window_text_reuses_font_style_and_spacing_contracts() {
     assert_eq!((cursor.argc, cursor.stack_outputs), (1, 3));
 }
 
+#[test]
+#[cfg(test)]
+fn scaled_sprite_uses_the_legacy_operand_count() {
+    let legacy = lookup_profile(NativeAbiProfile::LegacyWindowText, 0x90, 0x5a).unwrap();
+    let modern = lookup_profile(NativeAbiProfile::Tayutama, 0x90, 0x5a).unwrap();
+    assert_eq!((legacy.argc, legacy.stack_outputs), (13, 0));
+    assert_eq!((modern.argc, modern.stack_outputs), (10, 0));
+}
+
 pub fn lookup_profile(profile: NativeAbiProfile, group:u8, id:u16)->Option<NativeCallAbi> {
-    if matches!(profile, NativeAbiProfile::LegacyWindowText) && (group, id) == (0x90, 0x8b) {
+    if matches!(profile, NativeAbiProfile::LegacyWindowText) && group == 0x90
+        && matches!(id, 0x5a | 0x8b)
+    {
         return Some(NativeCallAbi {
-            argc: 2,
+            argc: if id == 0x5a { 13 } else { 2 },
             stack_outputs: 0,
             installs_procedure: false,
             raw_descriptor_bit8: false,
