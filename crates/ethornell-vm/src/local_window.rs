@@ -7,11 +7,13 @@ const CODE_BYTES: usize = super::CODE_WINDOW_SIZE as usize;
 const REGION_LIMITS: [usize; 2] = [REGION_BYTES, CODE_BYTES];
 const WINDOW_BYTES: usize = super::HEAP_OFFSET_BASE as usize;
 const MAX_REGION_SPANS: usize = 16;
+const NARROW_ABOVE: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct RegionSpans {
     ranges: [[usize; 2]; MAX_REGION_SPANS],
     len: usize,
+    needs_scan: bool,
 }
 
 impl RegionSpans {
@@ -20,6 +22,7 @@ impl RegionSpans {
         if end != 0 {
             spans.ranges[0] = [0, end];
             spans.len = 1;
+            spans.needs_scan = true;
         }
         spans
     }
@@ -54,8 +57,14 @@ impl RegionSpans {
             .iter()
             .any(|range| range[0] <= start && end <= range[1])
         {
+            // A broad write may clear whole pages even within an existing
+            // span. Small writes leave its bounds useful.
+            if end - start > NARROW_ABOVE {
+                self.needs_scan = true;
+            }
             return;
         }
+        self.needs_scan = true;
         let mut merged_start = start;
         let mut merged_end = end;
         let mut first = 0;
@@ -293,17 +302,21 @@ fn nonzero_spans(bytes: &[u8]) -> RegionSpans {
         spans.insert(begin, run_end, bytes.len());
     }
     if spans.len == 1 && spans.ranges[0][0] < PAGE {
-        RegionSpans::prefix(spans.end())
-    } else {
-        spans
+        spans = RegionSpans::prefix(spans.end());
     }
+    spans.needs_scan = false;
+    spans
 }
 
 /// Narrows marks over 256 KiB to the nonzero pages inside them. Bytes outside
 /// the marks are zero already, so the bytes outside the result are too.
-fn narrow_spans(region: &[u8], spans: RegionSpans) -> RegionSpans {
-    const NARROW_ABOVE: usize = 256 * 1024;
-    if spans.byte_len() <= NARROW_ABOVE {
+fn narrow_spans(region: &[u8], mut spans: RegionSpans) -> RegionSpans {
+    if !spans.needs_scan {
+        return spans;
+    }
+    spans.needs_scan = false;
+    let marked_bytes = spans.byte_len();
+    if marked_bytes <= NARROW_ABOVE {
         return spans;
     }
     let mut narrowed = RegionSpans::default();
@@ -312,7 +325,14 @@ fn narrow_spans(region: &[u8], spans: RegionSpans) -> RegionSpans {
             narrowed.insert(start + from, start + to, region.len());
         }
     }
-    narrowed
+    // Combining more than MAX_REGION_SPANS runs may fold them into a prefix
+    // covering unmarked gaps. Keep the original marks if that grows the copy.
+    if narrowed.byte_len() < marked_bytes {
+        narrowed.needs_scan = false;
+        narrowed
+    } else {
+        spans
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -446,8 +466,8 @@ impl LocalWindow {
         // and the parked spans become the live marks again when the thread
         // resumes, so every later switch of that thread would copy, clear and
         // restore the whole 12 MiB window. Large marks are narrowed to the
-        // pages in use, scanning only inside them; the scan costs far less
-        // than moving the same bytes out and back.
+        // pages in use, scanning only inside them. Scanned marks remain
+        // reusable when the thread resumes, even if they are still large.
         let outgoing = [
             narrow_spans(&live[..REGION_BYTES], outgoing[0]),
             narrow_spans(&live[REGION_BYTES..], outgoing[1]),
@@ -858,6 +878,56 @@ mod tests {
         assert_eq!(window.bytes.len(), 20);
         window.exchange_spanned(&mut live, &mut scratch, [RegionSpans::default(); 2]);
         assert_eq!(live, original);
+    }
+
+    #[test]
+    fn narrowing_keeps_the_original_marks_if_fragmentation_grows_the_snapshot() {
+        let mut live = vec![0u8; WINDOW_BYTES];
+        let mut marks = RegionSpans::default();
+        for start in [2 * 1024 * 1024, 3 * 1024 * 1024] {
+            marks.insert(start, start + 160 * 1024, REGION_BYTES);
+            for page in 0..9 {
+                live[start + page * 8192] = 1;
+            }
+        }
+        let original = live.clone();
+        let mut window = LocalWindow::default();
+        let mut scratch = Vec::new();
+        window.exchange_spanned(&mut live, &mut scratch, [marks, RegionSpans::default()]);
+        assert_eq!(window.spans()[0].as_slice(), marks.as_slice());
+        assert_eq!(window.bytes.len(), 320 * 1024);
+        assert!(!window.spans()[0].needs_scan);
+        window.exchange_spanned(&mut live, &mut scratch, [RegionSpans::default(); 2]);
+        assert_eq!(live, original);
+    }
+
+    #[test]
+    fn scanned_marks_are_reused_until_the_layout_changes_or_a_broad_write_occurs() {
+        let mut live = VmMemory::from_zeroed(vec![0; crate::HEAP_MEMORY_BASE]);
+        let start = crate::LOCAL_MEMORY_BASE as usize + REGION_BYTES;
+        let len = 768 * 1024;
+        live[start..start + len].fill(1);
+        let marks = live.local_spans()[1];
+        assert!(marks.needs_scan);
+        let scanned = narrow_spans(&live[start..], marks);
+        assert_eq!(scanned.as_slice(), marks.as_slice());
+        assert!(!scanned.needs_scan);
+        live.set_local_spans([RegionSpans::default(), scanned]);
+
+        live[start + 16] = 2;
+        assert!(!live.local_spans()[1].needs_scan);
+
+        live[start + len] = 3;
+        assert!(live.local_spans()[1].needs_scan);
+        let expanded = narrow_spans(&live[start..], live.local_spans()[1]);
+        assert!(!expanded.needs_scan);
+        live.set_local_spans([RegionSpans::default(), expanded]);
+
+        live[start..start + len].fill(0);
+        assert!(live.local_spans()[1].needs_scan);
+        let remaining = narrow_spans(&live[start..], live.local_spans()[1]);
+        assert_eq!(remaining.as_slice(), &[[len, len + 1]]);
+        assert!(!remaining.needs_scan);
     }
 
     /// Hands the live window between two threads like
