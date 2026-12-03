@@ -8,6 +8,30 @@ const GRAPH90_CLASS_SPRITE: i32 = 1;
 const GRAPH90_CLASS_FILTER: i32 = 2;
 const GRAPH90_CLASS_MAP: i32 = 3;
 
+fn legacy_scaled_sprite_axis(
+    source: f32,
+    anchor: f64,
+    scale: f64,
+    clamp_extent: bool,
+) -> Option<(i32, f32, f32, f32)> {
+    let source = f64::from(source);
+    if source < 1.0 || scale <= 0.0 {
+        return None;
+    }
+    let (origin, start, extent) = if clamp_extent && scale >= 1.0 {
+        let origin = anchor.floor();
+        (origin, anchor - origin / scale, source)
+    } else {
+        ((anchor * scale).ceil(), 0.0, (source * scale).round())
+    };
+    if extent < 2.0 {
+        return None;
+    }
+    let start = start.clamp(0.0, source - 1.0);
+    let visible_source = (extent / scale).min(source - start);
+    Some((origin as i32, start as f32, visible_source as f32, extent as f32))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BackfResourceSig {
     key: String,
@@ -184,6 +208,16 @@ impl RuntimeTraceApi {
         self.native_sprite_masks.remove(&object);
         self.native_mode6_rasters.remove(&object);
         self.native_projection_mips.remove(&object);
+        if let Some(properties) = self.graph_object_properties.get_mut(&object)
+            && properties.legacy_scaled_sprite.take().is_some()
+        {
+            properties.properties.remove(&0x80);
+            properties.properties.remove(&0x81);
+            if let Some(layer) = self.graph_layers.get_mut(&object) {
+                layer.scale_x = 1.0;
+                layer.scale_y = 1.0;
+            }
+        }
         if matches!(mode,5|6) {
             let p=self.graph_object_properties.entry(object).or_default();
             p.properties.retain(|key,_|!matches!(*key,0x40|0x41|0x42|0x43|0x80|0x81|0x82|0x83|0x8f));
@@ -317,6 +351,7 @@ impl RuntimeTraceApi {
         }
         for object in objects {
             let _ = self.graph90_refresh_backf_primary(object);
+            self.refresh_legacy_scaled_sprite(object);
             self.refresh_sprite_mask(object);
             self.sync_native_effector_parameters(object);
             if self.graph90_background_class(object)==Some(NativeBackgroundClass::BackMl){self.refresh_native_backml();}
@@ -1918,6 +1953,92 @@ impl RuntimeTraceApi {
             (args[2] as f32 - raster_y).round() as i32,
         );
         true
+    }
+
+    fn configure_legacy_scaled_sprite(&mut self, args: &[i32]) -> ethornell_vm::VmResult<()> {
+        let &[sprite, x, y, bitmap, origin_x, origin_y, scale_x, scale_y, sample, clamp, blend, alpha, priority] = args else {
+            unreachable!("legacy sprite dispatch supplies 13 inputs");
+        };
+        if priority as u32 >= 0x1000 {
+            return Err(ethornell_vm::VmError::Runtime(format!(
+                "無効なプライオリティ [ {priority} ] が指定されました"
+            )));
+        }
+        target_checks::effect_level(alpha)?;
+        target_checks::effect_mode(blend)?;
+        if !self.graph90_object_matches(sprite, GRAPH90_SPRITE_TAG, 256, GRAPH90_CLASS_SPRITE) {
+            return Err(ethornell_vm::VmError::Runtime(
+                "無効なスプライトハンドルが指定されました".into(),
+            ));
+        }
+        let Some(info) = self.query_bitmap_info(bitmap) else {
+            return Err(ethornell_vm::VmError::Runtime(format!(
+                "無効なビットマップ [ {bitmap} ] が指定されました"
+            )));
+        };
+        let width = (i64::from(info.width) * i64::from(scale_x) + 0x8000) >> 16;
+        let height = (i64::from(info.height) * i64::from(scale_y) + 0x8000) >> 16;
+        if width < 2 || height < 2 {
+            return Err(ethornell_vm::VmError::Runtime(format!(
+                "無効な伸縮倍率 [ {scale_x} , {scale_y} ] が指定されました"
+            )));
+        }
+
+        self.graph90_begin_sprite_configuration(sprite, 3);
+        self.graph90_set_common_state(sprite, Some((x, y)), Some(blend), Some(alpha), Some(priority));
+        let properties = self.graph_object_properties.entry(sprite).or_default();
+        properties.format_resource = Some(bitmap);
+        properties.properties.remove(&0x80);
+        properties.properties.remove(&0x81);
+        properties.legacy_scaled_sprite = Some(crate::graph::LegacyScaledSprite {
+            origin: (origin_x, origin_y),
+            raster_origin: (0, 0),
+            scale_16_16: (scale_x, scale_y),
+            linear_sampling: sample != 0,
+            clamp_extent: clamp != 0,
+        });
+        self.refresh_legacy_scaled_sprite(sprite);
+        self.graph90_record_call(sprite, 0x5a, args);
+        Ok(())
+    }
+
+    fn refresh_legacy_scaled_sprite(&mut self, sprite: i32) {
+        let Some(properties) = self.graph_object_properties.get(&sprite) else { return; };
+        let (Some(state), Some(bitmap)) = (properties.legacy_scaled_sprite, properties.format_resource) else {
+            return;
+        };
+        let Some((_, source)) = self.resource_image_region(bitmap) else { return; };
+        let position = (properties.native.position_x as f32, properties.native.position_y as f32);
+        let progress = (properties.native.fixed_parameter_16_16 >> 16) as f64 / 256.0;
+        let (dx, dy) = properties.properties.get(&0x80).copied().unwrap_or_default();
+        let (dsx, dsy) = properties.properties.get(&0x81).copied().unwrap_or_default();
+        let scale_x = (state.scale_16_16.0 as f64 + dsx as f64 * progress) / 65536.0;
+        let scale_y = (state.scale_16_16.1 as f64 + dsy as f64 * progress) / 65536.0;
+        let Some((origin_x, source_x, source_width, width)) = legacy_scaled_sprite_axis(
+            source.width, state.origin.0 as f64 + dx as f64 * progress, scale_x, state.clamp_extent,
+        ) else { return; };
+        let Some((origin_y, source_y, source_height, height)) = legacy_scaled_sprite_axis(
+            source.height, state.origin.1 as f64 + dy as f64 * progress, scale_y, state.clamp_extent,
+        ) else { return; };
+
+        if self.graph90_sync_sprite_primary_layer(sprite, bitmap, Some(position))
+            && let Some(layer) = self.graph_layers.get_mut(&sprite)
+        {
+            layer.x -= origin_x as f32;
+            layer.y -= origin_y as f32;
+            layer.src_x += source_x;
+            layer.src_y += source_y;
+            layer.width = source_width;
+            layer.height = source_height;
+            layer.scale_x = width / source_width;
+            layer.scale_y = height / source_height;
+            layer.rotation_degrees = 0.0;
+            if let Some(state) = self.graph_object_properties.get_mut(&sprite)
+                .and_then(|properties| properties.legacy_scaled_sprite.as_mut())
+            {
+                state.raster_origin = (origin_x, origin_y);
+            }
+        }
     }
 
     fn graph90_sync_mode3_primary_layer(&mut self, args: &[i32]) -> bool {
@@ -3796,6 +3917,12 @@ impl RuntimeTraceApi {
                     self.graph90_record_call(args[0], id, &args);
                 }
                 ethornell_vm::Value::None
+            }
+            (0x90, 0x5A) if stack.len() == 13 => {
+                let args = Self::graph90_source_args(stack, 13);
+                // The early dispatcher scales the primary bitmap instead of
+                // installing the later ten-operand mask.
+                return Some(self.configure_legacy_scaled_sprite(&args).map(|()| ethornell_vm::Value::None));
             }
             (0x90, 0x5A) => {
                 let args = Self::graph90_source_args(stack, 10);

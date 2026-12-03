@@ -4951,6 +4951,9 @@ impl RuntimeTraceApi {
             self.graph_object_properties
                 .get(&object)
                 .and_then(|properties| {
+                    if let Some(sprite) = properties.legacy_scaled_sprite {
+                        return Some((sprite.raster_origin.0 as f32, sprite.raster_origin.1 as f32));
+                    }
                     let mode = properties
                         .named_properties
                         .get("target-object-mode")
@@ -6187,6 +6190,8 @@ impl RuntimeTraceApi {
         if let Some(mode) = self.graph90_sprite_mode(target) {
             // CDspObjSprite::SetProperty (sub_4285A0); [77] is the mode.
             let transformed = matches!(mode, 2 | 5 | 6);
+            let legacy_scaled = self.graph_object_properties.get(&target)
+                .is_some_and(|properties| properties.legacy_scaled_sprite.is_some());
             let store = |api: &mut Self, value: i32, extra: i32| {
                 api.graph_object_properties
                     .entry(target)
@@ -6198,7 +6203,7 @@ impl RuntimeTraceApi {
                 // 0x40: sub_428020 stores the base offset pair (<<16) for
                 // modes 2/5/6; 0x80/0x82 coefficient pairs likewise.
                 0x40 | 0x80 | 0x82 => {
-                    if transformed {
+                    if transformed || (property == 0x80 && legacy_scaled) {
                         store(self, value, extra);
                     }
                     true
@@ -6233,7 +6238,7 @@ impl RuntimeTraceApi {
                 }
                 // 0x81: modes 2/5 -> [173]/[179], mode 6 -> [176]/[179].
                 0x81 => {
-                    if transformed {
+                    if transformed || legacy_scaled {
                         store(self, value, extra);
                     }
                     true
@@ -9379,6 +9384,9 @@ impl RuntimeTraceApi {
                 destination_quad,
                 linear_sampling: mode5_render_state
                     .map(|state| state.linear_sampling)
+                    .or_else(|| node_properties.or(owner_properties)
+                        .and_then(|properties| properties.legacy_scaled_sprite)
+                        .map(|sprite| sprite.linear_sampling))
                     .unwrap_or(true),
                 clip: draw_clip,
                 z,
@@ -15591,6 +15599,37 @@ mod input_tests {
                 key
             ]
         );
+    }
+
+    #[test]
+    fn legacy_scaled_sprite_keeps_its_anchor_when_the_fixed_parameter_changes() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let bitmap = 7;
+        api.store_runtime_bitmap(bitmap, DecodedImage {
+            width: 20,
+            height: 20,
+            rgba: vec![255; 20 * 20 * 4],
+        }, 2);
+        let Value::Int(sprite) = call_graph(&mut api, 0x90, 0x50, &mut Vec::new()).unwrap() else {
+            panic!("sprite allocation did not return a handle");
+        };
+        let mut configure = [sprite, 40, 50, bitmap, 2, 4, 65536, 65536, 1, 0, 1, 0, 10]
+            .into_iter().map(Value::Int).collect();
+        call_graph(&mut api, 0x90, 0x5a, &mut configure).unwrap();
+        assert_eq!((api.graph_layers[&sprite].x, api.graph_layers[&sprite].y), (38.0, 46.0));
+
+        let mut origin_delta = [sprite, 0x80, 4, 0].into_iter().map(Value::Int).collect();
+        let mut scale_delta = [sprite, 0x81, 65536, 0].into_iter().map(Value::Int).collect();
+        call_graph(&mut api, 0x90, 0x38, &mut origin_delta).unwrap();
+        call_graph(&mut api, 0x90, 0x38, &mut scale_delta).unwrap();
+        api.graph90_set_fixed_parameter_raw_recursive(sprite, 128 << 16);
+        assert_eq!((api.graph_layers[&sprite].x, api.graph_layers[&sprite].y), (34.0, 46.0));
+        assert_eq!(api.graph_layers[&sprite].scale_x, 1.5);
+
+        api.graph90_set_position_recursive(sprite, 60, 70);
+        assert_eq!((api.graph_layers[&sprite].x, api.graph_layers[&sprite].y), (54.0, 66.0));
     }
 
     #[test]
@@ -30712,6 +30751,18 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
 
     fn graph_window_exists(&self, window: i32) -> bool {
         Self::is_window_surface_handle(window) && self.graph_surfaces.contains_key(&window)
+    }
+
+    fn set_window_text_overlay_mask(&mut self, window: i32, enabled: bool) -> bool {
+        if !Self::is_window_surface_handle(window) {
+            return false;
+        }
+        let Some(surface) = self.graph_surfaces.get_mut(&window) else {
+            return false;
+        };
+        surface.mask_text_under_overlays = enabled;
+        self.graph_redraw_requested = Some(false);
+        true
     }
 
     fn graph_input_object_exists(&self, object: i32) -> bool {
