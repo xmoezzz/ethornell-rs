@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 mod localized;
+mod lzari;
 pub use localized::ArchiveLanguage;
 
 pub const MAGIC_PACK_FILE: &[u8] = b"PackFile";
@@ -1472,10 +1473,15 @@ pub fn read_entry_raw_with_limits(
     read_entry_from_file(&mut fs::File::open(path)?, entry, &limits, false)
 }
 
+fn dsc_uses_lzari(header: &[u8]) -> bool {
+    header.get(0x1c..0x20) == Some(&[0xff; 4])
+}
+
 fn check_decoded_size(header: &[u8], packed_size: u64, limits: &ResourceBudget) -> Result<usize> {
     let is_dsc = header.starts_with(MAGIC_DSC_FORMAT);
     let decoded_size = if is_dsc {
-        if packed_size < 0x220 || header.len() < 0x18 {
+        let minimum = if dsc_uses_lzari(header) { 0x20 } else { 0x220 };
+        if packed_size < minimum || header.len() < 0x18 {
             return Err(EthornellError::Parse("truncated DSC header".into()));
         }
         u64::from(u32::from_le_bytes(header[0x14..0x18].try_into().unwrap()))
@@ -1855,18 +1861,21 @@ pub fn dsc_decode(data: &[u8]) -> Result<Vec<u8>> {
 
 pub fn dsc_decode_with_limits(data: &[u8], limits: ResourceBudget) -> Result<Vec<u8>> {
     checked_buffer_size(data.len() as u64, limits.max_packed_bytes, "packed bytes")?;
-    if data.len() < 0x220 || !data.starts_with(MAGIC_DSC_FORMAT) {
+    if !data.starts_with(MAGIC_DSC_FORMAT) {
         return Err(EthornellError::UnsupportedFormat(
             "missing DSC FORMAT 1.00 header".into(),
         ));
     }
-    let mut key = u32::from_le_bytes([data[0x10], data[0x11], data[0x12], data[0x13]]);
-    let magic = (u16::from_le_bytes([data[0], data[1]]) as u32) << 16;
     let output_size = check_decoded_size(data, data.len() as u64, &limits)?;
-    let dec_count = u32::from_le_bytes([data[0x18], data[0x19], data[0x1a], data[0x1b]]) as usize;
     if output_size == 0 {
         return Ok(Vec::new());
     }
+    if dsc_uses_lzari(data) {
+        return lzari::decode(&data[0x20..], zeroed_buffer(output_size)?);
+    }
+    let mut key = u32::from_le_bytes([data[0x10], data[0x11], data[0x12], data[0x13]]);
+    let magic = (u16::from_le_bytes([data[0], data[1]]) as u32) << 16;
+    let dec_count = u32::from_le_bytes([data[0x18], data[0x19], data[0x1a], data[0x1b]]) as usize;
     let mut codes = Vec::new();
     for i in 0..512usize {
         let depth = data[0x20 + i].wrapping_sub(update_key(&mut key, magic));
