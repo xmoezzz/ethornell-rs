@@ -209,6 +209,7 @@ pub struct Renderer<'w> {
     virtual_width: f32,
     virtual_height: f32,
     surface_suspended: bool,
+    presentation_pending: bool,
     gpu_fault: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
@@ -440,6 +441,7 @@ impl<'w> Renderer<'w> {
             virtual_width: 1280.0,
             virtual_height: 720.0,
             surface_suspended: false,
+            presentation_pending: true,
             gpu_fault,
         };
         renderer.check_gpu()?;
@@ -546,7 +548,10 @@ impl<'w> Renderer<'w> {
     }
 
     pub fn set_presentation_scale(&mut self, scale: PresentationScale) {
-        self.presentation_scale = scale;
+        if self.presentation_scale != scale {
+            self.presentation_scale = scale;
+            self.invalidate_presentation();
+        }
     }
 
     /// Game-to-surface scale (x, y) and offset (x, y).
@@ -561,8 +566,12 @@ impl<'w> Renderer<'w> {
     }
 
     pub fn set_virtual_size(&mut self, width: f32, height: f32) {
-        self.virtual_width = width.max(1.0);
-        self.virtual_height = height.max(1.0);
+        let (width, height) = (width.max(1.0), height.max(1.0));
+        if (self.virtual_width, self.virtual_height) != (width, height) {
+            self.virtual_width = width;
+            self.virtual_height = height;
+            self.invalidate_presentation();
+        }
     }
 
     pub fn surface_size(&self) -> (u32, u32) {
@@ -683,6 +692,8 @@ impl<'w> Renderer<'w> {
             let record = self.create_texture_record(image, known_opaque);
             self.textures.insert(handle.id, record);
         }
+        // A video sample or bitmap write can update pixels under the same ID.
+        self.invalidate_presentation();
         Ok(TextureHandle {
             id: handle.id,
             width: image.width,
@@ -691,7 +702,9 @@ impl<'w> Renderer<'w> {
     }
 
     pub fn remove_texture(&mut self, texture: TextureId) {
-        self.textures.remove(&texture);
+        if self.textures.remove(&texture).is_some() {
+            self.invalidate_presentation();
+        }
         self.text_cache.retain(|_, handle| handle.id != texture);
     }
 
@@ -802,6 +815,15 @@ impl<'w> Renderer<'w> {
         );
     }
 
+    /// Request a new frame after the window system invalidates its contents.
+    pub fn invalidate_presentation(&mut self) {
+        self.presentation_pending = true;
+    }
+
+    pub fn needs_present(&self) -> bool {
+        self.presentation_pending && !self.surface_suspended
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         if let Err(err) = self.try_resize(width, height) {
             tracing::warn!(%err, "renderer resize rejected");
@@ -819,10 +841,15 @@ impl<'w> Renderer<'w> {
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
         self.surface_suspended = false;
+        self.invalidate_presentation();
         Ok(())
     }
 
     pub fn submit(&mut self, commands: &[RenderCommand]) {
+        if self.commands == commands {
+            return;
+        }
+        self.invalidate_presentation();
         self.commands.clear();
         for command in commands {
             if let RenderCommand::Clear { color } = command {
@@ -842,6 +869,8 @@ impl<'w> Renderer<'w> {
         if self.surface_suspended {
             return Ok(());
         }
+        // Keep pending work across surface loss and temporary unavailability.
+        self.invalidate_presentation();
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
@@ -1150,6 +1179,8 @@ impl<'w> Renderer<'w> {
         }
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(frame);
+        self.presentation_pending = false;
+        tracing::trace!("presented window frame");
         Ok(())
     }
 
