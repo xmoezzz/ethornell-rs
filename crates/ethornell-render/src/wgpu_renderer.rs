@@ -80,6 +80,28 @@ fn surface_configuration(
     })
 }
 
+fn configure_surface(
+    surface: &wgpu::Surface<'_>,
+    device: &wgpu::Device,
+    config: &wgpu::SurfaceConfiguration,
+) {
+    surface.configure(device, config);
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
+
+        // Tag the encoded SDR output for ColorSync without changing the
+        // attachment's format or the game's gamma-space blend math.
+        // SAFETY: the HAL guard keeps the live surface borrowed while its
+        // layer is locked. Changing the color space does not replace the layer.
+        if let Some(surface) = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() }
+            && let Some(space) = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
+        {
+            surface.render_layer().lock().setColorspace(Some(&space));
+        }
+    }
+}
+
 struct TextureRecord {
     texture: wgpu::Texture,
     linear_bind_group: wgpu::BindGroup,
@@ -288,7 +310,7 @@ impl<'w> Renderer<'w> {
             device.limits().max_texture_dimension_2d,
         )?;
         let format = config.format;
-        surface.configure(&device, &config);
+        configure_surface(&surface, &device, &config);
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ethornell-texture-layout"),
@@ -817,7 +839,7 @@ impl<'w> Renderer<'w> {
         validate_surface_size(width, height, self.device.limits().max_texture_dimension_2d)?;
         self.config.width = width;
         self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
+        configure_surface(&self.surface, &self.device, &self.config);
         self.surface_suspended = false;
         Ok(())
     }
@@ -846,7 +868,7 @@ impl<'w> Renderer<'w> {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                self.surface.configure(&self.device, &self.config);
+                configure_surface(&self.surface, &self.device, &self.config);
                 return Ok(());
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
