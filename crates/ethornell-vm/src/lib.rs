@@ -2725,6 +2725,12 @@ fn target_strreplace(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> (Vec
 /// Id of the script thread `sub_48C990` creates (see `Vm::new`).
 pub(crate) const MAIN_THREAD_ID: i32 = 1;
 
+pub(crate) fn decode_utf8_bom(bytes: &[u8]) -> Option<&str> {
+    bytes
+        .strip_prefix(b"\xef\xbb\xbf")
+        .and_then(|tail| std::str::from_utf8(tail).ok())
+}
+
 impl Vm {
     pub fn new() -> Self {
         Self::with_buffers(
@@ -8697,6 +8703,9 @@ impl Vm {
         encoding: &'static encoding_rs::Encoding,
     ) -> VmResult<String> {
         let bytes = self.read_c_string_bytes(ptr)?;
+        if let Some(text) = decode_utf8_bom(&bytes) {
+            return Ok(text.to_owned());
+        }
         if let Some(encoding) = self.guest_string_encoding(ptr) {
             return Ok(encoding.decode_without_bom_handling(&bytes).0.into_owned());
         }
@@ -8848,6 +8857,9 @@ impl Vm {
     }
 
     fn decode_native_string_lossy(&self, bytes: &[u8]) -> String {
+        if let Some(text) = decode_utf8_bom(bytes) {
+            return text.to_owned();
+        }
         if self.native_utf8_enabled() {
             String::from_utf8_lossy(bytes).into_owned()
         } else {
@@ -21228,6 +21240,60 @@ mod tests {
                 .expect("system81 state poisoned")
                 .message_auxiliary_input_mask,
             0x4000
+        );
+    }
+
+    #[test]
+    fn utf8_bom_strings_decode_cleanly_alongside_tagged_legacy_strings() {
+        use encoding_rs::{GBK, SHIFT_JIS};
+
+        let mut vm = Vm::new();
+        let bom_ptr = 0x1000u32;
+        let sjis_ptr = 0x1100u32;
+        let gbk_ptr = 0x1200u32;
+        let invalid_ptr = 0x1300u32;
+
+        let mut bom_bytes = b"\xef\xbb\xbf".to_vec();
+        bom_bytes.extend_from_slice("繁體中文・テスト".as_bytes());
+        vm.write_raw_c_string_bytes(bom_ptr, &bom_bytes).unwrap();
+        vm.remember_guest_string(bom_ptr, bom_bytes.len() + 1, SHIFT_JIS);
+        assert_eq!(
+            vm.read_c_string_with_encoding(bom_ptr, SHIFT_JIS).unwrap(),
+            "繁體中文・テスト"
+        );
+
+        let sjis_bytes = SHIFT_JIS.encode("日本語テスト").0;
+        vm.write_raw_c_string_bytes(sjis_ptr, &sjis_bytes).unwrap();
+        vm.remember_guest_string(sjis_ptr, sjis_bytes.len() + 1, SHIFT_JIS);
+        assert_eq!(
+            vm.read_c_string_with_encoding(sjis_ptr, GBK).unwrap(),
+            "日本語テスト"
+        );
+
+        let gbk_bytes = GBK.encode("简体中文测试").0;
+        vm.write_raw_c_string_bytes(gbk_ptr, &gbk_bytes).unwrap();
+        vm.remember_guest_string(gbk_ptr, gbk_bytes.len() + 1, GBK);
+        assert_eq!(
+            vm.read_c_string_with_encoding(gbk_ptr, SHIFT_JIS).unwrap(),
+            "简体中文测试"
+        );
+
+        let invalid = b"\xef\xbb\xbf\xff\xfe";
+        vm.write_raw_c_string_bytes(invalid_ptr, invalid).unwrap();
+        assert_eq!(
+            vm.read_c_string_with_encoding(invalid_ptr, SHIFT_JIS)
+                .unwrap(),
+            SHIFT_JIS
+                .decode_without_bom_handling(&super::engine_shift_jis_bytes(invalid))
+                .0
+        );
+
+        let mut lossy_bom = b"\xef\xbb\xbf".to_vec();
+        lossy_bom.extend_from_slice("混在UTF-8".as_bytes());
+        assert_eq!(vm.decode_native_string_lossy(&lossy_bom), "混在UTF-8");
+        assert_eq!(
+            vm.decode_native_string_lossy(&SHIFT_JIS.encode("日本語").0),
+            "日本語"
         );
     }
 }

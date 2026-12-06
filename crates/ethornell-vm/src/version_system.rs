@@ -35,6 +35,9 @@ impl GuestStringBytes {
     }
 
     pub(super) fn decode(&self, limit: usize, system: &'static Encoding) -> String {
+        if let Some(text) = decode_utf8_bom(&self.bytes) {
+            return text.to_owned();
+        }
         self.character_encoding(Some(limit), system)
             .encoding()
             .decode_without_bom_handling(&self.bytes)
@@ -737,6 +740,35 @@ mod tests {
             ),
             Value::Int(0)
         );
+    }
+
+    #[test]
+    fn guest_string_bytes_decodes_utf8_bom_and_preserves_legacy_encodings() {
+        let mut bom_bytes = b"\xef\xbb\xbf".to_vec();
+        bom_bytes.extend_from_slice("世界・測試".as_bytes());
+        let bom_tagged_sjis = GuestStringBytes {
+            bytes: bom_bytes,
+            encoding: Some(SHIFT_JIS),
+        };
+        assert_eq!(bom_tagged_sjis.decode(16, SHIFT_JIS), "世界・測試");
+
+        let plain_sjis = GuestStringBytes {
+            bytes: SHIFT_JIS.encode("日本語").0.into_owned(),
+            encoding: Some(SHIFT_JIS),
+        };
+        assert_eq!(plain_sjis.decode(16, UTF_8), "日本語");
+
+        let plain_gbk = GuestStringBytes {
+            bytes: GBK.encode("简体中文").0.into_owned(),
+            encoding: Some(GBK),
+        };
+        assert_eq!(plain_gbk.decode(16, SHIFT_JIS), "简体中文");
+
+        let plain_utf8 = GuestStringBytes {
+            bytes: "UTF-8文字列".as_bytes().to_vec(),
+            encoding: Some(UTF_8),
+        };
+        assert_eq!(plain_utf8.decode(16, SHIFT_JIS), "UTF-8文字列");
     }
 }
 

@@ -642,8 +642,16 @@ fn read_int_args(
 fn read_string_z(buf: &[u8], offset: usize, encoding: &'static Encoding) -> Option<(String, usize)> {
     let rest = buf.get(offset..)?;
     let len = rest.iter().position(|byte| *byte == 0)?;
-    let (text, _) = encoding.decode_without_bom_handling(&rest[..len]);
-    Some((text.into_owned(), offset + len + 1))
+    let slice = &rest[..len];
+    let text = if let Some(utf8) = slice
+        .strip_prefix(b"\xef\xbb\xbf")
+        .and_then(|tail| std::str::from_utf8(tail).ok())
+    {
+        utf8.to_owned()
+    } else {
+        encoding.decode_without_bom_handling(slice).0.into_owned()
+    };
+    Some((text, offset + len + 1))
 }
 
 fn value_address(value: &BcsValue) -> Option<i32> {
@@ -796,5 +804,58 @@ mod tests {
         assert_eq!(program.symbols.len(), 1);
         assert_eq!(program.symbols[0].name, "__trial_entry");
         assert_eq!(program.symbols[0].addr, 0x28);
+    }
+
+    #[test]
+    fn read_string_z_handles_utf8_bom_alongside_legacy_encodings() {
+        let mut buf = Vec::new();
+        let bom_text = "繁體中文・テスト";
+        let bom_start = buf.len();
+        buf.extend_from_slice(b"\xef\xbb\xbf");
+        buf.extend_from_slice(bom_text.as_bytes());
+        buf.push(0);
+
+        let sjis_text = "日本語テスト";
+        let sjis_start = buf.len();
+        buf.extend_from_slice(&encoding_rs::SHIFT_JIS.encode(sjis_text).0);
+        buf.push(0);
+
+        let gbk_text = "简体中文测试";
+        let gbk_start = buf.len();
+        buf.extend_from_slice(&encoding_rs::GBK.encode(gbk_text).0);
+        buf.push(0);
+
+        let invalid_bom_start = buf.len();
+        buf.extend_from_slice(b"\xef\xbb\xbf\xff\xfe\0");
+
+        let (decoded_bom, next_after_bom) =
+            read_string_z(&buf, bom_start, encoding_rs::SHIFT_JIS).expect("BOM under SJIS");
+        assert_eq!(decoded_bom, bom_text);
+        assert_eq!(next_after_bom, sjis_start);
+
+        let (decoded_bom_gbk, _) =
+            read_string_z(&buf, bom_start, encoding_rs::GBK).expect("BOM under GBK");
+        assert_eq!(decoded_bom_gbk, bom_text);
+
+        let (decoded_sjis, next_after_sjis) =
+            read_string_z(&buf, sjis_start, encoding_rs::SHIFT_JIS).expect("plain SJIS");
+        assert_eq!(decoded_sjis, sjis_text);
+        assert_eq!(next_after_sjis, gbk_start);
+
+        let (decoded_gbk, next_after_gbk) =
+            read_string_z(&buf, gbk_start, encoding_rs::GBK).expect("plain GBK");
+        assert_eq!(decoded_gbk, gbk_text);
+        assert_eq!(next_after_gbk, invalid_bom_start);
+
+        let (decoded_invalid, next_after_invalid) =
+            read_string_z(&buf, invalid_bom_start, encoding_rs::SHIFT_JIS)
+                .expect("invalid UTF-8 after BOM falls back");
+        assert_eq!(
+            decoded_invalid,
+            encoding_rs::SHIFT_JIS
+                .decode_without_bom_handling(b"\xef\xbb\xbf\xff\xfe")
+                .0
+        );
+        assert_eq!(next_after_invalid, buf.len());
     }
 }
