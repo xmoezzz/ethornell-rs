@@ -110,7 +110,7 @@ pub struct TextGlow {
     pub concentration: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RenderCommand {
     Clear {
         color: [f32; 4],

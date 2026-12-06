@@ -9,9 +9,11 @@ workspace = true
 [features]
 nfs = ["dep:game-network", "game-network/nfs"]
 smb = ["dep:game-network", "game-network/smb"]
-default = ["desktop-window"]
+default = ["desktop-window", "wgpu-backend"]
 desktop-window = ["winit", "ethornell-render/desktop-window"]
-host-driven = []
+wgpu-backend = ["ethornell-render/wgpu-backend"]
+native-metal = ["ethornell-render/native-metal"]
+host-driven = ["ethornell-render/wgpu-backend"]
 console = ["host-driven", "ethornell-render/native-gpu"]
 
 [dependencies]

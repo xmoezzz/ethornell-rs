@@ -12,9 +12,23 @@ pub use shared::{
     load_text_font,
 };
 pub type TextureId = u64;
-#[cfg(not(any(feature = "native-gpu", target_os = "vita", target_os = "horizon")))]
+#[cfg(all(target_os = "macos", feature = "native-metal", not(feature = "native-gpu")))]
+mod metal_renderer;
+#[cfg(all(target_os = "macos", feature = "native-metal", not(feature = "native-gpu")))]
+pub use metal_renderer::{Renderer, ScreenFilter};
+#[cfg(not(any(
+    feature = "native-gpu",
+    target_os = "vita",
+    target_os = "horizon",
+    all(target_os = "macos", feature = "native-metal"),
+)))]
 mod wgpu_renderer;
-#[cfg(not(any(feature = "native-gpu", target_os = "vita", target_os = "horizon")))]
+#[cfg(not(any(
+    feature = "native-gpu",
+    target_os = "vita",
+    target_os = "horizon",
+    all(target_os = "macos", feature = "native-metal"),
+)))]
 pub use wgpu_renderer::Renderer;
 #[cfg(any(feature = "native-gpu", target_os = "vita", target_os = "horizon"))]
 mod native_gpu;

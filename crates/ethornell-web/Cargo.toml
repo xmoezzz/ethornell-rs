@@ -16,7 +16,7 @@ ethornell-app = { path = "../ethornell-app", default-features = false, features 
 ethornell-archive = { path = "../ethornell-archive" }
 ethornell-audio = { path = "../ethornell-audio" }
 ethornell-core = { path = "../ethornell-core" }
-ethornell-render = { path = "../ethornell-render", default-features = false }
+ethornell-render = { path = "../ethornell-render", default-features = false, features = ["wgpu-backend"] }
 ab_glyph.workspace = true
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]

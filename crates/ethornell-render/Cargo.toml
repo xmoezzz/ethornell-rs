@@ -7,9 +7,20 @@ edition.workspace = true
 workspace = true
 
 [features]
-default = ["desktop-window"]
+default = ["desktop-window", "wgpu-backend"]
 desktop-window = ["dep:winit"]
+wgpu-backend = ["dep:wgpu"]
 native-gpu = []
+native-metal = [
+    "dep:block2",
+    "dep:objc2",
+    "dep:objc2-app-kit",
+    "dep:objc2-core-foundation",
+    "dep:objc2-core-graphics",
+    "dep:objc2-foundation",
+    "dep:objc2-metal",
+    "dep:objc2-quartz-core",
+]
 
 [dependencies]
 ethornell-core = { path = "../ethornell-core" }
@@ -19,15 +30,44 @@ ethornell-image = { path = "../ethornell-image" }
 ab_glyph.workspace = true
 ttf-parser.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "0.6", optional = true }
+objc2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3.2", optional = true, default-features = false, features = ["NSString", "NSError", "NSGeometry", "NSObjCRuntime"] }
+objc2-core-foundation = { version = "0.3.2", optional = true, default-features = false, features = ["CFCGTypes"] }
+objc2-core-graphics = { version = "0.3.2", optional = true, default-features = false, features = ["CGColor", "CGColorSpace"] }
+objc2-app-kit = { version = "0.3.2", optional = true, default-features = false, features = ["NSView", "NSWindow", "NSResponder", "objc2-quartz-core"] }
+objc2-quartz-core = { version = "0.3.2", optional = true, default-features = false, features = ["CALayer", "CAMetalLayer", "CATransaction", "objc2-metal", "objc2-core-graphics", "objc2-core-foundation"] }
+objc2-metal = { version = "0.3.2", optional = true, default-features = false, features = [
+    "block2",
+    "MTLBlitCommandEncoder",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLDevice",
+    "MTLDrawable",
+    "MTLLibrary",
+    "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLRenderPipeline",
+    "MTLResource",
+    "MTLSampler",
+    "MTLTexture",
+    "MTLTypes",
+] }
+
 [target.'cfg(target_os = "ios")'.dependencies]
 core-foundation = "0.10"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wgpu = { workspace = true, features = ["webgl"] }
+wgpu = { workspace = true, optional = true, features = ["webgl"] }
 web-sys = { version = "0.3", features = ["OffscreenCanvas"] }
 
 [target.'cfg(not(any(target_arch = "wasm32",target_os="vita",target_os="horizon")))'.dependencies.wgpu]
 workspace = true
+optional = true
 features = ["dx12", "metal", "vulkan", "gles", "webgpu"]
 
 [target.'cfg(not(any(target_os="vita",target_os="horizon")))'.dependencies]
