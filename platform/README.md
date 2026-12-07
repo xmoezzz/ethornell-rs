@@ -48,10 +48,8 @@ coordinates. The setting applies when starting a game.
   the setting across launches.
 - Web: use **HiDPI text** under **Options**. The browser stores it for the
   launcher site.
-- Switch and PS Vita: set `hidpi_text = true` in the launcher's
-  `launcher.toml`, beside its `saves` folder. The paths are
-  `sdmc:/switch/ethornell/launcher.toml` and
-  `ux0:data/ethornell/launcher.toml`, respectively.
+
+Switch and PS Vita always rasterize text at game resolution.
 
 ## Mobile
 

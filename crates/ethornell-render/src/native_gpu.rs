@@ -356,6 +356,7 @@ impl Renderer<'_> {
     }
     /// Present the submitted frame. With `hidpi_text`, rasterize text at the
     /// viewport scale (up to 2×) while drawing it in game coordinates.
+    /// Switch and PS Vita always rasterize text at game resolution.
     pub fn render(&mut self, hidpi_text: bool) -> Result<()> {
         let mut commands = self.commands.clone();
         if let Some(notice) = self.notice.clone() {
@@ -466,6 +467,7 @@ impl Renderer<'_> {
         // previous scene and must never invalidate current in-flight commands.
         let mut draws = Vec::new();
         let (scale_x, scale_y, _, _) = self.viewport();
+        let hidpi_text = hidpi_text && !cfg!(any(target_os = "horizon", target_os = "vita"));
         let raster_scale = text_raster_scale(hidpi_text, scale_x, scale_y);
         for c in commands {
             let c = if let RenderCommand::DrawText {
@@ -687,7 +689,7 @@ mod tests {
     }
 
     #[test]
-    fn native_text_rasterization_can_be_toggled() {
+    fn native_text_rasterization_respects_platform_support() {
         let font = FontProvider::load_system_cjk_font().unwrap();
         let mut renderer = Renderer::new_native(
             1280,
@@ -717,16 +719,17 @@ mod tests {
             z: 0,
         }]);
 
-        for (hidpi_text, expected_size, expected_pitch) in [
-            (false, 24.0_f32, 32.0_f32),
-            (true, 48.0, 64.0),
-            (false, 24.0, 32.0),
-        ] {
+        let enabled_scale = if cfg!(any(target_os = "horizon", target_os = "vita")) {
+            1.0_f32
+        } else {
+            2.0
+        };
+        for (hidpi_text, expected_scale) in [(false, 1.0), (true, enabled_scale), (false, 1.0)] {
             renderer.render(hidpi_text).unwrap();
             assert_eq!(renderer.text_cache.len(), 1);
             let key = renderer.text_cache.keys().next().unwrap();
-            assert_eq!(key.size, expected_size.to_bits());
-            assert_eq!(key.line_height, Some(expected_pitch.to_bits()));
+            assert_eq!(key.size, (24.0 * expected_scale).to_bits());
+            assert_eq!(key.line_height, Some((32.0 * expected_scale).to_bits()));
         }
     }
 
