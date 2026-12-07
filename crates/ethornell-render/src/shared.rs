@@ -130,7 +130,7 @@ pub(crate) fn text_raster_scale(hidpi_text: bool, scale_x: f32, scale_y: f32) ->
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RenderCommand {
     Clear {
         color: [f32; 4],

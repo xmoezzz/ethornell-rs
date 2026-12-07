@@ -21,6 +21,8 @@ struct Graphics {
     fitted_game_size: Option<(i32, i32)>,
     /// Last time monitor geometry/refresh rate was polled from the OS.
     last_monitor_sync: Option<Instant>,
+    scheduled_redraw: bool,
+    occluded: bool,
 }
 
 struct WindowApp {
@@ -148,6 +150,8 @@ impl ApplicationHandler for WindowApp {
             presenter,
             fitted_game_size,
             last_monitor_sync,
+            scheduled_redraw,
+            occluded,
         }) = graphics.as_mut()
         else {
             return;
@@ -162,6 +166,12 @@ impl ApplicationHandler for WindowApp {
                     .is_none_or(|runtime| runtime.api.handle_host_window_close("window"));
                 if allow_native_close {
                     target.exit();
+                }
+            }
+            WindowEvent::Occluded(hidden) if cfg!(target_os = "macos") => {
+                *occluded = hidden;
+                if !hidden {
+                    renderer.invalidate_presentation();
                 }
             }
             WindowEvent::SurfaceResized(size) => {
@@ -448,6 +458,9 @@ impl ApplicationHandler for WindowApp {
                 }
             }
             WindowEvent::RedrawRequested => {
+                if !std::mem::take(scheduled_redraw) {
+                    renderer.invalidate_presentation();
+                }
                 *frame_index = frame_index.saturating_add(1);
                 // Advance the pause-adjusted engine clock by the real elapsed
                 // milliseconds, but execute exactly one cooperative scheduler
@@ -765,25 +778,37 @@ impl ApplicationHandler for WindowApp {
                 }
                 if let Some(runtime) = runtime.as_mut() {
                     runtime.api.performance_profile.end(changed);
-                }
-                window.pre_present_notify();
-                match renderer.render(self.hidpi_text) {
-                    Ok(()) => {
-                        if let Some(runtime) = runtime.as_mut() {
-                            runtime.api.presentation_state = runtime
-                .api
-                .clock_base_ms
-                .wrapping_add(runtime.api.engine_time_ms as u32) as i32;
-                        }
-                    }
-                    Err(err) => {
-                        tracing::error!(%err, "render failed");
-                        if let Ok(mut slot) = failure.lock() {
-                            *slot = Some(err.to_string());
-                        }
-                        target.exit();
+                    #[cfg(target_os = "macos")]
+                    if std::mem::take(&mut runtime.api.presentation_requested) {
+                        renderer.invalidate_presentation();
                     }
                 }
+                if !cfg!(target_os = "macos") || (!*occluded && renderer.needs_present()) {
+                    window.pre_present_notify();
+                    match renderer.render_frame(self.hidpi_text) {
+                        Ok(presented) => {
+                            if (presented || !cfg!(target_os = "macos"))
+                                && let Some(runtime) = runtime.as_mut()
+                            {
+                                runtime.api.presentation_state = runtime
+                                    .api
+                                    .clock_base_ms
+                                    .wrapping_add(runtime.api.engine_time_ms as u32)
+                                    as i32;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::error!(%err, "render failed");
+                            if let Ok(mut slot) = failure.lock() {
+                                *slot = Some(err.to_string());
+                            }
+                            target.exit();
+                            return;
+                        }
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                renderer.flush_texture_uploads();
             }
             _ => {}
         }
@@ -791,9 +816,12 @@ impl ApplicationHandler for WindowApp {
 
     fn about_to_wait(&mut self, target: &dyn ActiveEventLoop) {
         let now = Instant::now();
-        if let Some(graphics) = self.graphics.as_ref() {
+        if let Some(graphics) = self.graphics.as_mut() {
             if now >= self.next_frame {
-                graphics.window.request_redraw();
+                if !graphics.scheduled_redraw {
+                    graphics.scheduled_redraw = true;
+                    graphics.window.request_redraw();
+                }
                 // Keep the native 16 ms phase instead of accumulating render-time drift.
                 while self.next_frame <= now {
                     self.next_frame += Duration::from_millis(NATIVE_TICK_MS);
@@ -842,6 +870,8 @@ impl WindowApp {
             presenter: frame_presenter::GpuPresenter::default(),
             fitted_game_size: None,
             last_monitor_sync: None,
+            scheduled_redraw: false,
+            occluded: false,
         })
     }
 }
@@ -967,6 +997,20 @@ mod tests {
     use super::{TRACKPAD_POINTS_PER_NOTCH, TrackpadScroll};
     use std::time::{Duration, Instant};
     use winit::event::TouchPhase;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn presentation_query_requests_a_frame_without_changing_the_last_present_time() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.presentation_state = 42;
+        api.engine_time_ms = 80;
+        assert!(!api.presentation_requested);
+        assert_eq!(ethornell_vm::SysApi::presentation_state(&mut api), 42);
+        assert!(api.presentation_requested);
+        assert_eq!(api.presentation_state, 42);
+    }
 
     #[test]
     fn trackpad_travel_adds_up_to_notches_and_momentum_is_left_out() {
