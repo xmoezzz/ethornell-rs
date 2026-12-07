@@ -232,6 +232,7 @@ pub struct Renderer<'w> {
     virtual_height: f32,
     surface_suspended: bool,
     presentation_pending: bool,
+    texture_uploads_pending: bool,
     gpu_fault: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
@@ -464,6 +465,7 @@ impl<'w> Renderer<'w> {
             virtual_height: 720.0,
             surface_suspended: false,
             presentation_pending: true,
+            texture_uploads_pending: false,
             gpu_fault,
         };
         renderer.check_gpu()?;
@@ -658,6 +660,7 @@ impl<'w> Renderer<'w> {
             .ok_or_else(|| EthornellError::Other("texture ID space exhausted".into()))?;
         let record = self.create_texture_record(image, known_opaque);
         self.textures.insert(id, record);
+        self.texture_uploads_pending = true;
         Ok(TextureHandle {
             id,
             width: image.width,
@@ -714,6 +717,7 @@ impl<'w> Renderer<'w> {
             let record = self.create_texture_record(image, known_opaque);
             self.textures.insert(handle.id, record);
         }
+        self.texture_uploads_pending = true;
         // A video sample or bitmap write can update pixels under the same ID.
         self.invalidate_presentation();
         Ok(TextureHandle {
@@ -846,6 +850,13 @@ impl<'w> Renderer<'w> {
         self.presentation_pending && !self.surface_suspended
     }
 
+    /// Submit queued texture writes without acquiring or presenting a drawable.
+    pub fn flush_texture_uploads(&mut self) {
+        if std::mem::take(&mut self.texture_uploads_pending) {
+            self.queue.submit([]);
+        }
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         if let Err(err) = self.try_resize(width, height) {
             tracing::warn!(%err, "renderer resize rejected");
@@ -889,9 +900,14 @@ impl<'w> Renderer<'w> {
     /// Present the submitted frame. With `hidpi_text`, rasterize text at the
     /// viewport scale (up to 2×) while drawing it in game coordinates.
     pub fn render(&mut self, hidpi_text: bool) -> Result<()> {
+        self.render_frame(hidpi_text).map(|_| ())
+    }
+
+    /// Attempt to render a frame and report whether it was submitted for presentation.
+    pub fn render_frame(&mut self, hidpi_text: bool) -> Result<bool> {
         self.check_gpu()?;
         if self.surface_suspended {
-            return Ok(());
+            return Ok(false);
         }
         // Keep pending work across surface loss and temporary unavailability.
         self.invalidate_presentation();
@@ -900,10 +916,10 @@ impl<'w> Renderer<'w> {
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 configure_surface(&self.surface, &self.device, &self.config);
-                return Ok(());
+                return Ok(false);
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(());
+                return Ok(false);
             }
             wgpu::CurrentSurfaceTexture::Validation => {
                 return Err(EthornellError::Other("surface validation failed".into()));
@@ -1214,10 +1230,11 @@ impl<'w> Renderer<'w> {
             }
         }
         self.queue.submit(Some(encoder.finish()));
+        self.texture_uploads_pending = false;
         self.queue.present(frame);
         self.presentation_pending = false;
         tracing::trace!("presented window frame");
-        Ok(())
+        Ok(true)
     }
 
     fn game_clip_to_scissor(&self, clip: [f32; 4]) -> Option<(u32, u32, u32, u32)> {

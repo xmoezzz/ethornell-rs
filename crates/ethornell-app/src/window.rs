@@ -778,25 +778,37 @@ impl ApplicationHandler for WindowApp {
                 }
                 if let Some(runtime) = runtime.as_mut() {
                     runtime.api.performance_profile.end(changed);
+                    #[cfg(target_os = "macos")]
+                    if std::mem::take(&mut runtime.api.presentation_requested) {
+                        renderer.invalidate_presentation();
+                    }
                 }
                 if !cfg!(target_os = "macos") || (!*occluded && renderer.needs_present()) {
                     window.pre_present_notify();
-                    if let Err(err) = renderer.render(self.hidpi_text) {
-                        tracing::error!(%err, "render failed");
-                        if let Ok(mut slot) = failure.lock() {
-                            *slot = Some(err.to_string());
+                    match renderer.render_frame(self.hidpi_text) {
+                        Ok(presented) => {
+                            if (presented || !cfg!(target_os = "macos"))
+                                && let Some(runtime) = runtime.as_mut()
+                            {
+                                runtime.api.presentation_state = runtime
+                                    .api
+                                    .clock_base_ms
+                                    .wrapping_add(runtime.api.engine_time_ms as u32)
+                                    as i32;
+                            }
                         }
-                        target.exit();
-                        return;
+                        Err(err) => {
+                            tracing::error!(%err, "render failed");
+                            if let Ok(mut slot) = failure.lock() {
+                                *slot = Some(err.to_string());
+                            }
+                            target.exit();
+                            return;
+                        }
                     }
                 }
-                if let Some(runtime) = runtime.as_mut() {
-                    runtime.api.presentation_state = runtime
-                        .api
-                        .clock_base_ms
-                        .wrapping_add(runtime.api.engine_time_ms as u32)
-                        as i32;
-                }
+                #[cfg(target_os = "macos")]
+                renderer.flush_texture_uploads();
             }
             _ => {}
         }
@@ -985,6 +997,20 @@ mod tests {
     use super::{TRACKPAD_POINTS_PER_NOTCH, TrackpadScroll};
     use std::time::{Duration, Instant};
     use winit::event::TouchPhase;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn presentation_query_requests_a_frame_without_changing_the_last_present_time() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.presentation_state = 42;
+        api.engine_time_ms = 80;
+        assert!(!api.presentation_requested);
+        assert_eq!(ethornell_vm::SysApi::presentation_state(&mut api), 42);
+        assert!(api.presentation_requested);
+        assert_eq!(api.presentation_state, 42);
+    }
 
     #[test]
     fn trackpad_travel_adds_up_to_notches_and_momentum_is_left_out() {

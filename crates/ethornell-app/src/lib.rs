@@ -1096,6 +1096,8 @@ struct RuntimeTraceApi {
     window_surface_height: i32,
     engine_time_ms: u64,
     presentation_state: i32,
+    #[cfg(all(target_os = "macos", feature = "desktop-window"))]
+    presentation_requested: bool,
     performance_profile: RuntimePerformanceProfile,
     /// dword_518930, filled on first use (sub_46F100 measures the clock for
     /// one second).
@@ -1628,6 +1630,8 @@ impl RuntimeTraceApi {
             window_surface_height: 0,
             engine_time_ms: 0,
             presentation_state: 0,
+            #[cfg(all(target_os = "macos", feature = "desktop-window"))]
+            presentation_requested: false,
             performance_profile: RuntimePerformanceProfile::default(),
             graphics_capabilities: None,
             object_cache_budget_size: (800, 600),
@@ -23645,6 +23649,11 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
     }
 
     fn presentation_state(&mut self) -> i32 {
+        #[cfg(all(target_os = "macos", feature = "desktop-window"))]
+        {
+            // A script can wait for the next present even if the scene is static.
+            self.presentation_requested = true;
+        }
         self.presentation_state
     }
 
