@@ -2107,14 +2107,14 @@ impl RuntimeTraceApi {
     }
 
     fn ensure_message_window_layer(&mut self) {
-        if !self.graph_images.contains_key(MESSAGE_WINDOW_KEY) {
+        if self.graph_image_dimensions(MESSAGE_WINDOW_KEY).is_none() {
             self.load_graph_image_resource(0, "sysgrp.arc", MESSAGE_WINDOW_RESOURCE);
         }
-        let Some(image) = self.graph_images.get(MESSAGE_WINDOW_KEY) else {
+        let Some((width, height)) = self.graph_image_dimensions(MESSAGE_WINDOW_KEY) else {
             return;
         };
-        let width = image.width as f32;
-        let height = image.height as f32;
+        let width = width as f32;
+        let height = height as f32;
         self.scenario_scene_layers.insert(MESSAGE_WINDOW_LAYER_ID);
         self.display_tree
             .register(MESSAGE_WINDOW_LAYER_ID, NativeDisplayKind::Sprite);
@@ -2168,14 +2168,14 @@ impl RuntimeTraceApi {
     }
 
     fn ensure_message_name_layer(&mut self) {
-        if !self.graph_images.contains_key(MESSAGE_NAME_WINDOW_KEY) {
+        if self.graph_image_dimensions(MESSAGE_NAME_WINDOW_KEY).is_none() {
             self.load_graph_image_resource(0, "sysgrp.arc", MESSAGE_NAME_WINDOW_RESOURCE);
         }
-        let Some(image) = self.graph_images.get(MESSAGE_NAME_WINDOW_KEY) else {
+        let Some((width, height)) = self.graph_image_dimensions(MESSAGE_NAME_WINDOW_KEY) else {
             return;
         };
-        let width = image.width as f32;
-        let height = image.height as f32;
+        let width = width as f32;
+        let height = height as f32;
         self.scenario_scene_layers
             .insert(MESSAGE_NAME_WINDOW_LAYER_ID);
         self.display_tree
@@ -2275,13 +2275,13 @@ impl RuntimeTraceApi {
             MESSAGE_CONTROL_DISABLED_RESOURCE,
         ] {
             let key = format!("sysgrp.arc:{resource}");
-            if !self.graph_images.contains_key(&key) {
+            if self.graph_image_dimensions(&key).is_none() {
                 self.load_graph_image_resource(0, "sysgrp.arc", resource);
             }
         }
         for template in MESSAGE_CONTROL_TEMPLATES {
             let key = format!("sysgrp.arc:{MESSAGE_CONTROL_NORMAL_RESOURCE}");
-            if !self.graph_images.contains_key(&key) {
+            if self.graph_image_dimensions(&key).is_none() {
                 continue;
             }
             self.display_tree

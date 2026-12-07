@@ -126,22 +126,34 @@ fn prepare_scene_frame(
         0,
         0,
     )?;
-    api.materialize_active_draw_images();
+    // Console backends have finite texture slots that can fill before the
+    // byte budget is reached. Free unused slots before uploading this scene.
+    // The desktop grace window avoids reuploading sprites that flicker.
+    let retain_idle_textures =
+        !cfg!(any(feature = "console", target_os = "horizon", target_os = "vita"));
+    if !api.uses_single_copy_images() {
+        api.materialize_active_draw_images();
+    }
     let mut items = api.graph_output_draw_items();
     items.extend(api.native_control_draw_items());
     for item in &items {
-        if !api.graph_images.contains_key(&item.key) {
+        let up_to_date = textures
+            .get(&item.key)
+            .is_some_and(|cached| cached.revision == api.graph_image_revision(&item.key));
+        if !up_to_date && !api.graph_images.contains_key(&item.key) {
             api.ensure_graph_image_materialized(&item.key);
         }
     }
     let used = items
         .iter()
-        .map(|i| i.key.as_str())
+        .map(|i| i.key.clone())
         .collect::<BTreeSet<_>>();
     let mut texture_bytes = 0usize;
     for key in &used {
-        if let Some(image) = api.graph_images.get(*key) {
+        if let Some(image) = api.graph_images.get(key.as_str()) {
             texture_bytes = texture_bytes.saturating_add(image_bytes(image)?);
+        } else if let Some(cached) = textures.get(key.as_str()) {
+            texture_bytes = texture_bytes.saturating_add(cached.bytes);
         }
     }
     let mut text_bytes = 0usize;
@@ -171,17 +183,13 @@ fn prepare_scene_frame(
         }
     }
     check_frame_budget(command_count, texture_bytes, text_bytes.saturating_mul(2))?;
-    // Console backends have finite texture slots that can fill before the
-    // byte budget is reached. Free unused slots before uploading this scene.
-    // The desktop grace window avoids reuploading sprites that flicker.
-    let retain_idle_textures =
-        !cfg!(any(feature = "console", target_os = "horizon", target_os = "vita"));
     let obsolete = textures
         .iter()
         .filter(|(k, cached)| {
             !used.contains(k.as_str())
                 && (!retain_idle_textures
-                    || !api.graph_images.contains_key(k.as_str())
+                    || (!api.graph_images.contains_key(k.as_str())
+                        && !api.lazy_graph_images.contains_key(k.as_str()))
                     || frame_counter.saturating_sub(cached.last_used_frame)
                         > TEXTURE_CACHE_GRACE_FRAMES)
         })
@@ -193,12 +201,19 @@ fn prepare_scene_frame(
         }
     }
     for key in &used {
-        let Some(image) = api.graph_images.get(*key) else {
+        let revision = api.graph_image_revision(key);
+        if let Some(cached) = textures.get_mut(key.as_str())
+            && cached.revision == revision
+        {
+            cached.last_used_frame = frame_counter;
+            api.release_uploaded_archive_image(key);
+            continue;
+        }
+        let Some(image) = api.graph_images.get(key.as_str()) else {
             continue;
         };
-        let revision = api.graph_image_revision(key);
         let bytes = image.rgba.len();
-        match textures.get_mut(*key) {
+        match textures.get_mut(key.as_str()) {
             Some(cached) if cached.revision != revision => {
                 cached.handle = renderer.update_rgba(&cached.handle, image)?;
                 cached.revision = revision;
@@ -210,7 +225,7 @@ fn prepare_scene_frame(
             }
             None => {
                 textures.insert(
-                    (*key).to_owned(),
+                    key.clone(),
                     CachedGraphTexture {
                         handle: renderer.insert_rgba(image)?,
                         revision,
@@ -220,6 +235,7 @@ fn prepare_scene_frame(
                 );
             }
         }
+        api.release_uploaded_archive_image(key);
     }
     let mut cached_bytes: usize = textures.values().map(|c| c.bytes).sum();
     if cached_bytes > MAX_FRAME_TEXTURE_BYTES {

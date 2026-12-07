@@ -120,15 +120,17 @@ impl RuntimeTraceApi {
                 self.graph_images.remove(&old.key);
                 self.graph_image_revisions.remove(&old.key);
             }
+            self.materialize_for_cpu_use(&picture.key);
+            self.materialize_for_cpu_use(&mask.key);
             let (Some(source), Some(mask_source)) = (
-                self.graph_images.get(&picture.key),
-                self.graph_images.get(&mask.key),
+                self.graph_image_for_cpu(&picture.key),
+                self.graph_image_for_cpu(&mask.key),
             ) else {
                 continue;
             };
             let (Some((mut image, x, y)), Some((mask_pixels, mx, my))) = (
-                native_sprite_filters::rasterize_source(source, picture),
-                native_sprite_filters::rasterize_source(mask_source, &mask),
+                native_sprite_filters::rasterize_source(&source, picture),
+                native_sprite_filters::rasterize_source(&mask_source, &mask),
             ) else {
                 snapshot::record_raster_error(
                     "linked sprite mask raster exceeds the image budget or has invalid geometry",

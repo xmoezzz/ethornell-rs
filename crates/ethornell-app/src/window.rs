@@ -822,6 +822,11 @@ impl WindowApp {
         let mut renderer =
             pollster::block_on(Renderer::new_with_font(window.clone(), self.font.clone()))?;
         if let Some(runtime) = self.runtime.as_mut() {
+            #[cfg(all(target_os = "macos", not(feature = "console")))]
+            {
+                runtime.api.single_copy_archive_images =
+                    std::env::var_os("ETHORNELL_MAC_KEEP_CPU_IMAGES").is_none();
+            }
             runtime.api.display_adapter_description = renderer.adapter_name().to_owned();
             let size = window.surface_size();
             runtime.api.window_surface_width = size.width.min(i32::MAX as u32) as i32;

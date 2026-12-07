@@ -1103,6 +1103,11 @@ struct RuntimeTraceApi {
     image_decode_buffer: Vec<u8>,
     graph_images: BTreeMap<String, DecodedImage>,
     lazy_graph_images: BTreeMap<String, LazyGraphImage>,
+    single_copy_archive_images: bool,
+    archive_image_recipes: BTreeMap<String, (u64, LazyGraphImage)>,
+    cpu_image_pin_until_tick: BTreeMap<String, u64>,
+    runtime_tick_counter: u64,
+    archive_decode_counts: BTreeMap<String, u64>,
     /// Native bitmap format associated with decoded resource images. Resource
     /// pixels are cached independently of concrete bitmap handles, so the
     /// target format selected from the CBG header must be cached with them;
@@ -1634,6 +1639,11 @@ impl RuntimeTraceApi {
                 },
             )]),
             lazy_graph_images: BTreeMap::new(),
+            single_copy_archive_images: false,
+            archive_image_recipes: BTreeMap::new(),
+            cpu_image_pin_until_tick: BTreeMap::new(),
+            runtime_tick_counter: 0,
+            archive_decode_counts: BTreeMap::new(),
             graph_image_formats: BTreeMap::new(),
             image_sweep_countdown: 0,
             graph_image_auxiliary_pairs: BTreeMap::new(),
@@ -2028,14 +2038,18 @@ impl RuntimeTraceApi {
         let unreferenced = self
             .graph_images
             .keys()
+            .chain(self.lazy_graph_images.keys())
             .filter(|key| {
                 !key.starts_with("runtime:") && key.contains(':') && !referenced.contains(*key)
             })
             .cloned()
-            .collect::<Vec<_>>();
+            .collect::<BTreeSet<_>>();
         let mut freed = 0usize;
         for key in &unreferenced {
             freed += self.release_graph_image_pixels(key);
+            self.lazy_graph_images.remove(key);
+            self.archive_image_recipes.remove(key);
+            self.cpu_image_pin_until_tick.remove(key);
             self.graph_image_revisions.remove(key);
         }
         tracing::debug!(
@@ -2052,6 +2066,8 @@ impl RuntimeTraceApi {
     }
 
     fn release_graph_image_pixels(&mut self, key: &str) -> usize {
+        self.archive_image_recipes.remove(key);
+        self.cpu_image_pin_until_tick.remove(key);
         let Some(image) = self.graph_images.remove(key) else {
             return 0;
         };
@@ -2061,6 +2077,88 @@ impl RuntimeTraceApi {
             return 0;
         }
         bytes
+    }
+
+    pub(crate) fn uses_single_copy_images(&self) -> bool {
+        self.single_copy_archive_images
+    }
+
+    fn record_archive_decode(&mut self, key: &str) {
+        let count = self.archive_decode_counts.entry(key.to_owned()).or_insert(0);
+        *count = count.saturating_add(1);
+        tracing::debug!(
+            target: "ethornell_app::archive_decode",
+            key,
+            count = *count,
+            "ArchiveImageDecode"
+        );
+    }
+
+    fn register_releasable_archive_recipe(
+        &mut self,
+        key: &str,
+        entry: ethornell_archive::ResourceEntry,
+        width: u32,
+        height: u32,
+    ) {
+        let revision = self.graph_image_revision(key);
+        if revision == 0 {
+            return;
+        }
+        self.archive_image_recipes.insert(
+            key.to_owned(),
+            (
+                revision,
+                LazyGraphImage::Archive {
+                    entry,
+                    width,
+                    height,
+                },
+            ),
+        );
+    }
+
+    /// Materialize `key` for an active CPU pixel consumer and pin its CPU copy
+    /// for a short tick window so repeated pixel reads or multi-frame dynamic
+    /// CPU effects reuse one decode without thrashing against GPU uploads.
+    pub(crate) fn materialize_for_cpu_use(&mut self, key: &str) -> bool {
+        const CPU_IMAGE_PIN_TICKS: u64 = 16;
+        let ok = self.ensure_graph_image_materialized(key);
+        if ok && self.single_copy_archive_images {
+            let until = self.runtime_tick_counter.saturating_add(CPU_IMAGE_PIN_TICKS);
+            self.cpu_image_pin_until_tick.insert(key.to_owned(), until);
+        }
+        ok
+    }
+
+    /// Release the CPU-side RGBA copy of an immutable archive bitmap once it
+    /// has been uploaded to a retained GPU texture, keeping its
+    /// `LazyGraphImage::Archive` recipe so rare CPU composites, snapshots, or
+    /// re-uploads after GPU eviction can re-decode on demand.
+    pub(crate) fn release_uploaded_archive_image(&mut self, key: &str) -> usize {
+        if !self.single_copy_archive_images {
+            return 0;
+        }
+        if self
+            .cpu_image_pin_until_tick
+            .get(key)
+            .is_some_and(|&until| self.runtime_tick_counter < until)
+        {
+            return 0;
+        }
+        self.cpu_image_pin_until_tick.remove(key);
+        let Some((recipe_rev, recipe)) = self.archive_image_recipes.get(key).cloned() else {
+            return 0;
+        };
+        if recipe_rev != self.graph_image_revision(key) {
+            return 0;
+        }
+        let Some(image) = self.graph_images.remove(key) else {
+            return 0;
+        };
+        let freed = image.rgba.len();
+        self.lazy_graph_images.insert(key.to_owned(), recipe);
+        freed
     }
 
     #[cfg(target_os = "vita")]
@@ -2134,8 +2232,20 @@ impl RuntimeTraceApi {
         if !self.is_graph_image_referenced(key) {
             self.release_graph_image_pixels(key);
             self.lazy_graph_images.remove(key);
+            self.archive_image_recipes.remove(key);
+            self.cpu_image_pin_until_tick.remove(key);
             self.graph_image_revisions.remove(key);
         }
+    }
+
+    pub(crate) fn graph_image_for_cpu(&self, key: &str) -> Option<std::borrow::Cow<'_, DecodedImage>> {
+        if let Some(image) = self.graph_images.get(key) {
+            return Some(std::borrow::Cow::Borrowed(image));
+        }
+        if let Some(recipe) = self.lazy_graph_images.get(key) {
+            return self.eval_lazy_recipe(recipe).map(std::borrow::Cow::Owned);
+        }
+        None
     }
 
     pub(crate) fn graph_image_dimensions(&self, key: &str) -> Option<(u32, u32)> {
@@ -2198,7 +2308,7 @@ impl RuntimeTraceApi {
         let Some(&revision) = self.graph_image_revisions.get(key) else {
             return false;
         };
-        let Some(recipe) = self.lazy_graph_images.remove(key) else {
+        let Some(recipe) = self.lazy_graph_images.get(key).cloned() else {
             return false;
         };
         let image = match &recipe {
@@ -2217,6 +2327,9 @@ impl RuntimeTraceApi {
                 } else {
                     Vec::new()
                 };
+                if image.is_some() {
+                    self.record_archive_decode(key);
+                }
                 image
             }
             LazyGraphImage::Crop {
@@ -2286,6 +2399,8 @@ impl RuntimeTraceApi {
     }
 
     fn store_graph_image(&mut self, key: String, image: DecodedImage) {
+        self.archive_image_recipes.remove(&key);
+        self.cpu_image_pin_until_tick.remove(&key);
         let revision = self.next_graph_image_revision;
         self.next_graph_image_revision = self.next_graph_image_revision.wrapping_add(1).max(1);
         self.store_graph_image_at_revision(key, image, revision);
@@ -2673,15 +2788,14 @@ impl RuntimeTraceApi {
     }
 
     fn graph_bitmap_pixels(&self, bitmap: i32) -> Option<std::borrow::Cow<'_, DecodedImage>> {
-        if let Some((key, region)) = self.resource_image_region(bitmap) {
-            let image = self.graph_images.get(key)?;
-            if region.x == 0.0
-                && region.y == 0.0
-                && region.width == image.width as f32
-                && region.height == image.height as f32
-            {
-                return Some(std::borrow::Cow::Borrowed(image));
-            }
+        if let Some((key, region)) = self.resource_image_region(bitmap)
+            && let Some(image) = self.graph_images.get(key)
+            && region.x == 0.0
+            && region.y == 0.0
+            && region.width == image.width as f32
+            && region.height == image.height as f32
+        {
+            return Some(std::borrow::Cow::Borrowed(image));
         }
         self.graph_bitmap_image(bitmap).map(std::borrow::Cow::Owned)
     }
@@ -2907,6 +3021,7 @@ impl RuntimeTraceApi {
     fn should_yield_frame(&self) -> bool {
         self.title_ui_resources_loaded
             || !self.graph_images.is_empty()
+            || !self.lazy_graph_images.is_empty()
             || !self.graph_layers.is_empty()
             || self.scenario_playback.is_some()
             || !self.text_nodes.is_empty()
@@ -3467,12 +3582,24 @@ impl RuntimeTraceApi {
             surface.resource_id = Some(target_id);
             self.graph_surfaces.insert(target_id, surface);
         }
+        let releasable_archive = self.graph_bitmap_unblend_color == 0
+            && !resource_name.contains('/')
+            && !key.starts_with("runtime:")
+            && key.contains(':')
+            && native_bitmap_format != 3
+            && cbg_format_trace.map(|v| v.0) != Some(8)
+            && !resource_name.to_ascii_lowercase().starts_with("map");
         #[cfg(target_os = "vita")]
         let cacheable_archive = self.graph_bitmap_unblend_color == 0
             && !resource_name.contains('/')
             && !key.starts_with("runtime:")
             && key.contains(':');
+        let (width, height) = (image.width, image.height);
+        self.record_archive_decode(&key);
         self.store_graph_image(key.clone(), image);
+        if releasable_archive {
+            self.register_releasable_archive_recipe(&key, entry, width, height);
+        }
         #[cfg(target_os = "vita")]
         if cacheable_archive {
             self.immutable_archive_image_keys.insert(key);
@@ -3626,8 +3753,8 @@ impl RuntimeTraceApi {
         } else {
             format!("{archive}:{}", resource.resolved)
         };
-        let (width, height) = if let Some(image) = self.graph_images.get(&key) {
-            (image.width as f32, image.height as f32)
+        let (width, height) = if let Some((width, height)) = self.graph_image_dimensions(&key) {
+            (width as f32, height as f32)
         } else {
             let Ok(image) = decode_scenario_resource_image(
                 &self.manager,
@@ -5553,9 +5680,8 @@ impl RuntimeTraceApi {
             return;
         };
         let source = self
-            .graph_images
-            .get(&source_key)
-            .map(|image| crop_decoded_image(image, source_region));
+            .graph_image_for_cpu(&source_key)
+            .map(|image| crop_decoded_image(&image, source_region));
         let mask = self.graph_bitmap_image(mask_bitmap);
         let Some(masked) = source
             .as_ref()
@@ -7664,13 +7790,15 @@ impl RuntimeTraceApi {
         }
         let frames = wait_frames.max(1);
         for layer_id in layer_ids {
+            let layer_dims = self
+                .graph_layers
+                .get(&layer_id)
+                .and_then(|layer| self.graph_image_dimensions(&layer.key));
             if let Some(layer) = self.graph_layers.get_mut(&layer_id) {
                 if let Some(x) = x {
                     if scene::is_background_layer_id(layer_id) {
-                        let max_src_x = self
-                            .graph_images
-                            .get(&layer.key)
-                            .map(|image| (image.width as f32 - layer.width).max(0.0))
+                        let max_src_x = layer_dims
+                            .map(|(width, _)| (width as f32 - layer.width).max(0.0))
                             .unwrap_or(0.0);
                         layer.src_x = (-(x as f32)).clamp(0.0, max_src_x);
                     } else {
@@ -7685,10 +7813,8 @@ impl RuntimeTraceApi {
                 }
                 if let Some(y) = y {
                     if scene::is_background_layer_id(layer_id) {
-                        let max_src_y = self
-                            .graph_images
-                            .get(&layer.key)
-                            .map(|image| (image.height as f32 - layer.height).max(0.0))
+                        let max_src_y = layer_dims
+                            .map(|(_, height)| (height as f32 - layer.height).max(0.0))
                             .unwrap_or(0.0);
                         layer.src_y = (-(y as f32)).clamp(0.0, max_src_y);
                     } else {
@@ -8790,9 +8916,8 @@ impl RuntimeTraceApi {
             return false;
         };
         let (width, height) = self
-            .graph_images
-            .get(&key)
-            .map(|image| (image.width as f32, image.height as f32))
+            .graph_image_dimensions(&key)
+            .map(|(width, height)| (width as f32, height as f32))
             .unwrap_or_default();
         self.text_nodes.remove(&node);
         // 90:58 configures the existing CDspObjSprite itself. It does not
@@ -9270,22 +9395,22 @@ impl RuntimeTraceApi {
                 .or_else(|| self.message_control_layer_draw_key(*layer_id, layer))
                 .or_else(|| raw_sprite.then_some(primary_key).flatten())
                 .unwrap_or(layer.key.as_str());
-            let Some(image) = self.graph_images.get(draw_key) else {
+            let Some((image_width, image_height)) = self.graph_image_dimensions(draw_key) else {
                 continue;
             };
             if layer.width <= 0.0 || layer.height <= 0.0 {
                 continue;
             }
-            let src_x = layer.src_x.clamp(0.0, image.width.saturating_sub(1) as f32);
+            let src_x = layer.src_x.clamp(0.0, image_width.saturating_sub(1) as f32);
             let src_y = layer
                 .src_y
-                .clamp(0.0, image.height.saturating_sub(1) as f32);
+                .clamp(0.0, image_height.saturating_sub(1) as f32);
             // Source crop and destination scale are independent in the
             // target blitters.  `layer.width/height` are the unscaled source
             // extent; applying scale before deriving src_width/src_height
             // cropped sprites for scale < 1 instead of shrinking them.
-            let src_width = layer.width.min(image.width as f32 - src_x).max(0.0);
-            let src_height = layer.height.min(image.height as f32 - src_y).max(0.0);
+            let src_width = layer.width.min(image_width as f32 - src_x).max(0.0);
+            let src_height = layer.height.min(image_height as f32 - src_y).max(0.0);
             if src_width <= 0.0 || src_height <= 0.0 {
                 continue;
             }
@@ -9399,20 +9524,20 @@ impl RuntimeTraceApi {
                 .map(RuntimeGraphObjectProperties::opacity)
                 .unwrap_or(rain.opacity);
             let z = self.display_tree.chain_depth(rain.handle).unwrap_or(rain.z);
-            let Some(image) = self.graph_images.get(key) else {
+            let Some((image_width, image_height)) = self.graph_image_dimensions(key) else {
                 continue;
             };
-            let src_x = region.x.clamp(0.0, image.width.saturating_sub(1) as f32);
-            let src_y = region.y.clamp(0.0, image.height.saturating_sub(1) as f32);
+            let src_x = region.x.clamp(0.0, image_width.saturating_sub(1) as f32);
+            let src_y = region.y.clamp(0.0, image_height.saturating_sub(1) as f32);
             let src_width = rain
                 .width
                 .min(region.width)
-                .min(image.width as f32 - src_x)
+                .min(image_width as f32 - src_x)
                 .max(0.0);
             let src_height = rain
                 .height
                 .min(region.height)
-                .min(image.height as f32 - src_y)
+                .min(image_height as f32 - src_y)
                 .max(0.0);
             if src_width <= 0.0 || src_height <= 0.0 || opacity <= 0.001 {
                 continue;
@@ -9960,7 +10085,7 @@ impl RuntimeTraceApi {
             if native_title_layers.contains(key) {
                 continue;
             }
-            let Some(image) = self.graph_images.get(key) else {
+            let Some((image_width, image_height)) = self.graph_image_dimensions(key) else {
                 continue;
             };
             items.push(RuntimeGraphDrawItem {
@@ -9968,12 +10093,12 @@ impl RuntimeTraceApi {
                 key: key.to_string(),
                 x: 0.0,
                 y: 0.0,
-                width: image.width as f32,
-                height: image.height as f32,
+                width: image_width as f32,
+                height: image_height as f32,
                 src_x: 0.0,
                 src_y: 0.0,
-                src_width: image.width as f32,
-                src_height: image.height as f32,
+                src_width: image_width as f32,
+                src_height: image_height as f32,
                 opacity: 1.0,
                 ignore_source_alpha: false,
                 rotation_degrees: 0.0,
@@ -10792,8 +10917,11 @@ impl RuntimeEngine {
         self.api.defer_mode5_resync = prev_defer_mode5;
         self.api.flush_deferred_backf();
         self.api.flush_deferred_mode5();
+        self.api.runtime_tick_counter = self.api.runtime_tick_counter.saturating_add(1);
         self.api.sync_display_tree_from_runtime();
-        self.api.materialize_active_draw_images();
+        if !self.api.uses_single_copy_images() {
+            self.api.materialize_active_draw_images();
+        }
         self.api.refresh_aux_masked_sprites();
         self.api.refresh_aux_masked_mode5_sprites();
         self.api.refresh_linked_sprite_masks();
@@ -19195,6 +19323,166 @@ mod input_tests {
     }
 
     #[test]
+    fn release_uploaded_archive_image_preserves_draw_snapshot_and_mutation_safety() {
+        use ethornell_vm::GraphApi;
+
+        const KEY: &str = "ui.arc:sheet";
+        const MAP_KEY: &str = "ui.arc:map01";
+        const RED: [u8; 4] = [255, 0, 0, 255];
+        const GREEN: [u8; 4] = [0, 255, 0, 255];
+        const BLUE: [u8; 4] = [0, 0, 255, 255];
+        let root = std::env::temp_dir().join(format!(
+            "ethornell-release-archive-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let make_raw_bgi = |bpp: u16, pixels: &[u8]| {
+            let mut img = vec![0; 16];
+            img[0..2].copy_from_slice(&2u16.to_le_bytes());
+            img[2..4].copy_from_slice(&1u16.to_le_bytes());
+            img[4..6].copy_from_slice(&bpp.to_le_bytes());
+            img[8..10].copy_from_slice(&2u16.to_le_bytes());
+            img.extend_from_slice(pixels);
+            img
+        };
+        let sheet_img = make_raw_bgi(32, &[0, 0, 255, 255, 0, 255, 0, 255]); // BGRA -> RED, GREEN
+        let map_img = make_raw_bgi(32, &[255, 0, 0, 255, 255, 0, 0, 255]);
+        let mut archive = b"PackFile    ".to_vec();
+        archive.extend(2u32.to_le_bytes());
+        let mut r1 = [0u8; 0x20];
+        r1[..5].copy_from_slice(b"sheet");
+        r1[0x10..0x14].copy_from_slice(&0u32.to_le_bytes());
+        r1[0x14..0x18].copy_from_slice(&(sheet_img.len() as u32).to_le_bytes());
+        let mut r2 = [0u8; 0x20];
+        r2[..5].copy_from_slice(b"map01");
+        r2[0x10..0x14].copy_from_slice(&(sheet_img.len() as u32).to_le_bytes());
+        r2[0x14..0x18].copy_from_slice(&(map_img.len() as u32).to_le_bytes());
+        archive.extend(r1);
+        archive.extend(r2);
+        archive.extend(&sheet_img);
+        archive.extend(&map_img);
+        std::fs::write(root.join("ui.arc"), archive).unwrap();
+
+        let manager = ethornell_archive::ResourceManager::open_game(&root).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.screen_width = 2;
+        api.screen_height = 1;
+
+        assert!(api.load_graph_image_resource(101, "ui.arc", "sheet"));
+        assert!(api.load_graph_image_resource(102, "ui.arc", "map01"));
+        assert_eq!(api.archive_decode_counts.get(KEY).copied(), Some(1));
+
+        // Disabled by default (CpuPresenter / headless / non-macOS safety).
+        assert_eq!(api.release_uploaded_archive_image(KEY), 0);
+        assert!(api.graph_images.contains_key(KEY));
+
+        api.single_copy_archive_images = true;
+        // Map resources are excluded from post-upload CPU release.
+        assert_eq!(api.release_uploaded_archive_image(MAP_KEY), 0);
+        assert!(api.graph_images.contains_key(MAP_KEY));
+
+        api.display_tree.register(201, super::NativeDisplayKind::Sprite);
+        api.graph_layers.insert(
+            201,
+            super::RuntimeGraphLayer {
+                hit_id: 201,
+                owner_object: Some(201),
+                key: KEY.into(),
+                target_surface: None,
+                x: 0.0,
+                y: 0.0,
+                width: 2.0,
+                height: 1.0,
+                src_x: 0.0,
+                src_y: 0.0,
+                opacity: 1.0,
+                z: 0,
+                enabled: true,
+                transform_x: 0.0,
+                transform_y: 0.0,
+                transform_z: 0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rotation_degrees: 0.0,
+                clip: None,
+            },
+        );
+        let revision = api.graph_image_revision(KEY);
+        assert!(revision > 0);
+
+        // Releasing frees CPU pixels; steady-state draw listing & ticks add 0 decodes.
+        assert_eq!(api.release_uploaded_archive_image(KEY), 8);
+        assert!(!api.graph_images.contains_key(KEY));
+        assert!(api.lazy_graph_images.contains_key(KEY));
+        assert_eq!(api.graph_image_revision(KEY), revision);
+        assert_eq!(api.graph_image_dimensions(KEY), Some((2, 1)));
+        for _ in 0..30 {
+            api.runtime_tick_counter += 1;
+            let items = api.graph_output_draw_items();
+            assert!(items.iter().any(|item| item.key == KEY && item.width == 2.0 && item.height == 1.0));
+            assert_eq!(api.release_uploaded_archive_image(KEY), 0);
+        }
+        assert_eq!(api.archive_decode_counts.get(KEY).copied(), Some(1));
+        assert!(!api.graph_images.contains_key(KEY));
+
+        // One-shot snapshot decodes transiently without repopulating graph_images.
+        let frame = super::snapshot::compose_runtime_frame(&api, false);
+        assert_eq!(&frame.rgba[0..4], &RED);
+        assert_eq!(&frame.rgba[4..8], &GREEN);
+        assert!(!api.graph_images.contains_key(KEY));
+
+        // GPU eviction reload: re-materializes once (+1 decode) at same revision, then releases again.
+        assert!(api.ensure_graph_image_materialized(KEY));
+        assert_eq!(api.archive_decode_counts.get(KEY).copied(), Some(2));
+        assert_eq!(api.graph_image_revision(KEY), revision);
+        assert_eq!(api.release_uploaded_archive_image(KEY), 8);
+        assert!(!api.graph_images.contains_key(KEY));
+
+        // Repeated read_bitmap_pixel calls materialize once (+1 decode), stay pinned during burst,
+        // and release again once ticks advance past the CPU pin lease.
+        for _ in 0..100 {
+            assert_eq!(api.read_bitmap_pixel(101, 0, 0), Some(RED));
+            assert_eq!(api.read_bitmap_pixel(101, 1, 0), Some(GREEN));
+            assert_eq!(api.release_uploaded_archive_image(KEY), 0);
+        }
+        assert_eq!(api.archive_decode_counts.get(KEY).copied(), Some(3));
+        assert!(api.graph_images.contains_key(KEY));
+        api.runtime_tick_counter += 32;
+        assert_eq!(api.release_uploaded_archive_image(KEY), 8);
+        assert!(!api.graph_images.contains_key(KEY));
+
+        // Mutating the bitmap invalidates the immutable archive recipe so modified pixels are kept.
+        assert!(api.replace_graph_bitmap_pixels(
+            101,
+            DecodedImage {
+                width: 2,
+                height: 1,
+                rgba: [BLUE, BLUE].concat(),
+            },
+        ));
+        assert_ne!(api.graph_image_revision(KEY), revision);
+        assert_eq!(api.release_uploaded_archive_image(KEY), 0);
+        assert_eq!(&api.graph_images[KEY].rgba[0..4], &BLUE);
+
+        // Reloading a fresh unmutated archive image and unreferencing it sweeps both lazy & recipe entries.
+        api.graph_layers.remove(&201);
+        api.graph_resources.remove(&101);
+        api.evict_graph_image_if_unreferenced(KEY);
+        assert!(api.load_graph_image_resource(101, "ui.arc", "sheet"));
+        assert_eq!(api.release_uploaded_archive_image(KEY), 8);
+        api.graph_resources.remove(&101);
+        api.image_sweep_countdown = 0;
+        api.sweep_unreferenced_archive_images();
+        assert!(!api.lazy_graph_images.contains_key(KEY));
+        assert!(!api.archive_image_recipes.contains_key(KEY));
+
+        drop(api);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn cached_resource_load_preserves_recovered_native_bitmap_format() {
         let manager =
             ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
@@ -23203,8 +23491,9 @@ impl RuntimeTraceApi {
                 next.insert(sprite, (key, signature));
                 continue;
             }
+            self.materialize_for_cpu_use(&base_key);
             let (Some(base), Some(mask)) = (
-                self.graph_images.get(&base_key),
+                self.graph_image_for_cpu(&base_key),
                 self.graph_bitmap_image(aux),
             ) else {
                 continue;
@@ -23221,7 +23510,7 @@ impl RuntimeTraceApi {
             };
             let mask_format = self.bitmap_formats.get(&aux).copied().unwrap_or(3);
             let (origin_x, origin_y) = (signature.0, signature.1);
-            let mut out = base.clone();
+            let mut out = base.into_owned();
             for py in 0..out.height as i32 {
                 for px in 0..out.width as i32 {
                     let (sx, sy) = (origin_x + px, origin_y + py);
@@ -27240,6 +27529,12 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
     }
 
     fn read_bitmap_pixel(&mut self, bitmap: i32, x: i32, y: i32) -> Option<[u8; 4]> {
+        if let Some((key, _)) = self.resource_image_region(bitmap) {
+            let key = key.to_owned();
+            if self.lazy_graph_images.contains_key(&key) {
+                self.materialize_for_cpu_use(&key);
+            }
+        }
         let image = self.graph_bitmap_pixels(bitmap)?;
         if x < 0 || y < 0 || x as u32 >= image.width || y as u32 >= image.height {
             return None;

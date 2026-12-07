@@ -87,13 +87,14 @@ impl RuntimeTraceApi {
             self.graph_image_revisions.remove(&old.key);
         }
         let mask_format = self.bitmap_formats.get(&aux).copied().unwrap_or(3);
+        self.materialize_for_cpu_use(&item.key);
         let (Some(source), Some(mask)) = (
-            self.graph_images.get(&item.key),
+            self.graph_image_for_cpu(&item.key),
             self.graph_bitmap_image_cow(aux),
         ) else {
             return;
         };
-        let Some((mut image, left, top)) = native_sprite_filters::rasterize_source(source, &item)
+        let Some((mut image, left, top)) = native_sprite_filters::rasterize_source(&source, &item)
         else {
             return;
         };

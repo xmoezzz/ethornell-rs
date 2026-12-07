@@ -473,8 +473,8 @@ impl RuntimeTraceApi {
                 })
                 .unwrap_or(0);
             for item in &base_items[start_idx..] {
-                if let Some(image) = self.graph_images.get(&item.key) {
-                    snapshot::composite_runtime_item(&mut base_frame, image, item);
+                if let Some(image) = self.graph_image_for_cpu(&item.key) {
+                    snapshot::composite_runtime_item(&mut base_frame, &image, item);
                 }
             }
             self.native_filter_base = Some(FilterBaseFrame {
@@ -580,8 +580,11 @@ impl RuntimeTraceApi {
             } else {
                 if index != last {
                     if let Some(frame) = owned_frame.as_mut() {
-                        if let Some(image) = self.graph_images.get(&item.key) {
-                            snapshot::composite_runtime_item(frame, image, &item);
+                        if !cacheable {
+                            self.materialize_for_cpu_use(&item.key);
+                        }
+                        if let Some(image) = self.graph_image_for_cpu(&item.key) {
+                            snapshot::composite_runtime_item(frame, &image, &item);
                         }
                     }
                 }

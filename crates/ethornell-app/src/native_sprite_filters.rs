@@ -72,7 +72,7 @@ impl RuntimeTraceApi {
                 self.native_sprite_filtered_draws.insert(object, old);
                 continue;
             }
-            self.ensure_graph_image_materialized(&item.key);
+            self.materialize_for_cpu_use(&item.key);
             let Some(source) = self.graph_images.get(&item.key) else {
                 continue;
             };
