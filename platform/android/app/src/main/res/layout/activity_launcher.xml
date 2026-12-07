@@ -18,6 +18,12 @@
         android:layout_height="wrap_content"
         android:text="@string/import_folder" />
 
+    <Switch
+        android:id="@+id/hidpi_text"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="@string/hidpi_text" />
+
     <TextView
         android:id="@+id/hint"
         android:layout_width="match_parent"

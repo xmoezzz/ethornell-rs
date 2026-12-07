@@ -10,6 +10,7 @@ extern "C" {
  * Every call runs on the main thread. Strings are borrowed for the duration
  * of the call, UTF-8, and cannot contain embedded NUL. */
 #define ETHORNELL_IOS_ABI_VERSION 1u
+#define ETHORNELL_CONFIG_HIDPI_TEXT 8u
 typedef struct { const uint8_t *ptr; uint32_t len; uint32_t reserved; } EthornellStringV1;
 typedef struct {
     uint32_t struct_size, abi_version;
@@ -17,7 +18,7 @@ typedef struct {
     uint32_t text_encoding; /* 0=CP932/SJIS, 1=CP936/GBK */
     uint32_t font_face_index; /* TTC index; applies to CPU and GPU */
     uint32_t backend; /* 0 (Metal) */
-    uint32_t flags; /* bit0 strict native calls; bit1 trace; bit2 explicit silent mode */
+    uint32_t flags; /* bit0 strict; bit1 trace; bit2 silent; bit3 HiDPI text */
     uint32_t reserved[4];
 } EthornellConfigV1;
 typedef struct {

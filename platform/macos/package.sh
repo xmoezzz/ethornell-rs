@@ -26,6 +26,7 @@ lipo -create \
   -output "$APP/Contents/MacOS/ethornell"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/ethornell-cli/Cargo.toml | head -n 1)"
 sed "s/@VERSION@/$VERSION/g" "$MACOS_DIR/Info.plist" > "$APP/Contents/Info.plist"
+cp "$MACOS_DIR/launcher.toml" "$APP/Contents/Resources/launcher.toml"
 # Ad-hoc signature: enough to run on Apple Silicon. Without a Developer ID,
 # the first launch needs right-click > Open (or System Settings > Privacy &
 # Security > Open Anyway).

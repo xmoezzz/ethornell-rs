@@ -33,6 +33,26 @@ On Linux and FreeBSD the folder dialog uses `zenity` or `kdialog`, and sound nee
 The macOS app is signed ad hoc: open it the first time with right-click >
 Open.
 
+## HiDPI text
+
+HiDPI text is a launcher setting that is off by default. With a viewport scale
+above 1×, it rasterizes text at a higher resolution and draws it in game
+coordinates. The setting applies when starting a game.
+
+- Desktop: pass `--hidpi-text` to `ethornell`. Use `--hidpi-text=false` to force it off.
+- macOS: check **HiDPI text** at the bottom of the game folder picker and click
+  **Play**. The launcher remembers this choice. For a bundle default, set
+  `hidpi_text = true` in `platform/macos/launcher.toml`
+  before packaging. The packager places it at
+  `Ethornell.app/Contents/Resources/launcher.toml`. Command-line values take
+  precedence, followed by the saved choice and then the bundle default.
+- iOS and Android: use **HiDPI text** on the game list. The app remembers
+  the setting across launches.
+- Web: use **HiDPI text** under **Options**. The browser stores it for the
+  launcher site.
+
+Switch and PS Vita always rasterize text at game resolution.
+
 ## Mobile
 
 `android/README.md` and `ios/README.md` (the web page: `wasm/README.md`). Both apps keep a list of imported

@@ -14,6 +14,7 @@ final class GameViewController: UIViewController {
     private let resourceRoot: URL
     private let userRoot: URL
     private let gbk: Bool
+    private let hidpiText: Bool
     private let onClose: () -> Void
 
     private var engine: Engine?
@@ -29,10 +30,11 @@ final class GameViewController: UIViewController {
     private var lastAverageY: CGFloat = 0
     private var wheelTravel: CGFloat = 0
 
-    init(resourceRoot: URL, userRoot: URL, gbk: Bool, onClose: @escaping () -> Void) {
+    init(resourceRoot: URL, userRoot: URL, gbk: Bool, hidpiText: Bool, onClose: @escaping () -> Void) {
         self.resourceRoot = resourceRoot
         self.userRoot = userRoot
         self.gbk = gbk
+        self.hidpiText = hidpiText
         self.onClose = onClose
         super.init(nibName: nil, bundle: nil)
     }
@@ -56,7 +58,7 @@ final class GameViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         do {
-            engine = try Engine(resourceRoot: resourceRoot, userRoot: userRoot, gbk: gbk)
+            engine = try Engine(resourceRoot: resourceRoot, userRoot: userRoot, gbk: gbk, hidpiText: hidpiText)
         } catch {
             fail("\(error)")
             return

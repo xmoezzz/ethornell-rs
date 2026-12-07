@@ -40,6 +40,14 @@ final class GameLibrary {
         this.prefs = this.context.getSharedPreferences("games", Context.MODE_PRIVATE);
     }
 
+    boolean hidpiText() {
+        return prefs.getBoolean("hidpiText", false);
+    }
+
+    void setHidpiText(boolean enabled) {
+        prefs.edit().putBoolean("hidpiText", enabled).apply();
+    }
+
     File gamesDir() {
         File base = context.getExternalFilesDir(null);
         if (base == null) {

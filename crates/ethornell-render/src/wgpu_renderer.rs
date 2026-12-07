@@ -837,7 +837,9 @@ impl<'w> Renderer<'w> {
         }
     }
 
-    pub fn render(&mut self) -> Result<()> {
+    /// Present the submitted frame. With `hidpi_text`, rasterize text at the
+    /// viewport scale (up to 2×) while drawing it in game coordinates.
+    pub fn render(&mut self, hidpi_text: bool) -> Result<()> {
         self.check_gpu()?;
         if self.surface_suspended {
             return Ok(());
@@ -872,6 +874,8 @@ impl<'w> Renderer<'w> {
             })
             .collect();
         draw_commands.sort_by_key(|(z, _)| *z);
+        let (scale_x, scale_y, _, _) = self.viewport();
+        let raster_scale = text_raster_scale(hidpi_text, scale_x, scale_y);
         for (_, command) in draw_commands {
             let (
                 texture,
@@ -944,7 +948,17 @@ impl<'w> Renderer<'w> {
                     clip,
                     ..
                 } => {
-                    let key = TextCacheKey::new(&text, size, line_height, color, &styles, glow);
+                    let raster_size = size * raster_scale;
+                    let raster_pitch = line_height.map(|pitch| pitch * raster_scale);
+                    let raster_glow = glow.map(|glow| glow.at_raster_scale(raster_scale));
+                    let key = TextCacheKey::new(
+                        &text,
+                        raster_size,
+                        raster_pitch,
+                        color,
+                        &styles,
+                        raster_glow,
+                    );
                     active_text_keys.insert(key.clone());
                     let handle = if let Some(handle) = self.text_cache.get(&key).cloned() {
                         handle
@@ -954,13 +968,13 @@ impl<'w> Renderer<'w> {
                             &self.font,
                             &self.font_fallback,
                             &text,
-                            size,
-                            line_height,
+                            raster_size,
+                            raster_pitch,
                             color,
                             &styles,
                             None,
                         );
-                        if let Some(glow) = glow {
+                        if let Some(glow) = raster_glow {
                             image = apply_text_glow(&image, glow);
                         }
                         let handle = self.insert_rgba(&image)?;
@@ -971,8 +985,8 @@ impl<'w> Renderer<'w> {
                         handle.id,
                         x,
                         y,
-                        handle.width as f32,
-                        handle.height as f32,
+                        handle.width as f32 / raster_scale,
+                        handle.height as f32 / raster_scale,
                         0.0,
                         0.0,
                         handle.width as f32,

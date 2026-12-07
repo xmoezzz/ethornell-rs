@@ -5,6 +5,7 @@
 extern "C" {
 #endif
 #define ETHORNELL_ANDROID_ABI_VERSION 1u
+#define ETHORNELL_CONFIG_HIDPI_TEXT 8u
 /* All calls except abi_version/build_info/init_context/last_error run on the
  * creating engine thread. Strings are borrowed for the duration of the call,
  * standard UTF-8 (not JNI Modified UTF-8), and cannot contain embedded NUL. */
@@ -15,7 +16,7 @@ typedef struct {
     uint32_t text_encoding; /* 0=CP932/SJIS, 1=CP936/GBK */
     uint32_t font_face_index; /* TTC index; applies to CPU and GPU */
     uint32_t backend; /* 0=Vulkan then GLES, 1=Vulkan only, 2=GLES only */
-    uint32_t flags; /* bit0 strict native calls; bit1 trace; bit2 explicit silent mode */
+    uint32_t flags; /* bit0 strict; bit1 trace; bit2 silent; bit3 HiDPI text */
     uint32_t reserved[4];
 } EthornellConfigV1;
 typedef struct {

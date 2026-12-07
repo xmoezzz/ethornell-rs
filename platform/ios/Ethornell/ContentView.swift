@@ -9,6 +9,7 @@ struct PlayingGame: Identifiable {
 /// The game list: import a folder, pick a game, set its text encoding.
 struct ContentView: View {
     @StateObject private var library = GameLibrary()
+    @AppStorage("hidpiText") private var hidpiText = false
     @State private var importing = false
     @State private var playing: PlayingGame?
     @State private var errorMessage: String?
@@ -16,6 +17,7 @@ struct ContentView: View {
     var body: some View {
         NavigationView {
             List {
+                Toggle("HiDPI text", isOn: $hidpiText)
                 Section(footer: Text("Copy game folders (with their .arc files) into Ethornell with the Files app or Finder, or import one.")) {
                     ForEach(library.games, id: \.self) { game in
                         Button {
@@ -67,7 +69,7 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(
             for: UIApplication.willEnterForegroundNotification)) { _ in library.refresh() }
         .fullScreenCover(item: $playing) { game in
-            GameScreen(library: library, game: game.name) { playing = nil }
+            GameScreen(library: library, game: game.name, hidpiText: hidpiText) { playing = nil }
                 .ignoresSafeArea()
                 .statusBarHidden(true)
         }
@@ -77,6 +79,7 @@ struct ContentView: View {
 struct GameScreen: UIViewControllerRepresentable {
     let library: GameLibrary
     let game: String
+    let hidpiText: Bool
     let onClose: () -> Void
 
     func makeUIViewController(context: Context) -> GameViewController {
@@ -84,6 +87,7 @@ struct GameScreen: UIViewControllerRepresentable {
             resourceRoot: library.gameDirectory(game),
             userRoot: library.userDirectory(game),
             gbk: library.isGBK(game),
+            hidpiText: hidpiText,
             onClose: onClose)
     }
 
