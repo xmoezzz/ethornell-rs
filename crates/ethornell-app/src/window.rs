@@ -766,7 +766,7 @@ impl ApplicationHandler for WindowApp {
                     runtime.api.performance_profile.end(changed);
                 }
                 window.pre_present_notify();
-                match renderer.render() {
+                match renderer.render(false) {
                     Ok(()) => {
                         if let Some(runtime) = runtime.as_mut() {
                             runtime.api.presentation_state = runtime

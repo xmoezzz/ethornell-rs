@@ -119,16 +119,6 @@ impl TextCacheKey {
     }
 }
 
-fn text_raster_scale(scale_x: f32, scale_y: f32) -> f32 {
-    if cfg!(target_os = "macos") {
-        // Round up to eighths to reuse rasterizations while resizing. Bound
-        // cached text textures to about four times their original pixel area.
-        (scale_x.max(scale_y).clamp(1.0, 2.0) * 8.0).ceil() / 8.0
-    } else {
-        1.0
-    }
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Vertex {
@@ -847,7 +837,9 @@ impl<'w> Renderer<'w> {
         }
     }
 
-    pub fn render(&mut self) -> Result<()> {
+    /// Present the submitted frame. With `hidpi_text`, rasterize text at the
+    /// viewport scale (up to 2×) while drawing it in game coordinates.
+    pub fn render(&mut self, hidpi_text: bool) -> Result<()> {
         self.check_gpu()?;
         if self.surface_suspended {
             return Ok(());
@@ -883,7 +875,7 @@ impl<'w> Renderer<'w> {
             .collect();
         draw_commands.sort_by_key(|(z, _)| *z);
         let (scale_x, scale_y, _, _) = self.viewport();
-        let raster_scale = text_raster_scale(scale_x, scale_y);
+        let raster_scale = text_raster_scale(hidpi_text, scale_x, scale_y);
         for (_, command) in draw_commands {
             let (
                 texture,
@@ -958,13 +950,14 @@ impl<'w> Renderer<'w> {
                 } => {
                     let raster_size = size * raster_scale;
                     let raster_pitch = line_height.map(|pitch| pitch * raster_scale);
-                    let raster_glow = glow.map(|mut glow| {
-                        glow.radius_x = (glow.radius_x as f32 * raster_scale).round() as u32;
-                        glow.radius_y = (glow.radius_y as f32 * raster_scale).round() as u32;
-                        glow
-                    });
+                    let raster_glow = glow.map(|glow| glow.at_raster_scale(raster_scale));
                     let key = TextCacheKey::new(
-                        &text, raster_size, raster_pitch, color, &styles, raster_glow,
+                        &text,
+                        raster_size,
+                        raster_pitch,
+                        color,
+                        &styles,
+                        raster_glow,
                     );
                     active_text_keys.insert(key.clone());
                     let handle = if let Some(handle) = self.text_cache.get(&key).cloned() {
@@ -1277,20 +1270,6 @@ mod viewport_tests {
             game_clip_to_scissor([-200.0, 0.0, 100.0, 960.0], 1440.0, 900.0, 1280.0, 960.0),
             None
         );
-    }
-
-    #[test]
-    fn text_raster_scale_tracks_the_macos_viewport() {
-        use super::text_raster_scale;
-
-        assert_eq!(text_raster_scale(0.8, 0.8), 1.0);
-        if cfg!(target_os = "macos") {
-            assert_eq!(text_raster_scale(1.4, 1.4), 1.5);
-            assert_eq!(text_raster_scale(1.5, 1.75), 1.75);
-            assert_eq!(text_raster_scale(3.0, 3.0), 2.0);
-        } else {
-            assert_eq!(text_raster_scale(2.0, 2.0), 1.0);
-        }
     }
 
     #[test]

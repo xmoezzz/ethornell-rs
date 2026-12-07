@@ -354,7 +354,9 @@ impl Renderer<'_> {
     pub fn set_cursor(&mut self, x: f32, y: f32) {
         self.cursor = Some([x, y]);
     }
-    pub fn render(&mut self) -> Result<()> {
+    /// Present the submitted frame. With `hidpi_text`, rasterize text at the
+    /// viewport scale (up to 2×) while drawing it in game coordinates.
+    pub fn render(&mut self, hidpi_text: bool) -> Result<()> {
         let mut commands = self.commands.clone();
         if let Some(notice) = self.notice.clone() {
             let background = match self.notice_texture.clone() {
@@ -463,6 +465,8 @@ impl Renderer<'_> {
         // Upload before beginning the scene; a Vita texture write waits for the
         // previous scene and must never invalidate current in-flight commands.
         let mut draws = Vec::new();
+        let (scale_x, scale_y, _, _) = self.viewport();
+        let raster_scale = text_raster_scale(hidpi_text, scale_x, scale_y);
         for c in commands {
             let c = if let RenderCommand::DrawText {
                 text,
@@ -478,6 +482,9 @@ impl Renderer<'_> {
             } = c
             {
                 FontProvider::require_coverage(&self.font, &text)?;
+                let size = size * raster_scale;
+                let line_height = line_height.map(|height| height * raster_scale);
+                let glow = glow.map(|glow| glow.at_raster_scale(raster_scale));
                 let key = TextKey {
                     text: text.clone(),
                     size: size.to_bits(),
@@ -514,8 +521,8 @@ impl Renderer<'_> {
                     texture: texture.id,
                     x,
                     y,
-                    width: texture.width as f32,
-                    height: texture.height as f32,
+                    width: texture.width as f32 / raster_scale,
+                    height: texture.height as f32 / raster_scale,
                     src_x: 0.,
                     src_y: 0.,
                     src_width: 1.,
@@ -678,6 +685,51 @@ mod tests {
     unsafe extern "C" fn end() -> i32 {
         0
     }
+
+    #[test]
+    fn native_text_rasterization_can_be_toggled() {
+        let font = FontProvider::load_system_cjk_font().unwrap();
+        let mut renderer = Renderer::new_native(
+            1280,
+            960,
+            font,
+            NativeGpu {
+                create,
+                update,
+                destroy,
+                begin,
+                draw,
+                end,
+            },
+        )
+        .unwrap();
+        renderer.set_virtual_size(640.0, 480.0);
+        renderer.submit(&[RenderCommand::DrawText {
+            text: "Text".into(),
+            x: 10.0,
+            y: 10.0,
+            color: [1.0; 4],
+            size: 24.0,
+            line_height: Some(32.0),
+            styles: Vec::new(),
+            glow: None,
+            clip: None,
+            z: 0,
+        }]);
+
+        for (hidpi_text, expected_size, expected_pitch) in [
+            (false, 24.0_f32, 32.0_f32),
+            (true, 48.0, 64.0),
+            (false, 24.0, 32.0),
+        ] {
+            renderer.render(hidpi_text).unwrap();
+            assert_eq!(renderer.text_cache.len(), 1);
+            let key = renderer.text_cache.keys().next().unwrap();
+            assert_eq!(key.size, expected_size.to_bits());
+            assert_eq!(key.line_height, Some(expected_pitch.to_bits()));
+        }
+    }
+
     #[test]
     fn console_draw_abi_preserves_affine_clip_sampling_and_constant_blend() {
         assert_eq!(std::mem::size_of::<NativeVertex>(), 24);

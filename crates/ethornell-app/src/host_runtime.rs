@@ -469,7 +469,7 @@ impl HostRuntime {
     pub fn show_console_notice(&mut self, text: Option<String>) -> Result<()> {
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.set_notice(text);
-            renderer.render()?;
+            renderer.render(false)?;
         }
         Ok(())
     }
@@ -864,7 +864,7 @@ impl HostRuntime {
         self.runtime.api.performance_profile.end(changed);
         #[cfg(target_os = "vita")]
         let render_start = Instant::now();
-        renderer.render()?;
+        renderer.render(false)?;
         #[cfg(target_os = "vita")]
         if update_start.elapsed() >= Duration::from_millis(80)
             && (self.last_slow_frame_log == 0
