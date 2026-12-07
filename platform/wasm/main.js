@@ -8,7 +8,7 @@ const status = (text) => ($("status").textContent = text);
 const MOVE = 1, DOWN = 2, UP = 3, KEY_DOWN = 4, KEY_UP = 5, WHEEL = 6, CANCEL = 7;
 const LEFT = 1, RIGHT = 2;
 
-// --- Settings (the chosen font) ------------------------------------------
+// --- Settings -----------------------------------------------------------
 
 const settings = new Promise((resolve, reject) => {
   const request = indexedDB.open("ethornell-settings", 1);
@@ -29,6 +29,15 @@ async function setting(key, value) {
 }
 
 let storedFont = null; // { name, bytes: ArrayBuffer }
+const hidpiText = $("hidpi-text");
+let hidpiTextChanged = false;
+hidpiText.addEventListener("change", () => {
+  hidpiTextChanged = true;
+  setting("hidpiText", hidpiText.checked).catch(() => {});
+});
+const restoreHidpiText = setting("hidpiText").then((enabled) => {
+  if (!hidpiTextChanged) hidpiText.checked = enabled === true;
+}).catch(() => {});
 
 async function showFont() {
   storedFont = (await setting("font").catch(() => null)) || null;
@@ -92,6 +101,7 @@ $("folder").addEventListener("change", async (event) => {
       status("No font available: choose a Japanese font file (for example NotoSansJP-Regular.otf).");
       return;
     }
+    await restoreHidpiText;
     await start(gameId, entries, font);
   } catch (error) {
     status(String(error));
@@ -143,6 +153,7 @@ async function start(gameId, entries, font) {
       paths: entries.map(({ path }) => path),
       font: font.bytes,
       gbk: $("gbk").checked,
+      hidpiText: hidpiText.checked,
       silent: !audio,
       sampleRate: audio ? audio.context.sampleRate : 48000,
       canvas: offscreen,

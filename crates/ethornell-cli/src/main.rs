@@ -22,6 +22,9 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "macos")]
+mod macos_launcher;
+
 #[derive(Debug, Parser)]
 #[command(name = "ethornell")]
 #[command(about = "Rust Ethornell / BURIKO General Interpreter runtime tools")]
@@ -35,6 +38,9 @@ struct Cli {
     /// BCS text encoding: sjis, gbk, or utf8. Overrides config.toml and ETHORNELL_TEXT_ENCODING.
     #[arg(long, global = true)]
     text_encoding: Option<ethornell_app::TextEncoding>,
+    /// Rasterize game text at high resolution. Overrides the macOS launcher setting.
+    #[arg(long, global = true, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    hidpi_text: Option<bool>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -318,14 +324,29 @@ impl MagicStats {
 fn play(
     game: Option<PathBuf>,
     text_encoding: Option<ethornell_app::TextEncoding>,
+    hidpi_text: Option<bool>,
 ) -> anyhow::Result<()> {
-    let Some(game) = game.or_else(ethornell_app::choose_game_folder) else {
-        return Ok(());
-    };
-    let result = GameRoot::new(game).map_err(anyhow::Error::from).and_then(|game_root| {
+    let result = (|| {
+        let default_hidpi_text = resolve_hidpi_text(hidpi_text)?;
+        let selected = match game {
+            Some(game) => Some((game, default_hidpi_text)),
+            None => {
+                #[cfg(target_os = "macos")]
+                let choice =
+                    macos_launcher::choose_game_folder(default_hidpi_text, hidpi_text.is_none());
+                #[cfg(not(target_os = "macos"))]
+                let choice =
+                    ethornell_app::choose_game_folder().map(|game| (game, default_hidpi_text));
+                choice
+            }
+        };
+        let Some((game, hidpi_text)) = selected else {
+            return Ok(());
+        };
         ethornell_app::run(ethornell_app::AppConfig {
             text_encoding,
-            game_root,
+            hidpi_text,
+            game_root: GameRoot::new(game)?,
             trace: false,
             fail_on_stub: false,
             force_text_test: false,
@@ -333,11 +354,39 @@ fn play(
             script: None,
         })
         .map_err(anyhow::Error::from)
-    });
+    })();
     if let Err(error) = &result {
         ethornell_app::show_error("Ethornell", &format!("{error:#}"));
     }
     result
+}
+
+fn resolve_hidpi_text(override_value: Option<bool>) -> anyhow::Result<bool> {
+    if let Some(value) = override_value {
+        return Ok(value);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use ethornell_app::launcher_settings::LauncherSettings;
+
+        if let Some(saved) = macos_launcher::saved_hidpi_text() {
+            return Ok(saved);
+        }
+        let exe = std::env::current_exe()?;
+        if let Some(macos) = exe.parent()
+            && macos.ends_with("MacOS")
+            && let Some(contents) = macos.parent()
+            && contents.ends_with("Contents")
+            && contents
+                .parent()
+                .and_then(Path::extension)
+                .is_some_and(|ext| ext == "app")
+        {
+            let settings = LauncherSettings::read(&contents.join("Resources/launcher.toml"))?;
+            return Ok(settings.hidpi_text);
+        }
+    }
+    Ok(false)
 }
 
 fn main() -> anyhow::Result<()> {
@@ -347,7 +396,7 @@ fn main() -> anyhow::Result<()> {
         bail!("a game folder and a subcommand cannot be combined");
     }
     let Some(command) = cli.command else {
-        return play(cli.game, cli.text_encoding);
+        return play(cli.game, cli.text_encoding, cli.hidpi_text);
     };
 
     match command {
@@ -431,6 +480,7 @@ fn main() -> anyhow::Result<()> {
             let game_root = GameRoot::new(game)?;
             ethornell_app::run(ethornell_app::AppConfig {
                 text_encoding: cli.text_encoding,
+                hidpi_text: resolve_hidpi_text(cli.hidpi_text)?,
                 game_root,
                 trace,
                 fail_on_stub,
@@ -1770,7 +1820,7 @@ fn print_disasm(
 }
 
 #[cfg(test)]
-mod encoding_cli_tests {
+mod cli_tests {
     use super::*;
     use ethornell_app::TextEncoding;
 
@@ -1792,5 +1842,19 @@ mod encoding_cli_tests {
             Cli::try_parse_from(["ethornell", "--text-encoding", "utf8", "game"]).unwrap().text_encoding,
             Some(TextEncoding::Utf8),
         );
+    }
+
+    #[test]
+    fn hidpi_option_accepts_an_explicit_bundle_override() {
+        let cli = Cli::try_parse_from(["ethornell", "game"]).unwrap();
+        assert_eq!(cli.hidpi_text, None);
+
+        let cli = Cli::try_parse_from(["ethornell", "--hidpi-text", "game"]).unwrap();
+        assert_eq!(cli.hidpi_text, Some(true));
+
+        let cli =
+            Cli::try_parse_from(["ethornell", "run", "--game", "game", "--hidpi-text=false"])
+                .unwrap();
+        assert_eq!(cli.hidpi_text, Some(false));
     }
 }

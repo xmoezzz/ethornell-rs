@@ -131,7 +131,9 @@ async function start(message) {
   files.push(...message.files);
   const listing = message.files.map((file, index) => [message.paths[index], file.size]);
   const saves = await loadSaves(gameId);
-  engine = new WebEngine(listing, saves, new Uint8Array(message.font), message.gbk, message.silent);
+  engine = new WebEngine(
+    listing, saves, new Uint8Array(message.font), message.gbk, message.silent, message.hidpiText,
+  );
   canvas = message.canvas;
   canvas.width = message.width;
   canvas.height = message.height;

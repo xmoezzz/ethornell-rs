@@ -17,6 +17,7 @@ import android.provider.Settings;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.ListView;
+import android.widget.Switch;
 import android.widget.TextView;
 
 import androidx.documentfile.provider.DocumentFile;
@@ -49,6 +50,9 @@ public final class LauncherActivity extends Activity {
         TextView hint = findViewById(R.id.hint);
         hint.setText(getString(R.string.games_folder_hint, library.gamesDir().getAbsolutePath()));
         empty = findViewById(R.id.empty);
+        Switch hidpiText = findViewById(R.id.hidpi_text);
+        hidpiText.setChecked(library.hidpiText());
+        hidpiText.setOnCheckedChangeListener((button, checked) -> library.setHidpiText(checked));
 
         Button linkButton = findViewById(R.id.link_button);
         linkButton.setOnClickListener(v -> checkDirectAccess(null));

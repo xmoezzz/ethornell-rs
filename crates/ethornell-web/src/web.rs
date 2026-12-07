@@ -188,6 +188,7 @@ impl WebEngine {
         font: Vec<u8>,
         gbk: bool,
         silent: bool,
+        hidpi_text: bool,
     ) -> Result<WebEngine, JsValue> {
         install_panic_hook();
         clock::install(browser_clock);
@@ -215,6 +216,7 @@ impl WebEngine {
             font_data: Some(font),
             font_face_index: 0,
             gbk,
+            hidpi_text,
             backend: 0,
             strict: false,
             trace: false,

@@ -897,6 +897,8 @@ dependencies = [
  "core-foundation",
  "ethornell-core",
  "ethornell-image",
+ "objc2-core-graphics",
+ "objc2-quartz-core",
  "raw-window-handle",
  "tracing",
  "ttf-parser",

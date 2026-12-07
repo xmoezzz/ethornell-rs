@@ -19,6 +19,10 @@ ethornell-image = { path = "../ethornell-image" }
 ab_glyph.workspace = true
 ttf-parser.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGColorSpace"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CAMetalLayer", "objc2-core-graphics"] }
+
 [target.'cfg(target_os = "ios")'.dependencies]
 core-foundation = "0.10"
 

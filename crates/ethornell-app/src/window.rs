@@ -31,6 +31,7 @@ struct WindowApp {
     text: Option<String>,
     image_size: Option<(u32, u32)>,
     runtime: Option<RuntimeEngine>,
+    hidpi_text: bool,
     graphics: Option<Graphics>,
     audio: AudioSystem,
     cursor_surface_pos: Option<(f32, f32)>,
@@ -780,7 +781,7 @@ impl ApplicationHandler for WindowApp {
                 }
                 if !cfg!(target_os = "macos") || (!*occluded && renderer.needs_present()) {
                     window.pre_present_notify();
-                    if let Err(err) = renderer.render() {
+                    if let Err(err) = renderer.render(self.hidpi_text) {
                         tracing::error!(%err, "render failed");
                         if let Ok(mut slot) = failure.lock() {
                             *slot = Some(err.to_string());
@@ -930,6 +931,7 @@ pub(super) fn run_window(
     text: Option<String>,
     bgm: Option<Vec<u8>>,
     runtime: Option<RuntimeEngine>,
+    hidpi_text: bool,
 ) -> Result<()> {
     let font = snapshot::load_default_font()?;
     let _font_session = snapshot::enter_font_session(&font);
@@ -951,6 +953,7 @@ pub(super) fn run_window(
         image,
         text,
         runtime,
+        hidpi_text,
         audio,
         graphics: None,
         cursor_surface_pos: None,

@@ -15,6 +15,8 @@ final class NativeEngine {
 
     private NativeEngine() {}
 
+    static final int CONFIG_HIDPI_TEXT = 1 << 3;
+
     // Input kinds of EthornellInputV1.
     static final int INPUT_MOVE = 1;
     static final int INPUT_BUTTON_DOWN = 2;
