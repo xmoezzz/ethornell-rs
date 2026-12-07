@@ -1,6 +1,7 @@
 //! Native-console host shared by libnx and VitaSDK. The engine's VM, native
 //! display tree, resource decoder, text rasterizer and Kira mixer stay shared.
 use ethornell_app::host_runtime::{HostConfig, HostRuntime};
+use ethornell_app::launcher_settings::LauncherSettings;
 use ethornell_render::{NativeDraw, NativeGpu, Renderer};
 use std::{
     cell::RefCell,
@@ -56,6 +57,11 @@ pub unsafe extern "C" fn ethornell_console_create(
         let game = PathBuf::from(unsafe { string(game) }?);
         let user = PathBuf::from(unsafe { string(saves) }?);
         let font = PathBuf::from(unsafe { string(font) }?);
+        let settings = match user.parent() {
+            Some(dir) => LauncherSettings::read(&dir.join("launcher.toml"))
+                .map_err(|error| error.to_string())?,
+            None => LauncherSettings::default(),
+        };
         std::fs::create_dir_all(&user).map_err(|e| e.to_string())?;
         // Unattended test runs: an input script beside the game directory.
         let script = game
@@ -70,6 +76,7 @@ pub unsafe extern "C" fn ethornell_console_create(
             font_data: None,
             font_face_index: 0,
             gbk: false,
+            hidpi_text: settings.hidpi_text,
             backend: 0,
             strict: true,
             trace: false,

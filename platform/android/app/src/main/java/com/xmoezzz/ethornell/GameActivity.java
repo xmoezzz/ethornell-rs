@@ -108,6 +108,7 @@ public final class GameActivity extends Activity
         File root = library.gameDir(game);
         File user = library.userDir(game);
         int encoding = library.textEncoding(game);
+        int flags = library.hidpiText() ? NativeEngine.CONFIG_HIDPI_TEXT : 0;
         setTitle(game);
 
         engineThread = new HandlerThread("ethornell-engine");
@@ -120,7 +121,7 @@ public final class GameActivity extends Activity
             }
             NativeEngine.nativeInit(getApplicationContext());
             handle = NativeEngine.nativeCreate(
-                    root.getAbsolutePath(), user.getAbsolutePath(), "", encoding, 0);
+                    root.getAbsolutePath(), user.getAbsolutePath(), "", encoding, flags);
             if (handle == 0) {
                 fail(NativeEngine.nativeLastError());
                 return;

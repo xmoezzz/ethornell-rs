@@ -29,7 +29,7 @@ final class Engine {
     private(set) var handle: UInt64 = 0
     private var generation: UInt64 = 0
 
-    init(resourceRoot: URL, userRoot: URL, gbk: Bool) throws {
+    init(resourceRoot: URL, userRoot: URL, gbk: Bool, hidpiText: Bool) throws {
         let status = Engine.withStringV1(resourceRoot.path) { resource in
             Engine.withStringV1(userRoot.path) { user in
                 var config = EthornellConfigV1(
@@ -41,7 +41,7 @@ final class Engine {
                     text_encoding: gbk ? 1 : 0,
                     font_face_index: 0,
                     backend: 0,
-                    flags: 0,
+                    flags: hidpiText ? ETHORNELL_CONFIG_HIDPI_TEXT : 0,
                     reserved: (0, 0, 0, 0))
                 return ethornell_ios_create(&config, &handle)
             }
