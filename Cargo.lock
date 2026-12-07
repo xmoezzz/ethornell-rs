@@ -1675,6 +1675,9 @@ dependencies = [
  "ethornell-image",
  "ethornell-script",
  "ethornell-vm",
+ "objc2 0.6.4",
+ "objc2-app-kit",
+ "objc2-foundation",
  "serde",
  "serde_json",
 ]

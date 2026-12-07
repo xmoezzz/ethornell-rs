@@ -40,10 +40,12 @@ above 1×, it rasterizes text at a higher resolution and draws it in game
 coordinates. The setting applies when starting a game.
 
 - Desktop: pass `--hidpi-text` to `ethornell`. Use `--hidpi-text=false` to force it off.
-- macOS bundle: set `hidpi_text = true` in `platform/macos/launcher.toml`
+- macOS: check **HiDPI text** at the bottom of the game folder picker and click
+  **Play**. The launcher remembers this choice. For a bundle default, set
+  `hidpi_text = true` in `platform/macos/launcher.toml`
   before packaging. The packager places it at
-  `Ethornell.app/Contents/Resources/launcher.toml`. Command-line values
-  override the bundle default.
+  `Ethornell.app/Contents/Resources/launcher.toml`. Command-line values take
+  precedence, followed by the saved choice and then the bundle default.
 - iOS and Android: use **HiDPI text** on the game list. The app remembers
   the setting across launches.
 - Web: use **HiDPI text** under **Options**. The browser stores it for the
