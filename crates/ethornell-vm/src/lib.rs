@@ -431,10 +431,10 @@ pub trait SysApi {
         true
     }
 
-    /// Policy-aware writeability probe used instead of a direct temporary-file
-    /// write when direct filesystem fallbacks are disabled. Never expand roots.
-    fn probe_directory_writable(&mut self, _path: &str) -> bool {
-        false
+    /// Hosts with virtual roots resolve the script directory before probing it.
+    fn probe_directory_writable(&mut self, path: &str) -> bool {
+        self.allow_direct_filesystem_fallback()
+            && ethornell_core::directory_is_readable_and_writable(std::path::Path::new(path))
     }
 
     /// Opt in to pre-dispatch interception. Desktop hosts retain synchronous
@@ -9982,18 +9982,7 @@ impl Vm {
             }
             (0x81, 0x2f) => {
                 let path = self.pop_string_lossy()?;
-                let directory = std::path::Path::new(&path);
-                let test_path = directory.join(format!("BGI{:08x}.tmp", self.trace_id));
-                let direct = api.allow_direct_filesystem_fallback();
-                let writable = if direct {
-                    std::fs::write(&test_path, []).is_ok()
-                } else {
-                    api.probe_directory_writable(&path)
-                };
-                if writable && direct {
-                    let _ = std::fs::remove_file(test_path);
-                }
-                Value::Int(i32::from(writable))
+                Value::Int(i32::from(api.probe_directory_writable(&path)))
             }
             (0x81, 0x30) => {
                 // Target native pop order from sub_48BAB0 is:

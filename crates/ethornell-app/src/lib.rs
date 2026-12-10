@@ -23598,7 +23598,7 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
         }
         runtime_file_path_from_root(&self.manager, &self.native_root, path)
             .as_deref()
-            .is_some_and(platform::test_path_writable)
+            .is_some_and(ethornell_core::directory_is_readable_and_writable)
     }
     fn begin_host_request(
         &mut self,

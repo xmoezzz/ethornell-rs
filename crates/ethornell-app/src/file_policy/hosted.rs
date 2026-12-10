@@ -477,13 +477,6 @@ impl FilePolicy {
     }
     pub fn probe_writable(&self, name: &str) -> io::Result<()> {
         let normalized = user_data_alias(name);
-        if name.replace('\\', "/").starts_with("bgi-resource/")
-            && normalized.starts_with("bgi-user/")
-        {
-            // As on Unix: materialize the user-side UserData directory.
-            let marker = format!("{}/.probe-parent", normalized.trim_end_matches('/'));
-            self.hosted.user_target(&marker, true)?;
-        }
         if normalized.starts_with("bgi-resource/") {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
@@ -493,11 +486,16 @@ impl FilePolicy {
             .user_tree
             .lock()
             .map_err(|_| io::Error::other("user tree"))?;
-        if tree.is_dir(&key) {
-            Ok(())
-        } else {
-            Err(not_found())
+        // Directories are virtual in this backend. A missing chain can be
+        // created and removed exactly when no component is an existing file.
+        if Path::new(&key)
+            .ancestors()
+            .filter_map(Path::to_str)
+            .any(|part| tree.files.contains_key(part))
+        {
+            return Err(io::Error::from(io::ErrorKind::NotADirectory));
         }
+        Ok(())
     }
     pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         let (from_key, from_actual) = self.hosted.user_target(from, false)?;
