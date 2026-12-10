@@ -540,7 +540,9 @@ pub fn run(config: AppConfig) -> Result<()> {
         .force_text_test
         .then(|| "こんにちは\nHello Ethornell".to_string());
     if headless {
-        run_headless("ethornell-rs runtime", image, text, bgm.ok(), runtime)
+        snapshot::with_font_fallback(&font, &ethornell_render::FontFallback::system(), || {
+            run_headless("ethornell-rs runtime", image, text, bgm.ok(), runtime)
+        })
     } else {
         let mut runtime = runtime;
         if let Some(runtime) = runtime.as_mut() {

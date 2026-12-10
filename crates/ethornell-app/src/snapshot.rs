@@ -126,7 +126,7 @@ pub(crate) fn enter_font_session(font: &FontArc) -> FontSessionGuard {
     enter_font_session_with_fallback(font, None)
 }
 
-fn enter_font_session_with_fallback(font: &FontArc, fallback: Option<FontFallback>) -> FontSessionGuard {
+pub(super) fn enter_font_session_with_fallback(font: &FontArc, fallback: Option<FontFallback>) -> FontSessionGuard {
     FontSessionGuard {
         previous: SESSION_FONT.with(|s| s.replace(Some(font.clone()))),
         previous_fallback: SESSION_FONT_FALLBACK.with(|s| s.replace(fallback)),
@@ -2570,6 +2570,22 @@ mod font_session_tests {
                 !take_missing_glyphs(),
                 "previous session must not poison this font"
             );
+        });
+    }
+
+    #[cfg(feature = "desktop-window")]
+    #[test]
+    fn desktop_missing_choice_glyphs_are_drawn_with_system_fonts() {
+        let font = FontProvider::load_system_cjk_font().unwrap();
+        let primary = missing_font(&font);
+        with_font_fallback(&primary, &FontFallback::system(), || {
+            let text = "中文";
+            let mut image = new_raster(96, 40).unwrap();
+            let (end_x, _) =
+                rasterize_bitmap_text(&mut image, text, 0, 0, 24.0, 0.0, 100.0, [1.0; 4]);
+            assert_eq!(end_x, measure_text_advance(text, 24.0, 0.0));
+            assert!(end_x > 0 && image.rgba.chunks_exact(4).any(|pixel| pixel[3] != 0));
+            assert!(!take_missing_glyphs());
         });
     }
 

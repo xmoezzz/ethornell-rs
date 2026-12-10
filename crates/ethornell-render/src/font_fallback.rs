@@ -34,7 +34,6 @@ impl ResolvedGlyph<'_> {
 }
 
 impl FontFallback {
-    #[cfg(any(target_os = "ios", test))]
     pub(crate) fn new(
         strict: bool,
         find_face: impl Fn(char) -> Option<FontArc> + Send + Sync + 'static,
@@ -44,6 +43,20 @@ impl FontFallback {
             find_face: Box::new(find_face),
             resolved: Mutex::new(HashMap::new()),
         })))
+    }
+
+    /// Reuse installed faces across missing characters for the lifetime of this game.
+    pub fn system() -> Self {
+        let faces = Mutex::new(Vec::<FontArc>::new());
+        Self::new(true, move |ch| {
+            let mut faces = faces.lock().ok()?;
+            if let Some(face) = faces.iter().find(|face| FontProvider::can_draw(face, ch)) {
+                return Some(face.clone());
+            }
+            let face = FontProvider::system_fallback_for(ch)?;
+            faces.push(face.clone());
+            Some(face)
+        })
     }
 
     #[cfg(target_os = "ios")]
@@ -82,10 +95,7 @@ impl FontFallback {
             resolved
                 .entry(ch)
                 .or_insert_with(|| {
-                    let face = (state.find_face)(ch).filter(|font| {
-                        let id = font.glyph_id(ch);
-                        id.0 != 0 && (ch.is_whitespace() || font.outline(id).is_some())
-                    });
+                    let face = (state.find_face)(ch).filter(|font| FontProvider::can_draw(font, ch));
                     if face.is_none() && !state.strict {
                         tracing::warn!(
                             codepoint = u32::from(ch),
