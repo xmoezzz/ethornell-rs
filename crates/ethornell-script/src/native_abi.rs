@@ -35,7 +35,31 @@ pub enum NativeAbiProfile {
     ModernFused,
 }
 
+/// BP 6C pushes the byte count first in engines with the four-result handler.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GetcharLayout {
+    #[default]
+    Legacy,
+    WithByteCount,
+}
+
+impl GetcharLayout {
+    pub fn outputs(self) -> usize {
+        match self {
+            Self::Legacy => 3,
+            Self::WithByteCount => 4,
+        }
+    }
+}
+
 impl NativeAbiProfile {
+    pub fn getchar_layout(self) -> GetcharLayout {
+        match self {
+            Self::Modern | Self::ModernFused => GetcharLayout::WithByteCount,
+            _ => GetcharLayout::Legacy,
+        }
+    }
+
     pub fn supports_window_text_extent(self) -> bool {
         matches!(self, Self::HaremKingdom | Self::HoukagoFd | Self::Modern | Self::ModernFused)
     }

@@ -1094,7 +1094,7 @@ pub const BP_OPCODE_SPECS: &[BpOpcodeSpec] = &[
     BpOpcodeSpec {
         code: 0x6C,
         symbol: "getchar",
-        stack_effect: "1 -> 3",
+        stack_effect: "1 -> 3 or 4 (engine layout)",
         immediate: "none",
         description: "Read one Shift-JIS character at the pointer; push the character code, a double-byte flag, then a line-start/delimiter-class flag (table at 0x4E50A4).",
         confidence: "high",

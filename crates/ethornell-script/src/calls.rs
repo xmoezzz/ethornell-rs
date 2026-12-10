@@ -247,6 +247,11 @@ impl StackEffectState {
             return;
         }
 
+        if let Some(layout) = instruction.opcode.getchar_layout() {
+            self.pop(1);
+            self.push(layout.outputs());
+            return;
+        }
         match instruction.opcode.name() {
             "push_byte" | "push_word" | "push_dword" | "push_base_offset" | "push_string"
             | "push_offset" | "load_base" => self.push(1),
@@ -307,7 +312,6 @@ fn builtin_stack_effect(name: &str) -> Option<(usize, usize)> {
         "memrepeat" => (4, 0),
         "memfind" | "strreplace" => (4, 1),
         "strlen" | "malloc" | "free" | "engine_state" | "clipboard_set" => (1, 1),
-        "getchar" => (1, 3),
         "tolower" | "set_memory_mode" | "message_box" | "show_number" => (1, 0),
         "sprintf" => (2, 0),
         "addmemboundary" => (3, 1),
