@@ -279,10 +279,36 @@ impl NativeRuntimeProfile {
     }
 }
 
+pub struct NativeProfileResolution {
+    profile: NativeRuntimeProfile,
+    pending_api_profile: Option<script_api_profile::PendingProfile>,
+    missing_layout: Option<EthornellError>,
+}
+
+impl NativeProfileResolution {
+    fn confirm(self) -> Result<(NativeRuntimeProfile, Option<script_api_profile::PendingProfile>)> {
+        if let Some(error) = self.missing_layout {
+            return Err(error);
+        }
+        Ok((self.profile, self.pending_api_profile))
+    }
+
+    /// Retain version-derived opcode layouts when the full runtime ABI is unavailable.
+    pub fn for_bp_inspection(self) -> (ethornell_vm::NativeAbiProfile, GetcharLayout) {
+        if let Some(error) = self.missing_layout {
+            tracing::warn!(%error, "using the default BP grammar for inspection");
+        }
+        (self.profile.abi, self.profile.getchar_layout())
+    }
+
+    pub fn for_bp_execution(self) -> Result<(ethornell_vm::NativeAbiProfile, GetcharLayout)> {
+        let (profile, _) = self.confirm()?;
+        Ok((profile.abi, profile.getchar_layout()))
+    }
+}
+
 /// Use the runtime's engine identification when inspecting archived or extracted BP scripts.
-pub fn game_bp_profile(
-    manager: &ResourceManager,
-) -> Result<(ethornell_vm::NativeAbiProfile, GetcharLayout)> {
+pub fn game_bp_profile(manager: &ResourceManager) -> Result<NativeProfileResolution> {
     // Inspection also accepts archive sets without an IPL. Use the same
     // language view as startup whenever the set does provide one.
     let view = manager
@@ -294,8 +320,7 @@ pub fn game_bp_profile(
         .map(|entry| manager.read_by_entry_decoded(&entry))
         .transpose()?
         .unwrap_or_default();
-    let (profile, _) = confirmed_native_profile(manager, "system.arc:ipl._bp", &bootstrap)?;
-    Ok((profile.abi, profile.getchar_layout()))
+    resolve_native_profile(manager, "system.arc:ipl._bp", &bootstrap)
 }
 
 fn confirmed_native_profile(
@@ -303,29 +328,43 @@ fn confirmed_native_profile(
     script: &str,
     bootstrap: &[u8],
 ) -> Result<(NativeRuntimeProfile, Option<script_api_profile::PendingProfile>)> {
+    resolve_native_profile(manager, script, bootstrap)?.confirm()
+}
+
+fn resolve_native_profile(
+    manager: &ResourceManager,
+    script: &str,
+    bootstrap: &[u8],
+) -> Result<NativeProfileResolution> {
     let resource_profile = resource_native_profile(manager, bootstrap);
-    let mut profile = resource_profile.unwrap_or_default();
-    let unavailable = match native_profile::apply(manager, &mut profile)? {
-        native_profile::ProfileInspection::Confirmed => return Ok((profile, None)),
+    let mut resolution = NativeProfileResolution {
+        profile: resource_profile.unwrap_or_default(),
+        pending_api_profile: None,
+        missing_layout: None,
+    };
+    let unavailable = match native_profile::apply(manager, &mut resolution.profile)? {
+        native_profile::ProfileInspection::Confirmed => return Ok(resolution),
         native_profile::ProfileInspection::Unavailable(error) => error,
     };
     if resource_profile.is_some() {
-        return Ok((profile, None));
+        return Ok(resolution);
     }
     match script_api_profile::detect(manager, script, bootstrap) {
         Ok(Some((mut selected, pending))) => {
-            selected.known_getchar_layout = profile.known_getchar_layout;
-            selected.display_modes = profile.display_modes;
-            return Ok((selected, pending));
+            selected.known_getchar_layout = resolution.profile.known_getchar_layout;
+            selected.display_modes = resolution.profile.display_modes;
+            resolution.profile = selected;
+            resolution.pending_api_profile = pending;
+            return Ok(resolution);
         }
         Err(error) => tracing::warn!(%error, "could not analyze BP modules for API set selection"),
         Ok(None) => {}
     }
-    if let Some(error) = unavailable {
-        return Err(error);
+    if unavailable.is_none() {
+        tracing::warn!(abi = ?resolution.profile.abi, "retaining legacy default profile without confirmed layout");
     }
-    tracing::warn!(abi = ?profile.abi, "retaining legacy default profile without confirmed layout");
-    Ok((profile, None))
+    resolution.missing_layout = unavailable;
+    Ok(resolution)
 }
 
 fn resource_native_profile(manager: &ResourceManager, bootstrap: &[u8]) -> Option<NativeRuntimeProfile> {

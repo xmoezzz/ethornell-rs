@@ -1176,7 +1176,7 @@ fn run_vm_trace(
     } else {
         manager.read_decoded(script)?
     };
-    let (abi, layout) = ethornell_app::game_bp_profile(&manager)?;
+    let (abi, layout) = ethornell_app::game_bp_profile(&manager)?.for_bp_execution()?;
     let program = ethornell_script::parse_bp_program_with_layout(
         Some(script.to_string()),
         &bytes,
@@ -1416,6 +1416,7 @@ fn run_decompile(
         .as_ref()
         .map(ethornell_app::game_bp_profile)
         .transpose()?
+        .map(ethornell_app::NativeProfileResolution::for_bp_inspection)
         .unwrap_or_default();
     let program = ethornell_script::parse_bp_program_with_layout(Some(label), &bytes, abi, layout);
     let text = decompile_bp(&program, &DecompileOptions { limit, show_stack });
@@ -1432,7 +1433,7 @@ fn run_call_catalog(
     limit_scripts: Option<usize>,
 ) -> anyhow::Result<()> {
     let manager = ResourceManager::open_game(&game)?;
-    let (abi, layout) = ethornell_app::game_bp_profile(&manager)?;
+    let (abi, layout) = ethornell_app::game_bp_profile(&manager)?.for_bp_inspection();
     let mut sites = Vec::<CallSite>::new();
     let mut inferred_arg_counts = Vec::new();
     let mut script_count = 0usize;
@@ -1579,7 +1580,7 @@ fn run_call_sites(
     decompiled: bool,
 ) -> anyhow::Result<()> {
     let manager = ResourceManager::open_game(game)?;
-    let (abi, layout) = ethornell_app::game_bp_profile(&manager)?;
+    let (abi, layout) = ethornell_app::game_bp_profile(&manager)?.for_bp_inspection();
     let mut programs = Vec::new();
     if let Some(script) = script {
         let bytes = if let Some(archive) = archive {
