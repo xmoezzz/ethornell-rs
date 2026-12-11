@@ -80,6 +80,18 @@ impl NativeVersion {
         Ok(result)
     }
 
+    // BP 6C gained the byte-count result in engine 1.654. Both layouts occur
+    // under Compatibility 1.72 (OpenBGI Opcode_Getchar_653).
+    fn getchar_layout(self) -> Option<GetcharLayout> {
+        self.engine.map(|version| {
+            if version >= [1, 654, 0, 0] {
+                GetcharLayout::WithByteCount
+            } else {
+                GetcharLayout::Legacy
+            }
+        })
+    }
+
     fn fused(self, width: usize, complete: bool, compact: bool) -> Result<bool> {
         // 1.685.3 and NSM 1.686.4 omit D4..DF, unlike Triple Pairing 1.687.
         // All three have the x64 E2/E8..EA/F0..F2/F4/F5/F7..FB fused family
@@ -546,6 +558,7 @@ fn inspect(bytes: &[u8]) -> Result<Option<Capabilities>> {
 enum ExecutableCapabilities {
     Confirmed(Capabilities),
     Unavailable {
+        version: NativeVersion,
         error: Option<EthornellError>,
         display_modes: Option<[(i32, i32); 16]>,
     },
@@ -572,11 +585,12 @@ where
             }
         }
     }
-    if let Some(caps) = detected {
+    if let Some(mut caps) = detected {
         for (name, version, error, _) in deferred_missing {
             if !versions_compatible(caps.version, version) {
                 return Err(unsupported("conflicting native executable configurations"));
             }
+            caps.version.engine = caps.version.engine.or(version.engine);
             tracing::warn!(
                 executable = %name,
                 ?version,
@@ -603,7 +617,7 @@ where
         }
         error.get_or_insert(missing);
     }
-    Ok(ExecutableCapabilities::Unavailable { error, display_modes })
+    Ok(ExecutableCapabilities::Unavailable { version: identity, error, display_modes })
 }
 
 pub(super) enum ProfileInspection {
@@ -666,9 +680,16 @@ pub(super) fn apply(
         remaining = remaining.saturating_sub(bytes.len() as u64);
         inspect_outcome(&bytes)
     })?;
+    let version = match &detected {
+        ExecutableCapabilities::Confirmed(caps) => caps.version,
+        ExecutableCapabilities::Unavailable { version, .. } => *version,
+    };
+    if let Some(layout) = version.getchar_layout() {
+        profile.known_getchar_layout = Some(layout);
+    }
     let caps = match detected {
         ExecutableCapabilities::Confirmed(caps) => caps,
-        ExecutableCapabilities::Unavailable { error, display_modes } => {
+        ExecutableCapabilities::Unavailable { error, display_modes, .. } => {
             profile.display_modes = display_modes;
             return Ok(ProfileInspection::Unavailable(error));
         }
@@ -791,8 +812,8 @@ mod tests {
                 })
             })
             .unwrap(),
-            ExecutableCapabilities::Unavailable { error: Some(error), display_modes: Some(sizes) }
-                if sizes == display_modes && error.to_string().contains("unrecognized BP pointer layout")
+            ExecutableCapabilities::Unavailable { version, error: Some(error), display_modes: Some(sizes) }
+                if version == v169 && sizes == display_modes && error.to_string().contains("unrecognized BP pointer layout")
         ));
 
         // A companion without a dispatch table that declares a conflicting version must error
@@ -834,6 +855,22 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn getchar_layout_changes_at_engine_1_654_under_the_same_compatibility() {
+        for (engine, layout) in [
+            ("1.653.3", GetcharLayout::Legacy),
+            ("1.654", GetcharLayout::WithByteCount),
+            ("1.654.3", GetcharLayout::WithByteCount),
+            ("1.656.2", GetcharLayout::WithByteCount),
+        ] {
+            let declaration = format!("Version : {engine} - Compatibility : 1.72");
+            let version = NativeVersion::read(None, Some(&declaration)).unwrap();
+            assert_eq!(version.getchar_layout(), Some(layout), "{engine}");
+        }
+        let compatibility_only = NativeVersion { engine: None, compatibility: Some([1, 72]) };
+        assert_eq!(compatibility_only.getchar_layout(), None);
     }
 
     #[test]

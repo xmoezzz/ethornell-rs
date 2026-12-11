@@ -65,6 +65,7 @@ enum Command {
     },
     Decompile {
         file: Option<PathBuf>,
+        /// Read the engine layout from this game, including when inspecting an extracted file.
         #[arg(long)]
         game: Option<PathBuf>,
         #[arg(long)]
@@ -1175,10 +1176,19 @@ fn run_vm_trace(
     } else {
         manager.read_decoded(script)?
     };
-    let program = parse_bp_program(Some(script.to_string()), &bytes);
+    let (abi, layout) = ethornell_app::game_bp_profile(&manager)?.for_bp_execution()?;
+    let program = ethornell_script::parse_bp_program_with_layout(
+        Some(script.to_string()),
+        &bytes,
+        abi,
+        layout,
+    );
     let mut vm = ethornell_vm::Vm::new();
+    vm.set_native_abi_profile(abi);
     let mut api = VmTraceApi {
-        manager: ResourceManager::open_game(&game)?,
+        manager,
+        abi,
+        layout,
         fallback: ethornell_vm::TraceApi,
     };
     let report = vm.run(
@@ -1209,11 +1219,24 @@ fn run_vm_trace(
 }
 
 struct VmTraceApi {
+    abi: ethornell_vm::NativeAbiProfile,
+    layout: ethornell_script::native_abi::GetcharLayout,
     manager: ResourceManager,
     fallback: ethornell_vm::TraceApi,
 }
 
 impl ethornell_vm::SysApi for VmTraceApi {
+    fn load_program(&mut self, archive: &str, file: &str) -> Option<ethornell_script::BpProgram> {
+        let entry = find_vm_resource(&self.manager, archive, file)?;
+        let bytes = self.manager.read_by_entry_decoded(&entry).ok()?;
+        Some(ethornell_script::parse_bp_program_with_layout(
+            Some(format!("{archive}:{file}")),
+            &bytes,
+            self.abi,
+            self.layout,
+        ))
+    }
+
     fn call_sys(
         &mut self,
         call: &mut ethornell_vm::NativeCallFrame,
@@ -1221,29 +1244,6 @@ impl ethornell_vm::SysApi for VmTraceApi {
         let (group, id) = (call.group(), call.id());
         let stack = call.args_mut();
         match (group, id) {
-            (0x80, 0x40) => {
-                let file = pop_vm_string(stack).unwrap_or_else(|| "<unknown>".into());
-                let archive = pop_vm_string(stack).unwrap_or_else(|| "<unknown>".into());
-                let bytes = self
-                    .manager
-                    .read_decoded_from_archive(&archive, &file)
-                    .map_err(|err| ethornell_vm::VmError::Runtime(err.to_string()))?;
-                let program = parse_bp_program(Some(format!("{archive}:{file}")), &bytes);
-                return Ok(ethornell_vm::Value::Program(std::sync::Arc::new(program)));
-            }
-            (0x80, 0x44) => {
-                for _ in 0..3 {
-                    let _ = stack.pop();
-                }
-                let file = pop_vm_string(stack).unwrap_or_else(|| "<unknown>".into());
-                let archive = pop_vm_string(stack).unwrap_or_else(|| "<unknown>".into());
-                let bytes = self
-                    .manager
-                    .read_decoded_from_archive(&archive, &file)
-                    .map_err(|err| ethornell_vm::VmError::Runtime(err.to_string()))?;
-                let program = parse_bp_program(Some(format!("{archive}:{file}")), &bytes);
-                return Ok(ethornell_vm::Value::Program(std::sync::Arc::new(program)));
-            }
             (0x80, 0x34) => {
                 let file = pop_vm_string(stack).unwrap_or_else(|| "<unknown>".into());
                 let archive = pop_vm_string(stack).unwrap_or_default();
@@ -1389,15 +1389,17 @@ fn run_decompile(
     limit: Option<usize>,
     show_stack: bool,
 ) -> anyhow::Result<()> {
+    let manager = game.map(ResourceManager::open_game).transpose()?;
     let (label, bytes) = if let Some(file) = file {
         (
             file.display().to_string(),
             std::fs::read(&file).with_context(|| format!("read {}", file.display()))?,
         )
     } else {
-        let game = game.context("decompile requires <file> or --game <dir> --script <name>")?;
+        let manager = manager
+            .as_ref()
+            .context("decompile requires <file> or --game <dir> --script <name>")?;
         let script = script.context("decompile --game requires --script <name>")?;
-        let manager = ResourceManager::open_game(game)?;
         let bytes = if let Some(archive) = archive {
             manager.read_decoded_from_archive(&archive, &script)?
         } else {
@@ -1410,7 +1412,13 @@ fn run_decompile(
         println!("{text}");
         return Ok(());
     }
-    let program = parse_bp_program(Some(label), &bytes);
+    let (abi, layout) = manager
+        .as_ref()
+        .map(ethornell_app::game_bp_profile)
+        .transpose()?
+        .map(ethornell_app::NativeProfileResolution::for_bp_inspection)
+        .unwrap_or_default();
+    let program = ethornell_script::parse_bp_program_with_layout(Some(label), &bytes, abi, layout);
     let text = decompile_bp(&program, &DecompileOptions { limit, show_stack });
     println!("{text}");
     Ok(())
@@ -1425,6 +1433,7 @@ fn run_call_catalog(
     limit_scripts: Option<usize>,
 ) -> anyhow::Result<()> {
     let manager = ResourceManager::open_game(&game)?;
+    let (abi, layout) = ethornell_app::game_bp_profile(&manager)?.for_bp_inspection();
     let mut sites = Vec::<CallSite>::new();
     let mut inferred_arg_counts = Vec::new();
     let mut script_count = 0usize;
@@ -1443,7 +1452,8 @@ fn run_call_catalog(
             continue;
         }
         let label = format!("{}:{}", entry.archive_path.display(), entry.entry_name);
-        let program = parse_bp_program(Some(label), &bytes);
+        let program =
+            ethornell_script::parse_bp_program_with_layout(Some(label), &bytes, abi, layout);
         sites.extend(scan_program_calls(&program));
         inferred_arg_counts.extend(infer_program_call_arg_counts(&program));
         script_count += 1;
@@ -1464,7 +1474,12 @@ fn run_call_catalog(
         if parse_bcs(&bytes).is_some() {
             continue;
         }
-        let program = parse_bp_program(Some(path.display().to_string()), &bytes);
+        let program = ethornell_script::parse_bp_program_with_layout(
+            Some(path.display().to_string()),
+            &bytes,
+            abi,
+            layout,
+        );
         sites.extend(scan_program_calls(&program));
         inferred_arg_counts.extend(infer_program_call_arg_counts(&program));
         script_count += 1;
@@ -1565,6 +1580,7 @@ fn run_call_sites(
     decompiled: bool,
 ) -> anyhow::Result<()> {
     let manager = ResourceManager::open_game(game)?;
+    let (abi, layout) = ethornell_app::game_bp_profile(&manager)?.for_bp_inspection();
     let mut programs = Vec::new();
     if let Some(script) = script {
         let bytes = if let Some(archive) = archive {
@@ -1579,7 +1595,12 @@ fn run_call_sites(
         }
         programs.push((
             script.to_string(),
-            parse_bp_program(Some(script.to_string()), &bytes),
+            ethornell_script::parse_bp_program_with_layout(
+                Some(script.to_string()),
+                &bytes,
+                abi,
+                layout,
+            ),
         ));
     } else {
         let archive_filter = archive.map(|value| value.to_ascii_lowercase());
@@ -1604,7 +1625,10 @@ fn run_call_sites(
                 continue;
             }
             let label = format!("{}:{}", entry.archive_path.display(), entry.entry_name);
-            programs.push((label.clone(), parse_bp_program(Some(label), &bytes)));
+            programs.push((
+                label.clone(),
+                ethornell_script::parse_bp_program_with_layout(Some(label), &bytes, abi, layout),
+            ));
         }
     }
     let mut shown = 0usize;

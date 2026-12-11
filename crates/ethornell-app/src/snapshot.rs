@@ -8,7 +8,7 @@ use ethornell_core::{
 };
 use ethornell_image::{DecodedImage, write_rgba_png};
 use ethornell_render::{FontFallback, FontProvider, ResolvedGlyph};
-use std::{borrow::Cow, path::Path};
+use std::path::Path;
 
 thread_local! {
     static SESSION_FONT: std::cell::RefCell<Option<FontArc>> = const { std::cell::RefCell::new(None) };
@@ -35,15 +35,14 @@ pub(super) fn record_raster_error(message: impl Into<String>) {
 }
 
 fn resolve_glyph(font: &FontArc, ch: char) -> ResolvedGlyph<'_> {
-    let id = font.glyph_id(ch);
-    if id.0 != 0 || ch.is_control() {
-        return ResolvedGlyph { font: Cow::Borrowed(font), id, missing: false };
-    }
     let resolved = SESSION_FONT_FALLBACK.with(|current| {
-        current.borrow().as_ref().map_or(
-            ResolvedGlyph { font: Cow::Borrowed(font), id, missing: true },
-            |fallback| fallback.resolve(font, ch),
-        )
+        current
+            .borrow()
+            .as_ref()
+            .map_or_else(
+                || FontFallback::default().resolve(font, ch),
+                |fallback| fallback.resolve(font, ch),
+            )
     });
     if resolved.missing {
         MISSING_GLYPHS.with(|missing| missing.set(true));
@@ -126,7 +125,7 @@ pub(crate) fn enter_font_session(font: &FontArc) -> FontSessionGuard {
     enter_font_session_with_fallback(font, None)
 }
 
-fn enter_font_session_with_fallback(font: &FontArc, fallback: Option<FontFallback>) -> FontSessionGuard {
+pub(super) fn enter_font_session_with_fallback(font: &FontArc, fallback: Option<FontFallback>) -> FontSessionGuard {
     FontSessionGuard {
         previous: SESSION_FONT.with(|s| s.replace(Some(font.clone()))),
         previous_fallback: SESSION_FONT_FALLBACK.with(|s| s.replace(fallback)),
@@ -2570,6 +2569,22 @@ mod font_session_tests {
                 !take_missing_glyphs(),
                 "previous session must not poison this font"
             );
+        });
+    }
+
+    #[cfg(feature = "desktop-window")]
+    #[test]
+    fn desktop_missing_choice_glyphs_are_drawn_with_system_fonts() {
+        let font = FontProvider::load_system_cjk_font().unwrap();
+        let primary = missing_font(&font);
+        with_font_fallback(&primary, &FontFallback::system(&primary), || {
+            let text = "中文";
+            let mut image = new_raster(96, 40).unwrap();
+            let (end_x, _) =
+                rasterize_bitmap_text(&mut image, text, 0, 0, 24.0, 0.0, 100.0, [1.0; 4]);
+            assert_eq!(end_x, measure_text_advance(text, 24.0, 0.0));
+            assert!(end_x > 0 && image.rgba.chunks_exact(4).any(|pixel| pixel[3] != 0));
+            assert!(!take_missing_glyphs());
         });
     }
 

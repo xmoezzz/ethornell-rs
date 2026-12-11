@@ -431,10 +431,10 @@ pub trait SysApi {
         true
     }
 
-    /// Policy-aware writeability probe used instead of a direct temporary-file
-    /// write when direct filesystem fallbacks are disabled. Never expand roots.
-    fn probe_directory_writable(&mut self, _path: &str) -> bool {
-        false
+    /// Hosts with virtual roots resolve the script directory before probing it.
+    fn probe_directory_writable(&mut self, path: &str) -> bool {
+        self.allow_direct_filesystem_fallback()
+            && ethornell_core::directory_is_readable_and_writable(std::path::Path::new(path))
     }
 
     /// Opt in to pre-dispatch interception. Desktop hosts retain synchronous
@@ -4096,14 +4096,13 @@ impl Vm {
             }
             BpOpcode::Known { code: 0x6c, .. } => {
                 let string = self.pop_guest_string()?;
-                let modern = matches!(self.native_abi_profile, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused);
                 let kind = string.character_encoding(self.native_string_probe_limit(), self.system_encoding());
                 let bytes = &string.bytes;
                 let (width, value, double) = version_system::character_info(bytes, kind)?;
-                // Modern 1400CAA10 pushes consumed bytes BEFORE the three
-                // legacy outputs. Missing that fourth result corrupts BP's
-                // operand ring even though all dispatch slots are present.
-                if modern { self.push_value(Value::Int(width as i32)); }
+                let layout = instruction.opcode.getchar_layout_or(self.native_abi_profile.getchar_layout());
+                if layout == Some(native_abi::GetcharLayout::WithByteCount) {
+                    self.push_value(Value::Int(width as i32));
+                }
                 let delimiter = version_system::character_delimiter(&bytes[..width.min(bytes.len())], value, kind);
                 self.push_value(Value::Int(value as i32));
                 self.push_value(Value::Int(i32::from(double)));
@@ -9983,18 +9982,7 @@ impl Vm {
             }
             (0x81, 0x2f) => {
                 let path = self.pop_string_lossy()?;
-                let directory = std::path::Path::new(&path);
-                let test_path = directory.join(format!("BGI{:08x}.tmp", self.trace_id));
-                let direct = api.allow_direct_filesystem_fallback();
-                let writable = if direct {
-                    std::fs::write(&test_path, []).is_ok()
-                } else {
-                    api.probe_directory_writable(&path)
-                };
-                if writable && direct {
-                    let _ = std::fs::remove_file(test_path);
-                }
-                Value::Int(i32::from(writable))
+                Value::Int(i32::from(api.probe_directory_writable(&path)))
             }
             (0x81, 0x30) => {
                 // Target native pop order from sub_48BAB0 is:
@@ -15967,18 +15955,32 @@ mod tests {
 
     #[test]
     fn native_compat_character_probe_preserves_version_output_counts() {
-        let instruction = test_instruction(0, 0x6c, "character", vec![0x6c], Vec::new());
-        for profile in [NativeAbiProfile::Tayutama, NativeAbiProfile::Amachoco,
-            NativeAbiProfile::Anipani, NativeAbiProfile::HoukagoFd,
-            NativeAbiProfile::Modern, NativeAbiProfile::ModernFused] {
+        use ethornell_script::native_abi::GetcharLayout;
+        for (profile, returns_byte_count) in [
+            (NativeAbiProfile::Tayutama, false),
+            (NativeAbiProfile::Amachoco, false),
+            (NativeAbiProfile::Amachoco, true),
+            (NativeAbiProfile::Anipani, false),
+            (NativeAbiProfile::HoukagoFd, false),
+            (NativeAbiProfile::HaremKingdom, false),
+            (NativeAbiProfile::Modern, false),
+            (NativeAbiProfile::Modern, true),
+            (NativeAbiProfile::ModernFused, true),
+        ] {
             let mut vm = Vm::new();
             vm.set_native_abi_profile(profile);
+            let layout = if returns_byte_count {
+                GetcharLayout::WithByteCount
+            } else {
+                GetcharLayout::Legacy
+            };
+            let parsed = ethornell_script::parse_bp_program_with_layout(None, &[0x6c], profile, layout);
+            let instruction = &parsed.instructions[0];
             vm.memory[0x100..0x103].copy_from_slice(&[0x81, 0x41, 0]);
             vm.stack = vec![Value::Int(77), Value::Ptr(0x100)];
-            vm.dispatch(&instruction, &mut TraceApi).unwrap();
-            let modern = matches!(profile, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused);
+            vm.dispatch(instruction, &mut TraceApi).unwrap();
             let mut expected = vec![Value::Int(77)];
-            if modern { expected.push(Value::Int(2)); }
+            if returns_byte_count { expected.push(Value::Int(2)); }
             expected.extend([Value::Int(0x8141), Value::Int(1), Value::Int(1)]);
             assert_eq!(vm.stack, expected);
             if vm.native_string_probe_limit().is_some() {
@@ -15986,9 +15988,9 @@ mod tests {
                 vm.memory[0x100..0x104].copy_from_slice(bytes);
                 vm.memory[0x104] = 0;
                 vm.stack = vec![Value::Ptr(0x100)];
-                vm.dispatch(&instruction, &mut TraceApi).unwrap();
+                vm.dispatch(instruction, &mut TraceApi).unwrap();
                 let mut expected = Vec::new();
-                if modern { expected.push(Value::Int(4)); }
+                if returns_byte_count { expected.push(Value::Int(4)); }
                 expected.extend([Value::Int(0x1f642), Value::Int(1), Value::Int(0)]);
                 assert_eq!(vm.stack, expected);
             }

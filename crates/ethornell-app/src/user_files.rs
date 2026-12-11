@@ -622,13 +622,17 @@ mod tests {
         let mut api =
             super::super::RuntimeTraceApi::new_with_native_root(manager, native_root.clone());
         let mut vm = Vm::new();
-        let run = |vm: &mut Vm, api: &mut super::super::RuntimeTraceApi, id, args| {
-            let program = ethornell_script::parse_bp_program(None, &[0x80, id]);
+        let run = |vm: &mut Vm,
+                   api: &mut super::super::RuntimeTraceApi,
+                   opcode: [u8; 2],
+                   args,
+                   expected| {
+            let program = ethornell_script::parse_bp_program(None, &opcode);
             vm.start(&program);
             vm.stack = args;
             let report = vm.run_loaded(api, &VmRunOptions::default());
             assert_eq!(report.stop_reason, VmStopReason::Completed, "{report:?}");
-            assert_eq!(vm.stack, vec![Value::Int(1)]);
+            assert_eq!(vm.stack, vec![Value::Int(expected)]);
         };
 
         // Sys80:3D writes the root into the same Shift-JIS buffer that the
@@ -637,8 +641,9 @@ mod tests {
         run(
             &mut vm,
             &mut api,
-            0x3d,
+            [0x80, 0x3d],
             vec![Value::Ptr(buffer), Value::Int(0)],
+            1,
         );
         let buffer = buffer as usize;
         let length = vm.memory[buffer..]
@@ -649,9 +654,19 @@ mod tests {
         let suffix = b"UserData\0";
         vm.memory[buffer + length..buffer + length + suffix.len()].copy_from_slice(suffix);
 
-        run(&mut vm, &mut api, 0x28, vec![Value::Ptr(buffer as u32)]);
+        let path = vec![Value::Ptr(buffer as u32)];
+        run(&mut vm, &mut api, [0x81, 0x2f], path.clone(), 1);
+        assert!(!native_root.join("UserData").exists());
+        run(&mut vm, &mut api, [0x80, 0x28], path.clone(), 1);
         assert!(native_root.join("UserData").is_dir());
-        run(&mut vm, &mut api, 0x2a, vec![Value::Ptr(buffer as u32)]);
+        run(&mut vm, &mut api, [0x80, 0x2a], path.clone(), 1);
+        run(&mut vm, &mut api, [0x81, 0x2f], path, 1);
+        assert_eq!(
+            std::fs::read_dir(native_root.join("UserData"))
+                .unwrap()
+                .count(),
+            0
+        );
         assert!(api.directory_exists("C:\\Game\\UserData"));
 
         let save = "C:\\Game\\UserData\\slot.sud";

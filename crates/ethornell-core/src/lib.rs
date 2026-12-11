@@ -37,6 +37,64 @@ impl GameRoot {
     }
 }
 
+/// Probe the selected directory without modifying any existing files.
+pub fn directory_is_readable_and_writable(directory: &Path) -> bool {
+    let mut missing = Vec::new();
+    for path in directory.ancestors() {
+        if path.as_os_str().is_empty() {
+            break;
+        }
+        match path.symlink_metadata() {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => missing.push(path),
+            Err(_) => return false,
+        }
+    }
+    let mut created = Vec::new();
+    let mut writable = missing
+        .into_iter()
+        .rev()
+        .all(|path| match std::fs::create_dir(path) {
+            Ok(()) => {
+                created.push(path);
+                true
+            }
+            Err(error) => error.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir(),
+        })
+        && probe_existing_directory(directory);
+    for path in created.into_iter().rev() {
+        if std::fs::remove_dir(path).is_err() {
+            writable = false;
+        }
+    }
+    writable
+}
+
+fn probe_existing_directory(directory: &Path) -> bool {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_PROBE: AtomicUsize = AtomicUsize::new(0);
+    if std::fs::read_dir(directory).is_err() {
+        return false;
+    }
+
+    let id = NEXT_PROBE.fetch_add(1, Ordering::Relaxed);
+    let probe = directory.join(format!(
+        ".ethornell-write-probe-{}-{id}",
+        std::process::id()
+    ));
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    else {
+        return false;
+    };
+    drop(file);
+    std::fs::remove_file(probe).is_ok()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResourcePath(String);
 

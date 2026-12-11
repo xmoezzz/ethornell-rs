@@ -5310,7 +5310,7 @@ pub mod opcodes {
     ///
     /// # Port
     ///
-    /// Audit status: deferred (ADR 0003). Deferred: the port writes and deletes a BGIxxxxxxxx.tmp file without the directory creation or impersonation.
+    /// Audit status: deferred (ADR 0003). Deferred: the host probes the resolved directory without Windows shell-user impersonation.
     pub const SYS81_TEST_PATH_WRITABLE: NativeOpcode = NativeOpcode {
         group: 0x81,
         id: 0x2F,

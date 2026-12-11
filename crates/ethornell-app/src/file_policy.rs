@@ -801,21 +801,48 @@ impl FilePolicy {
     pub fn probe_writable(&self, name: &str) -> io::Result<()> {
         use std::os::fd::{AsRawFd, FromRawFd};
         let normalized = user_data_alias(name);
-        if name.replace('\\',"/").starts_with("bgi-resource/") && normalized.starts_with("bgi-user/") {
-            // The original resource UserData may exist while the separate user
-            // tree is empty. Materialize only this authorized user directory,
-            // not the original contents, before the script's writable probe.
-            let marker=format!("{}/.probe-parent",normalized.trim_end_matches('/'));
-            let _=self.parent(&marker,true)?;
-        }
         if normalized.starts_with("bgi-resource/") {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
-        let directory = self.open_relative(
-            &self.user_dir,
-            normalized.strip_prefix("bgi-user/").unwrap_or(&normalized),
-            true,
-        )?;
+        let path = relative(normalized.strip_prefix("bgi-user/").unwrap_or(&normalized))
+            .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
+        let mut created = Vec::new();
+        let mut result = (|| {
+            let mut dir = self.user_dir.try_clone()?;
+            for component in path.components() {
+                let Component::Normal(part) = component else {
+                    continue;
+                };
+                let leaf = case_component(&dir, part)?;
+                let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+                let mut fd = unsafe { libc::openat(dir.as_raw_fd(), leaf.as_ptr(), flags) };
+                if fd < 0 && io::Error::last_os_error().kind() == io::ErrorKind::NotFound {
+                    let parent = dir.try_clone()?;
+                    if unsafe { libc::mkdirat(parent.as_raw_fd(), leaf.as_ptr(), 0o700) } == 0 {
+                        created.push((parent, leaf.clone()));
+                    } else if io::Error::last_os_error().kind() != io::ErrorKind::AlreadyExists {
+                        return Err(io::Error::last_os_error());
+                    }
+                    fd = unsafe { libc::openat(dir.as_raw_fd(), leaf.as_ptr(), flags) };
+                }
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                dir = unsafe { std::fs::File::from_raw_fd(fd) };
+            }
+            Self::probe_open_directory(&dir)
+        })();
+        for (parent, leaf) in created.into_iter().rev() {
+            if unsafe { libc::unlinkat(parent.as_raw_fd(), leaf.as_ptr(), libc::AT_REMOVEDIR) } < 0
+            {
+                result = Err(io::Error::last_os_error());
+            }
+        }
+        result
+    }
+
+    fn probe_open_directory(directory: &std::fs::File) -> io::Result<()> {
+        use std::os::fd::{AsRawFd, FromRawFd};
         let name =
             std::ffi::CString::new(format!(".ethornell-probe-{}", std::process::id())).unwrap();
         let fd = unsafe {
@@ -1139,7 +1166,17 @@ mod tests {
         assert!(p.user_metadata("bgi-resource\\UserData/original.sud").is_none());
         assert_eq!(p.read_loose("bgi-resource\\UserData/original.sud").unwrap(),b"original");
         p.probe_writable("bgi-resource\\userdata").unwrap();
-        assert!(p.user_metadata("bgi-resource\\USERDATA").unwrap().is_dir());
+        assert!(p.user_metadata("bgi-resource\\USERDATA").is_none());
+        p.probe_writable("bgi-user/UserData/nested").unwrap();
+        assert!(std::fs::read_dir(&p.user).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("UserData")
+        }));
+        assert!(p.probe_writable("bgi-resource/story.arc/missing").is_err());
+        assert!(p.probe_writable("bgi-user/../outside").is_err());
         assert!(!p.user.join("UserData/original.sud").exists());
         p.atomic_write("bgi-resource\\UserData/new.sud",b"new").unwrap();
         assert_eq!(p.read_user("bgi-user\\userdata/NEW.sud").unwrap(),b"new");

@@ -250,6 +250,15 @@ impl<'w> Renderer<'w> {
 
     #[cfg(feature = "desktop-window")]
     pub async fn new_with_font(window: std::sync::Arc<dyn Window>, font: FontArc) -> Result<Self> {
+        Self::new_with_font_fallback(window, font, FontFallback::default()).await
+    }
+
+    #[cfg(feature = "desktop-window")]
+    pub async fn new_with_font_fallback(
+        window: std::sync::Arc<dyn Window>,
+        font: FontArc,
+        fallback: FontFallback,
+    ) -> Result<Self> {
         let size = window.surface_size();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
             Box::new(window.clone()),
@@ -257,7 +266,9 @@ impl<'w> Renderer<'w> {
         let surface = instance
             .create_surface(window)
             .map_err(|err| EthornellError::Other(format!("create surface failed: {err}")))?;
-        Self::from_surface(&instance, surface, size.width, size.height, font).await
+        let mut renderer = Self::from_surface(&instance, surface, size.width, size.height, font).await?;
+        renderer.font_fallback = fallback;
+        Ok(renderer)
     }
 
     /// Creates a renderer without a window/event-loop dependency. The caller

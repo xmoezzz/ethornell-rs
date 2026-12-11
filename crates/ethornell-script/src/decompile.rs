@@ -308,6 +308,16 @@ impl DecompileState {
     fn visit(&mut self, instruction: &BpInstruction) {
         let offset = instruction.offset;
         let name = instruction.opcode.name();
+        if let Some(layout) = instruction.opcode.getchar_layout() {
+            let string = self.pop();
+            let outputs: Vec<_> = (0..layout.outputs()).map(|_| self.next_temp()).collect();
+            self.emit(
+                offset,
+                format!("({}) = getchar({string});", outputs.join(", ")),
+            );
+            self.stack.extend(outputs);
+            return;
+        }
         match name {
             "push_byte" | "push_word" | "push_dword" => {
                 self.push(format!("{}", operand_i32(instruction).unwrap_or_default()));
@@ -434,7 +444,7 @@ impl DecompileState {
             }
             "memcpy" | "memclr" | "memset" | "memory_equal" | "memrepeat" | "memfind"
             | "strfind" | "strreplace" | "strlen" | "streq" | "strcpy" | "strconcat"
-            | "getchar" | "tolower" | "sprintf" | "malloc" | "free" | "addmemboundary"
+            | "tolower" | "sprintf" | "malloc" | "free" | "addmemboundary"
             | "confirm" | "message_box" | "show_number" | "dumpmem" | "atan2" | "vec3_length"
             | "quote_string" | "modal_list" | "clipboard_set" | "engine_state" => {
                 self.emit_builtin(offset, name);
@@ -490,7 +500,7 @@ impl DecompileState {
 
     fn emit_builtin(&mut self, offset: u64, name: &str) {
         let arity = match name {
-            "strlen" | "getchar" | "tolower" | "malloc" | "free" | "message_box"
+            "strlen" | "tolower" | "malloc" | "free" | "message_box"
             | "show_number" | "clipboard_set" | "engine_state" => 1,
             "memclr" | "streq" | "strcpy" | "strfind" | "confirm" | "modal_list" | "atan2" => 2,
             "memcpy" | "memset" | "memory_equal" | "strconcat" | "sprintf" | "quote_string"
@@ -499,16 +509,6 @@ impl DecompileState {
             _ => 0,
         };
         let mut args = self.pop_args(arity);
-        if name == "getchar" {
-            // Pushes the character, a double-byte flag and a delimiter flag.
-            let call = format!("getchar({})", args.join(", "));
-            let (ch, dbcs, delim) = (self.next_temp(), self.next_temp(), self.next_temp());
-            self.emit(offset, format!("({ch}, {dbcs}, {delim}) = {call};"));
-            self.push(ch);
-            self.push(dbcs);
-            self.push(delim);
-            return;
-        }
         if matches!(
             name,
             "memory_equal"
@@ -692,6 +692,26 @@ fn condition_for_jc(kind: u32, condition: &str) -> String {
 mod tests {
     use super::*;
     use crate::parse_bp_program;
+
+    #[test]
+    fn getchar_layout_is_shared_by_decompilation_and_stack_analysis() {
+        use crate::native_abi::{GetcharLayout, NativeAbiProfile};
+        let bytes = [0x00, 1, 0x6c, 0x80, 0x35, 0x17];
+        let three = "(t0, t1, t2) = getchar(1)";
+        let four = "(t0, t1, t2, t3) = getchar(1)";
+        for (profile, layout, expected, count) in [
+            (NativeAbiProfile::Amachoco, GetcharLayout::Legacy, three, 3),
+            (NativeAbiProfile::Amachoco, GetcharLayout::WithByteCount, four, 4),
+            (NativeAbiProfile::ModernFused, GetcharLayout::Legacy, three, 3),
+            (NativeAbiProfile::ModernFused, GetcharLayout::WithByteCount, four, 4),
+        ] {
+            let program = crate::parse_bp_program_with_layout(None, &bytes, profile, layout);
+            let output = decompile_bp(&program, &DecompileOptions::default());
+            assert!(output.contains(expected), "{output}");
+            let calls = crate::calls::infer_program_call_arg_counts(&program);
+            assert_eq!(calls[0].arg_count, count);
+        }
+    }
 
     #[test]
     fn base_pointer_displacement_is_signed_like_target_sub_4735f0() {

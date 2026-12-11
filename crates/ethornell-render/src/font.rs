@@ -91,6 +91,16 @@ impl FontProvider {
         Self::load_system_for_text_preferring(&[], required_text)
     }
 
+    pub(crate) fn system_fallback_for(ch: char) -> Option<FontArc> {
+        SystemFontSearch::new(&ch.to_string())
+            .first_matching_face(None, |face| Self::can_draw(face, ch))
+    }
+
+    pub(crate) fn can_draw(face: &FontArc, ch: char) -> bool {
+        let id = face.glyph_id(ch);
+        id.0 != 0 && (ch.is_whitespace() || face.outline(id).is_some())
+    }
+
     /// Like [`Self::load_system_for_text`], but first takes an installed face
     /// whose family name is one of `families`, as GDI's CreateFont resolves
     /// the face a game names. Family names (name ID 1) match in any language
@@ -161,6 +171,14 @@ impl SystemFontSearch {
     /// face 0 supports the session's language. Only the winning file is read
     /// whole and parsed. `family` is lowercased.
     fn first_match(&mut self, family: Option<&str>) -> Option<FontArc> {
+        self.first_matching_face(family, |_| true)
+    }
+
+    fn first_matching_face(
+        &mut self,
+        family: Option<&str>,
+        accepts: impl Fn(&FontArc) -> bool,
+    ) -> Option<FontArc> {
         let Self {
             chars,
             candidates,
@@ -171,13 +189,12 @@ impl SystemFontSearch {
         (*files, *faces) = (0, 0);
         let mut check = |path: &PathBuf| {
             *files += 1;
-            let face = covering_face(path, family, chars, faces)?;
-            let font = FontProvider::load_file(path, face).ok()?;
-            // Confirm on the parsed face, so a disagreement with the cmap
-            // check can never pick a font that lacks a glyph.
-            chars.iter().all(|&ch| font.glyph_id(ch).0 != 0).then(|| {
-                tracing::debug!(path = %path.display(), face, "loaded system CJK font");
-                font
+            find_covering_face(path, family, chars, faces, |index| {
+                let font = FontProvider::load_file(path, index).ok()?;
+                (chars.iter().all(|&ch| font.glyph_id(ch).0 != 0) && accepts(&font)).then(|| {
+                    tracing::debug!(path = %path.display(), face = index, "loaded system CJK font");
+                    font
+                })
             })
         };
         candidates.iter().find_map(&mut check).or_else(|| {
@@ -314,12 +331,13 @@ fn is_font_file(path: &Path) -> bool {
 /// directory and the tables checked, not the whole file: glyph outlines are
 /// most of a CJK font, so a miss costs a few KiB instead of megabytes. Counts
 /// the faces it checks.
-fn covering_face(
+fn find_covering_face<T>(
     path: &Path,
     family: Option<&str>,
     required: &[char],
     faces: &mut usize,
-) -> Option<u32> {
+    mut accept: impl FnMut(u32) -> Option<T>,
+) -> Option<T> {
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     let header = read_at(&mut file, len, 0, 12)?;
@@ -358,8 +376,8 @@ fn covering_face(
             _ => read_at(&mut file, len, cmap.0, cmap.1 as usize)
                 .is_some_and(|data| cmap_covers(&data, required)),
         };
-        if covers {
-            return u32::try_from(face).ok();
+        if covers && let Some(value) = accept(face as u32) {
+            return Some(value);
         }
         checked = Some((cmap, covers));
     }
@@ -523,10 +541,35 @@ mod tests {
                     })
                     .find(|(_, font)| FontProvider::missing_glyphs(font, required).is_empty())
                     .map(|(face, _)| face);
-                let checked = covering_face(path, None, &required_chars(required), &mut 0);
+                let checked =
+                    find_covering_face(path, None, &required_chars(required), &mut 0, Some);
                 assert_eq!(checked, parsed, "{} for {required:?}", path.display());
             }
         }
+    }
+
+    #[test]
+    fn rejected_collection_face_does_not_hide_later_faces_with_the_same_cmap() {
+        // Two TTC entries share one table directory and a format-0 cmap mapping A to glyph 1.
+        let mut collection = b"ttcf\0\x01\0\0\0\0\0\x02\0\0\0\x14\0\0\0\x14".to_vec();
+        collection.extend_from_slice(&[0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        collection.extend_from_slice(b"cmap\0\0\0\0");
+        collection.extend_from_slice(&48u32.to_be_bytes());
+        collection.extend_from_slice(&274u32.to_be_bytes());
+        collection.extend_from_slice(&[0, 0, 0, 1, 0, 3, 0, 1, 0, 0, 0, 12, 0, 0, 1, 6, 0, 0]);
+        let mut glyph_ids = [0; 256];
+        glyph_ids[b'A' as usize] = 1;
+        collection.extend_from_slice(&glyph_ids);
+        let path = std::env::temp_dir().join(format!(
+            "ethornell-face-selection-{}.ttc",
+            std::process::id()
+        ));
+        std::fs::write(&path, collection).unwrap();
+        let found = find_covering_face(&path, None, &['A'], &mut 0, |index| {
+            (index == 1).then_some(index)
+        });
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(found, Some(1));
     }
 
     /// A `name` table (format 0) of Windows Unicode records.
@@ -607,7 +650,11 @@ mod tests {
         ] {
             let path = dir.join(name);
             std::fs::write(&path, bytes).unwrap();
-            assert_eq!(covering_face(&path, None, &['A'], &mut 0), None, "{name}");
+            assert_eq!(
+                find_covering_face(&path, None, &['A'], &mut 0, Some),
+                None,
+                "{name}"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

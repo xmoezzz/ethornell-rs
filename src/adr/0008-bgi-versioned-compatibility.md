@@ -66,6 +66,14 @@ Keep detailed native findings beside the relevant code. This ADR defines the
 selection policy, not a per-game allowlist or a claim that every operation in
 a compatibility family has been implemented.
 
+BP `getchar` (0x6C) returns three values through engine 1.653.x. Starting
+with 1.654 it pushes the decoded character's byte length before those values.
+Both generations can declare Compatibility 1.72. The runtime and BP tools
+use the executable's engine version when available and fall back to known
+resource or ABI evidence when it is unavailable.
+[OpenBGI handler](https://github.com/Cytlan/openbgi/blob/main/src/vm/ops_base.c#L624-L638),
+[engine version table](https://github.com/Cytlan/openbgi/blob/main/docs/dev/versions.md#L27-L36).
+
 ### Missing compatibility declarations
 
 An absent `Compatibility` field is not an error by itself. Preserve it as

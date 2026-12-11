@@ -40,34 +40,6 @@ pub(crate) fn cursor_suppressed() -> bool {
     false
 }
 
-pub(crate) fn test_path_writable(path: &Path) -> bool {
-    let directory = if path.is_dir() {
-        path
-    } else {
-        path.parent().unwrap_or(path)
-    };
-    if !directory.is_dir() {
-        return false;
-    }
-
-    let probe = directory.join(format!(
-        ".ethornell-write-probe-{}-{}",
-        std::process::id(),
-        std::thread::current().name().unwrap_or("runtime")
-    ));
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-    {
-        Ok(file) => {
-            drop(file);
-            std::fs::remove_file(probe).is_ok()
-        }
-        Err(_) => false,
-    }
-}
-
 pub(crate) fn shell_open(target: &str) -> bool {
     if super::file_policy::restricted() { return false; }
     if std::env::var_os("ETHORNELL_GUI_HEADLESS").is_some() || super::host_dialog::host_dialogs_suppressed() {

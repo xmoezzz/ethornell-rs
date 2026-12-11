@@ -49,6 +49,7 @@ struct WindowApp {
     alt_held: bool,
     failure: Arc<Mutex<Option<String>>>,
     font: ab_glyph::FontArc,
+    font_fallback: ethornell_render::FontFallback,
 }
 
 /// Logical points of trackpad travel that make one wheel notch.
@@ -848,8 +849,11 @@ impl WindowApp {
             .create_window(attributes)
             .map_err(|err| EthornellError::Other(format!("window init failed: {err}")))?
             .into();
-        let mut renderer =
-            pollster::block_on(Renderer::new_with_font(window.clone(), self.font.clone()))?;
+        let mut renderer = pollster::block_on(Renderer::new_with_font_fallback(
+            window.clone(),
+            self.font.clone(),
+            self.font_fallback.clone(),
+        ))?;
         if let Some(runtime) = self.runtime.as_mut() {
             runtime.api.display_adapter_description = renderer.adapter_name().to_owned();
             let size = window.surface_size();
@@ -946,7 +950,8 @@ pub(super) fn run_window(
     hidpi_text: bool,
 ) -> Result<()> {
     let font = snapshot::load_default_font()?;
-    let _font_session = snapshot::enter_font_session(&font);
+    let font_fallback = ethornell_render::FontFallback::system(&font);
+    let _font_session = snapshot::enter_font_session_with_fallback(&font, Some(font_fallback.clone()));
     let event_loop =
         EventLoop::new().map_err(|err| EthornellError::Other(format!("event loop: {err}")))?;
     let mut audio = AudioSystem::new()?;
@@ -982,6 +987,7 @@ pub(super) fn run_window(
         alt_held: false,
         failure: failure.clone(),
         font,
+        font_fallback,
     };
     event_loop
         .run_app(app)

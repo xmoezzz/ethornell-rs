@@ -1490,20 +1490,21 @@ fn poll_sound_ramp(ramp: &mut Option<NativeSoundRamp>, volume: &mut u8, now: u32
     true
 }
 
-/// Mirrors sub_4A21C0's four-factor attenuation composition, then converts
-/// the target 0..=128 attenuation domain to the portable backend's 0.0..=1.0
-/// gain domain. Each native factor is independently clamped before combining.
+/// sub_4A21C0 sums the deficits at 3/8 dB per step and truncates to whole dB.
+/// sub_4A68E0 caps the resulting DirectSound attenuation at 100 dB (silence).
 fn native_mixer_volume(factors: [u8; 4]) -> f64 {
-    let deficits = factors.map(|value| 128_u32.saturating_sub(u32::from(value.min(128))));
-    if deficits
-        .into_iter()
-        .any(|deficit| f64::from(deficit) / 2.666_666_66 >= 48.0)
-    {
+    if factors.contains(&0) {
         return 0.0;
     }
-    let deficit = deficits.into_iter().sum::<u32>();
-    let attenuation = ((f64::from(deficit) / 2.666_666_66) as i32).clamp(0, 128);
-    f64::from(128 - attenuation) / 128.0
+    let deficit: u16 = factors
+        .into_iter()
+        .map(|value| u16::from(128u8.saturating_sub(value)))
+        .sum();
+    let attenuation_db = deficit * 3 / 8;
+    if attenuation_db >= 100 {
+        return 0.0;
+    }
+    10_f64.powf(-f64::from(attenuation_db) / 20.0)
 }
 
 fn native_audio_fixed(value: i32) -> f64 {
@@ -1858,9 +1859,20 @@ mod tests {
         assert_eq!(native_audio_fixed(0x0010_0000), 16.0);
         assert_eq!(native_se_audio_channel(0), 0x100);
         assert_eq!(native_se_audio_channel(24), 0x118);
+    }
+
+    #[test]
+    fn mixer_converts_native_decibel_steps_to_amplitude() {
         assert_eq!(native_mixer_volume([128; 4]), 1.0);
         assert_eq!(native_mixer_volume([0, 128, 128, 128]), 0.0);
-        assert!(native_mixer_volume([64, 128, 128, 128]) > 0.0);
-        assert!(native_mixer_volume([64, 128, 128, 128]) < 1.0);
+        for (factors, expected) in [
+            ([1, 128, 128, 128], 0.004467),  // -47 dB
+            ([64, 128, 128, 128], 0.063096), // -24 dB
+            ([102, 100, 128, 128], 0.1),     // -20 dB combined
+        ] {
+            let gain = native_mixer_volume(factors);
+            assert!((gain - expected).abs() < 0.000001, "{factors:?}: {gain}");
+        }
+        assert_eq!(native_mixer_volume([48, 48, 48, 96]), 0.0); // -102 dB
     }
 }
