@@ -32,6 +32,12 @@ executable. Games without executable evidence retain the legacy default in
 that case. Conflicting declarations and other hard executable errors are
 reported directly. This extends the fallback in ADR 0008.
 
+A game may declare a verified `api-set` under `[game]` in its `config.toml`.
+Use it after executable and resource recognition and before the generated
+cache or automatic candidate selection. Validate the configured set against
+the bootstrap and archived BP modules with the same checks as automatic
+selection. Report an incompatible script and offset as a configuration error.
+
 The generated file is named `api-profile-<fingerprint>.toml`. The fingerprint
 is a 16-digit lowercase hexadecimal FNV-1a digest. Its inputs are the
 analysis revision, the bootstrap name and decoded bytes, and the
@@ -55,9 +61,8 @@ repository's API set table.
 | Web | The user storage supplied by the page |
 
 Console builds use the existing saves backend and its interrupted-write
-recovery. Cache writes are best-effort. The portable text-encoding
-configuration, `config.toml`, stays alongside the game archives as defined
-by ADR 0009.
+recovery. Cache writes are best-effort. The portable game configuration,
+`config.toml`, stays alongside the game archives as defined by ADR 0009.
 
 ## Consequences
 
