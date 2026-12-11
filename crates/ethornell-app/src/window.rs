@@ -950,7 +950,7 @@ pub(super) fn run_window(
     hidpi_text: bool,
 ) -> Result<()> {
     let font = snapshot::load_default_font()?;
-    let font_fallback = ethornell_render::FontFallback::system();
+    let font_fallback = ethornell_render::FontFallback::system(&font);
     let _font_session = snapshot::enter_font_session_with_fallback(&font, Some(font_fallback.clone()));
     let event_loop =
         EventLoop::new().map_err(|err| EthornellError::Other(format!("event loop: {err}")))?;
