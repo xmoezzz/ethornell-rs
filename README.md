@@ -80,6 +80,19 @@ directory. The filename identifies the analyzed BP scripts and the analysis
 revision. The file contains the selected `api-set` ID. See
 [ADR 0010](src/adr/0010-bp-api-set-detection-cache.md) for platform paths.
 
+When several API sets fit the scripts, you can select a verified one in the
+game's `config.toml`. For Wonderful Everyday Steam build 2269636 discussed in
+[#159](https://github.com/xmoezzz/ethornell-rs/issues/159), add this setting to
+the existing `[game]` table.
+
+```toml
+[game]
+api-set = "anipani"
+```
+
+The engine checks the setting against the BP scripts. A confirmed executable
+or resource profile takes precedence.
+
 ## Claims
 <p align="center">
   <img src="icon/crysirror.svg" width="160" height="160" alt="CrySirror logo">

@@ -97,6 +97,7 @@ mod runtime_frontend;
 mod scenario;
 mod scene;
 mod snapshot;
+mod game_config;
 mod text_encoding;
 pub use text_encoding::TextEncoding;
 use text_encoding::GameEncodings;
@@ -283,6 +284,10 @@ fn confirmed_native_profile(
     };
     if resource_profile.is_some() {
         return Ok((profile, None));
+    }
+    if let Some(mut selected) = script_api_profile::configured(manager, script, bootstrap)? {
+        selected.display_modes = profile.display_modes;
+        return Ok((selected, None));
     }
     match script_api_profile::detect(manager, script, bootstrap) {
         Ok(Some((mut selected, pending))) => {

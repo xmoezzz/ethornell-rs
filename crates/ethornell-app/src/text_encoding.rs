@@ -4,7 +4,7 @@ use encoding_rs::{Encoding, GBK, SHIFT_JIS, UTF_8};
 use ethornell_core::{EthornellError, Result};
 use std::{io, path::Path};
 
-const CONFIG_FILE: &str = "config.toml";
+use crate::game_config::{self, CONFIG_FILE, invalid};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TextEncoding {
@@ -51,23 +51,10 @@ impl GameEncodings {
     }
 
     pub(crate) fn from_file(file: io::Result<Vec<u8>>) -> Result<Self> {
-        let bytes = match file {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(error) => return Err(error.into()),
-        };
-        let invalid = |message: String| EthornellError::Parse(format!("{CONFIG_FILE}: {message}"));
-        let text = std::str::from_utf8(&bytes).map_err(|error| invalid(error.to_string()))?;
-        let document = text
-            .trim_start_matches('\u{feff}')
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|error| invalid(error.to_string()))?;
-        let Some(game) = document.get("game") else {
+        let document = game_config::read(file)?;
+        let Some(game) = document.get("game").and_then(toml_edit::Item::as_table_like) else {
             return Ok(Self::default());
         };
-        let game = game
-            .as_table_like()
-            .ok_or_else(|| invalid("game must be a table".into()))?;
         let read_encoding = |key: &str| -> Result<Option<TextEncoding>> {
             game.get(key)
                 .map(|item| {
