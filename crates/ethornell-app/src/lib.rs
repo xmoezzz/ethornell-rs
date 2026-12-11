@@ -98,6 +98,7 @@ mod runtime_frontend;
 mod scenario;
 mod scene;
 mod snapshot;
+mod game_config;
 mod text_encoding;
 pub use text_encoding::TextEncoding;
 use text_encoding::GameEncodings;
@@ -349,16 +350,22 @@ fn resolve_native_profile(
     if resource_profile.is_some() {
         return Ok(resolution);
     }
-    match script_api_profile::detect(manager, script, bootstrap) {
-        Ok(Some((mut selected, pending))) => {
-            selected.known_getchar_layout = resolution.profile.known_getchar_layout;
-            selected.display_modes = resolution.profile.display_modes;
-            resolution.profile = selected;
-            resolution.pending_api_profile = pending;
-            return Ok(resolution);
-        }
-        Err(error) => tracing::warn!(%error, "could not analyze BP modules for API set selection"),
-        Ok(None) => {}
+    let fallback = match script_api_profile::configured(manager, script, bootstrap)? {
+        Some(selected) => Some((selected, None)),
+        None => match script_api_profile::detect(manager, script, bootstrap) {
+            Ok(selected) => selected,
+            Err(error) => {
+                tracing::warn!(%error, "could not analyze BP modules for API set selection");
+                None
+            }
+        },
+    };
+    if let Some((mut selected, pending)) = fallback {
+        selected.known_getchar_layout = resolution.profile.known_getchar_layout;
+        selected.display_modes = resolution.profile.display_modes;
+        resolution.profile = selected;
+        resolution.pending_api_profile = pending;
+        return Ok(resolution);
     }
     if unavailable.is_none() {
         tracing::warn!(abi = ?resolution.profile.abi, "retaining legacy default profile without confirmed layout");

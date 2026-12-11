@@ -1,5 +1,5 @@
-use crate::{NativeRuntimeProfile, file_policy};
-use ethornell_archive::ResourceManager;
+use crate::{NativeRuntimeProfile, file_policy, game_config};
+use ethornell_archive::{ResourceEntry, ResourceManager};
 use ethornell_core::Result;
 use ethornell_script::{
     BpOpcode, BpOperand, BpProgram,
@@ -181,11 +181,50 @@ impl PendingProfile {
     }
 }
 
-pub(super) fn detect(
+pub(super) fn configured(
     manager: &ResourceManager,
     bootstrap_name: &str,
     bootstrap: &[u8],
-) -> Result<Option<(NativeRuntimeProfile, Option<PendingProfile>)>> {
+) -> Result<Option<NativeRuntimeProfile>> {
+    let file = match file_policy::active() {
+        Some(policy) => policy.read_loose("bgi-resource/config.toml"),
+        None => std::fs::read(manager.archives().root.join(game_config::CONFIG_FILE)),
+    };
+    let document = game_config::read(file)?;
+    let Some(setting) = document
+        .get("game")
+        .and_then(toml_edit::Item::as_table_like)
+        .and_then(|game| game.get("api-set"))
+    else {
+        return Ok(None);
+    };
+    let id = setting
+        .as_str()
+        .ok_or_else(|| game_config::invalid("game.api-set must be a string"))?;
+    let &(_, abi) = API_SETS
+        .iter()
+        .find(|&&(name, _)| name == id)
+        .ok_or_else(|| game_config::invalid(format!("unknown game.api-set {id:?}")))?;
+
+    let validate = |name: &str, bytes: &[u8], is_bootstrap| {
+        let program = parse_bp_program_profile(None, bytes, abi);
+        if let Some(offset) = incompatible_instruction(&program, abi, is_bootstrap) {
+            return Err(game_config::invalid(format!(
+                "game.api-set {id:?} is incompatible with {name} at BP offset 0x{offset:X}"
+            )));
+        }
+        Ok(())
+    };
+    validate(bootstrap_name, bootstrap, true)?;
+    for entry in bp_scripts(manager) {
+        let bytes = manager.read_by_entry_decoded(&entry)?;
+        validate(&entry.entry_name, &bytes, false)?;
+    }
+    tracing::info!(api_set = id, "using configured BP API set");
+    Ok(Some(runtime_profile(abi)))
+}
+
+fn bp_scripts(manager: &ResourceManager) -> Vec<ResourceEntry> {
     let mut scripts = manager
         .entries_matching(|name| {
             name.rsplit_once('.')
@@ -193,7 +232,15 @@ pub(super) fn detect(
         })
         .collect::<Vec<_>>();
     scripts.sort_by(|a, b| (&a.archive_path, &a.entry_name).cmp(&(&b.archive_path, &b.entry_name)));
+    scripts
+}
 
+pub(super) fn detect(
+    manager: &ResourceManager,
+    bootstrap_name: &str,
+    bootstrap: &[u8],
+) -> Result<Option<(NativeRuntimeProfile, Option<PendingProfile>)>> {
+    let scripts = bp_scripts(manager);
     let cache = ProfileCache::open();
     let mut hash = Fingerprint::new();
     hash.add(bootstrap_name.as_bytes());
@@ -357,6 +404,56 @@ mod tests {
             candidates,
             [("modern-fused", NativeAbiProfile::ModernFused)]
         );
+    }
+
+    #[cfg(fd_policy)]
+    #[test]
+    fn configured_api_set_resolves_ambiguous_game_and_rejects_incompatible_calls() {
+        use crate::{RuntimeEngine, text_encoding::GameEncodings};
+
+        let root = std::env::temp_dir().join(format!(
+            "ethornell-configured-api-set-{}",
+            std::process::id()
+        ));
+        let resource = root.join("resource");
+        let user = root.join("user");
+        std::fs::create_dir_all(&resource).unwrap();
+        std::fs::create_dir_all(&user).unwrap();
+        let config = resource.join(game_config::CONFIG_FILE);
+        std::fs::write(&config, "[game]\napi-set = \"anipani\"\n").unwrap();
+        let policy = file_policy::FilePolicy::new(&resource, &user).unwrap();
+        let manager = ResourceManager::open_game(&resource).unwrap();
+        let bootstrap = [0x00, 1, 0x00, 2, 0x91, 0x0a, 0x17];
+        let label = "system.arc:ipl._bp";
+        let start = || {
+            file_policy::scope(&policy, || {
+                RuntimeEngine::new(
+                    label,
+                    &bootstrap,
+                    manager.clone(),
+                    resource.clone(),
+                    false,
+                    true,
+                    false,
+                    GameEncodings::default(),
+                )
+            })
+        };
+        let mut runtime = start().unwrap();
+        assert_eq!(runtime.vm.native_abi_profile(), NativeAbiProfile::Anipani);
+        assert!(runtime.pending_api_profile.is_none());
+        assert_eq!(runtime.tick_vm().stop_reason, VmStopReason::Completed);
+
+        std::fs::write(&config, "[game]\napi-set = \"tayutama\"\n").unwrap();
+        let Err(error) = start() else {
+            panic!("an incompatible API set was accepted");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("incompatible with system.arc:ipl._bp at BP offset 0x4")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[cfg(fd_policy)]
