@@ -1743,6 +1743,10 @@ pub trait GraphApi {
         false
     }
 
+    fn set_window_text_overlay_mask(&mut self, _window: i32, _enabled: bool) -> bool {
+        false
+    }
+
     fn graph_input_object_exists(&self, _object: i32) -> bool {
         false
     }
@@ -4597,8 +4601,9 @@ impl Vm {
                 next_pc = self.jump_target_index(dest_program_index, 0x10)?;
             }
             BpOpcode::Known { code: 0x90 | 0x91 | 0x92, .. } => {
-                let id = instruction.raw.get(1).copied().unwrap_or_default() as u16;
-                self.note_call("graph", code, id);
+                let raw_id = instruction.raw.get(1).copied().unwrap_or_default() as u16;
+                self.note_call("graph", code, raw_id);
+                let (code, id) = native_abi::canonical_graph_call(self.native_abi_profile, code, raw_id);
                 api.observe_dispatch(NativeOpcode { group: code, id });
                 if fail_on_stub
                     && !self.effective_strict_support(NativeOpcode { group: code, id })
@@ -4606,7 +4611,18 @@ impl Vm {
                     self.note_stub("graph", code, id);
                     return Err(VmError::UnknownDispatch { group: code, id });
                 }
-                let direct_version_result = self.try_version_graph(api,code,id,trace_events)?;
+                let direct_version_result = if self.native_abi_profile == NativeAbiProfile::LegacyWindowText
+                    && (code, id) == (0x90, 0x8b)
+                {
+                    let mode = self.pop_int()?;
+                    let window = self.pop_int()?;
+                    if !api.set_window_text_overlay_mask(window, mode != 0) {
+                        return Err(VmError::Runtime("無効なウィンドウハンドルが指定されました".into()));
+                    }
+                    Some(Value::None)
+                } else {
+                    self.try_version_graph(api,code,id,trace_events)?
+                };
                 let result = if let Some(result) = direct_version_result { result } else if (code, id) == (0x92, 0x0e) && matches!(self.native_abi_profile, NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern | NativeAbiProfile::ModernFused) {
                     let pointer = self.pop_ptr()?;
                     let count = self.pop_int()?;
@@ -7094,6 +7110,11 @@ impl Vm {
         native_abi::lookup_profile(self.native_abi_profile,group,id).map(|a|a.installs_procedure).unwrap_or_else(||native_abi::installs_procedure(group,id))
     }
     fn effective_strict_support(&self,opcode:NativeOpcode)->bool {
+        if self.native_abi_profile == NativeAbiProfile::LegacyWindowText
+            && (opcode.group, opcode.id) == (0x90, 0x8b)
+        {
+            return true;
+        }
         if matches!(self.native_abi_profile,NativeAbiProfile::Anipani|NativeAbiProfile::ModernFused)
             && opcode.group==0xb0&&matches!(opcode.id,0x2a|0xc5) {return true;}
         if self.native_abi_profile==NativeAbiProfile::ModernFused && opcode.group==0xb0 && matches!(opcode.id,0x12|0x1b|0x1e|0x1f|0x60..=0x63|0x66..=0x68|0x6a|0x6c|0x6d|0x6f|0xc8|0xcf) {return true;}

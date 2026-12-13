@@ -33,6 +33,7 @@ pub enum NativeAbiProfile {
     /// version resource's Compatibility 1.72 alone does not select this
     /// profile.
     ModernFused,
+    LegacyWindowText,
 }
 
 /// BP 6C pushes the byte count first in engines with the four-result handler.
@@ -69,11 +70,75 @@ impl NativeAbiProfile {
     }
 
     pub fn supports_graph91_resource_mode(self) -> bool {
-        self != Self::Tayutama
+        !matches!(self, Self::Tayutama | Self::LegacyWindowText)
     }
 }
 
+/// Translate legacy window selectors before interpreting their operand stack.
+pub const fn canonical_graph_call(profile: NativeAbiProfile, group: u8, id: u16) -> (u8, u16) {
+    if matches!(profile, NativeAbiProfile::LegacyWindowText) {
+        match (group, id) {
+            (0x90, 0x87) => (0x91, 0x88),
+            (0x90, 0x89) => (0x91, 0x8a),
+            (0x90, 0x8a) => (0x91, 0x89),
+            (0x90, 0x8c) => (0x92, 0x88),
+            (0x90, 0x8d) => (0x92, 0x89),
+            (0x90, 0x8e) => (0x92, 0x8a),
+            (0x91, 0x8f) => (0x91, 0x8d),
+            _ => (group, id),
+        }
+    } else {
+        (group, id)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_window_text_reuses_font_style_and_spacing_contracts() {
+    for (old, group, new) in [
+        (0x87, 0x91, 0x88),
+        (0x89, 0x91, 0x8a),
+        (0x8a, 0x91, 0x89),
+        (0x8c, 0x92, 0x88),
+        (0x8d, 0x92, 0x89),
+        (0x8e, 0x92, 0x8a),
+    ] {
+        assert_eq!(
+            lookup_profile(NativeAbiProfile::LegacyWindowText, 0x90, old),
+            lookup(group, new),
+        );
+        assert_eq!(
+            lookup_profile(NativeAbiProfile::Tayutama, 0x90, old),
+            lookup(0x90, old),
+        );
+    }
+    let overlay = lookup_profile(NativeAbiProfile::LegacyWindowText, 0x90, 0x8b).unwrap();
+    assert_eq!((overlay.argc, overlay.stack_outputs), (2, 0));
+    let cursor = lookup_profile(NativeAbiProfile::LegacyWindowText, 0x91, 0x8f).unwrap();
+    assert_eq!((cursor.argc, cursor.stack_outputs), (1, 3));
+}
+
+#[test]
+#[cfg(test)]
+fn scaled_sprite_uses_the_legacy_operand_count() {
+    let legacy = lookup_profile(NativeAbiProfile::LegacyWindowText, 0x90, 0x5a).unwrap();
+    let modern = lookup_profile(NativeAbiProfile::Tayutama, 0x90, 0x5a).unwrap();
+    assert_eq!((legacy.argc, legacy.stack_outputs), (13, 0));
+    assert_eq!((modern.argc, modern.stack_outputs), (10, 0));
+}
+
 pub fn lookup_profile(profile: NativeAbiProfile, group:u8, id:u16)->Option<NativeCallAbi> {
+    if matches!(profile, NativeAbiProfile::LegacyWindowText) && group == 0x90
+        && matches!(id, 0x5a | 0x8b)
+    {
+        return Some(NativeCallAbi {
+            argc: if id == 0x5a { 13 } else { 2 },
+            stack_outputs: 0,
+            installs_procedure: false,
+            raw_descriptor_bit8: false,
+        });
+    }
+    let (group, id) = canonical_graph_call(profile, group, id);
     if matches!(profile, NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused) {
         let extension = match (group,id) {
             (0x80,0x03|0x9f|0xec) | (0x81,0xd8) => Some((2,1)),

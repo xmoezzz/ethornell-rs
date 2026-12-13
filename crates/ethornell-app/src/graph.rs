@@ -32,6 +32,16 @@ impl NativeHitMask {
     }
 }
 
+/// The early Graph90:5A sprite, whose scale follows the object's fixed parameter.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LegacyScaledSprite {
+    pub(crate) origin: (i32, i32),
+    pub(crate) raster_origin: (i32, i32),
+    pub(crate) scale_16_16: (i32, i32),
+    pub(crate) linear_sampling: bool,
+    pub(crate) clamp_extent: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct RuntimeGraphObjectProperties {
     /// Exact target base field image.  The semantic fields below are portable
@@ -45,6 +55,7 @@ pub(crate) struct RuntimeGraphObjectProperties {
     /// Primary display bitmap for Sprite/Background subclasses. Keep this
     /// separate from CDspObj hit masks and CDspObjSprite auxiliary bitmaps.
     pub(crate) format_resource: Option<i32>,
+    pub(crate) legacy_scaled_sprite: Option<LegacyScaledSprite>,
     /// CDspObjSprite +0x13C auxiliary bitmap installed by Graph90:55 /
     /// sub_427F80. This modifies Sprite rendering but is not its primary.
     pub(crate) aux_resource: Option<i32>,
@@ -66,6 +77,7 @@ impl Default for RuntimeGraphObjectProperties {
             mask_alpha: 0,
             alpha_multiplier: 256,
             format_resource: None,
+            legacy_scaled_sprite: None,
             aux_resource: None,
             hit_mask_resource: None,
             hit_mask: None,
@@ -358,6 +370,8 @@ pub(crate) struct RuntimeSurface {
     /// CDspObjWindow+0x3C0/+0x3C4/+0x3C8. The target stores one of six
     /// permutations of the three window composition passes.
     pub(crate) composition_order: [i32; 3],
+    /// Early windows clear their text under active selection overlays when set.
+    pub(crate) mask_text_under_overlays: bool,
     /// Native blend selector written by Graph90:85.
     pub(crate) blend_mode: i32,
     /// CDspObjWindow+956. When set, the backing bitmap and child layers are
@@ -396,6 +410,7 @@ impl RuntimeSurface {
             valid_bottom: height.max(1.0).round() as i32 - 1,
             resource_id: None,
             composition_order: [0, 1, 2],
+            mask_text_under_overlays: false,
             blend_mode: 0,
             isolated_group: false,
             line_spacing_percent: 0,

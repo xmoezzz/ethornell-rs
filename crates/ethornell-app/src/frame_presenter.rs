@@ -129,6 +129,27 @@ fn prepare_scene_frame(
     api.materialize_active_draw_images();
     let mut items = api.graph_output_draw_items();
     items.extend(api.native_control_draw_items());
+    let masked = api.graph_surfaces.keys().filter_map(|&window| {
+        snapshot::mask_window_text(api, window, api.surface_display_opacity(window), |node| {
+            api.should_draw_text_node(node)
+        })
+    }).collect::<Vec<_>>();
+    let mut masked_nodes = BTreeSet::new();
+    let mut masked_textures = BTreeSet::new();
+    for plane in masked {
+        masked_nodes.extend(plane.nodes);
+        masked_textures.insert(plane.item.key.clone());
+        api.store_graph_image(plane.item.key.clone(), plane.image);
+        items.push(plane.item);
+    }
+    let expired = api.graph_images.keys()
+        .filter(|key| key.starts_with(snapshot::MASKED_WINDOW_TEXT_PREFIX) && !masked_textures.contains(*key))
+        .cloned()
+        .collect::<Vec<_>>();
+    for key in expired {
+        api.release_graph_image_pixels(&key);
+        api.graph_image_revisions.remove(&key);
+    }
     for item in &items {
         if !api.graph_images.contains_key(&item.key) {
             api.ensure_graph_image_materialized(&item.key);
@@ -239,13 +260,15 @@ fn prepare_scene_frame(
             }
         }
     }
-    compose_commands(api, items, textures)
+    compose_commands(api, items, textures, &masked_nodes, &masked_textures)
 }
 
 fn compose_commands(
     api: &RuntimeTraceApi,
     items: Vec<crate::graph::RuntimeGraphDrawItem>,
     textures: &BTreeMap<String, CachedGraphTexture>,
+    masked_nodes: &BTreeSet<i32>,
+    masked_textures: &BTreeSet<String>,
 ) -> Result<Vec<RenderCommand>> {
     let mut commands = vec![RenderCommand::Clear {
         color: [0.0, 0.0, 0.0, 1.0],
@@ -256,6 +279,10 @@ fn compose_commands(
             continue;
         };
         let texture = &cached.handle;
+        if masked_textures.contains(&item.key) {
+            commands.push(texture_command(&item, texture, text_render_z(item.z)));
+            continue;
+        }
         // Preserve the recovered BackF exception for projected Sprite 5/6:
         // stable renderer z sorting must not undo native display-tree order.
         flattened_z = item.z.max(flattened_z);
@@ -263,9 +290,9 @@ fn compose_commands(
     }
     for node in api
         .text_nodes
-        .values()
-        .filter(|n| api.should_draw_text_node(n))
-        .flat_map(|n| api.presentation_text_nodes(n))
+        .iter()
+        .filter(|(id, n)| !masked_nodes.contains(id) && api.should_draw_text_node(n))
+        .flat_map(|(_, n)| api.presentation_text_nodes(n))
     {
         // compose_commands is also exercised without a GPU in regression tests.
         validate_text(&node.text, node.size)?;
@@ -560,7 +587,7 @@ mod tests {
             },
         )]);
         let commands =
-            compose_commands(&api(), vec![item(100), item(40), item(i32::MAX)], &textures).unwrap();
+            compose_commands(&api(), vec![item(100), item(40), item(i32::MAX)], &textures, &BTreeSet::new(), &BTreeSet::new()).unwrap();
         let mut zs = Vec::new();
         for command in commands.into_iter().skip(1) {
             let RenderCommand::DrawTexture {
@@ -638,7 +665,7 @@ mod tests {
         api.surface_text_states.entry(window).or_default().font_size = 28;
         api.start_native_message("ab\ncd".into(), Some(window));
         api.reveal_text_on_input();
-        let commands = compose_commands(&api, Vec::new(), &BTreeMap::new()).unwrap();
+        let commands = compose_commands(&api, Vec::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeSet::new()).unwrap();
         let pitches = commands
             .iter()
             .filter_map(|command| match command {
@@ -686,7 +713,7 @@ mod tests {
         };
         let layout = api.formatted_text_layout(&node);
         api.text_nodes.insert(2, node.clone());
-        let commands = compose_commands(&api, Vec::new(), &BTreeMap::new()).unwrap();
+        let commands = compose_commands(&api, Vec::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeSet::new()).unwrap();
         assert_eq!(commands.len(), 5);
         let RenderCommand::DrawText {
             text,

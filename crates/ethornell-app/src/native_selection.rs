@@ -9,6 +9,7 @@ pub(crate) struct SelectionRegistry {
     next_id: u64,
     states: BTreeMap<u64, Selection>,
     overlays: BTreeMap<(i32, usize), i32>,
+    overlay_formats: BTreeMap<i32, i32>,
 }
 
 #[derive(Debug)]
@@ -668,7 +669,8 @@ impl RuntimeTraceApi {
                         if let Some(image) =
                             state.bracket_images.as_ref().and_then(|b| b[i].clone())
                         {
-                            self.set_selection_image_overlay(window, i + 1, image, x, rect[1] + dy);
+                            let format = self.bitmap_formats.get(&bitmap).copied().unwrap_or(2);
+                            self.set_selection_image_overlay(window, i + 1, image, format, x, rect[1] + dy);
                         }
                     }
                 }
@@ -753,6 +755,16 @@ impl RuntimeTraceApi {
         node
     }
 
+    pub(super) fn window_selection_overlays(&self, window: i32) -> impl Iterator<Item = (i32, i32)> + '_ {
+        self.native_selections
+            .overlays
+            .range((window, 0)..=(window, 7))
+            .filter_map(|(_, &node)| {
+                (self.graph_layers.contains_key(&node) || self.text_nodes.contains_key(&node))
+                    .then(|| (node, self.native_selections.overlay_formats.get(&node).copied().unwrap_or(2)))
+            })
+    }
+
     fn clear_selection_overlays(&mut self, window: i32) {
         let ids = self
             .native_selections
@@ -762,6 +774,7 @@ impl RuntimeTraceApi {
             .collect::<Vec<_>>();
         for id in ids {
             self.graph_layers.remove(&id);
+            self.native_selections.overlay_formats.remove(&id);
             self.release_screen_text_node(id);
         }
     }
@@ -780,7 +793,8 @@ impl RuntimeTraceApi {
             }
             return;
         };
-        self.set_selection_image_overlay(window, slot, image, x, y);
+        let format = self.bitmap_formats.get(&bitmap).copied().unwrap_or(2);
+        self.set_selection_image_overlay(window, slot, image, format, x, y);
     }
 
     fn set_selection_image_overlay(
@@ -788,10 +802,12 @@ impl RuntimeTraceApi {
         window: i32,
         slot: usize,
         image: DecodedImage,
+        format: i32,
         x: i32,
         y: i32,
     ) {
         let node = self.selection_overlay_node(window, slot);
+        self.native_selections.overlay_formats.insert(node, format);
         let source = RuntimeClipRect {
             x: 0.0,
             y: 0.0,
@@ -874,6 +890,30 @@ mod tests {
                 blink_confirmation: id == 0xA3,
             },
         }
+    }
+
+    #[test]
+    fn legacy_window_text_mask_clears_only_the_temporary_text_plane() {
+        let (mut api, window) = runtime();
+        let font = ethornell_render::FontProvider::load_system_cjk_font().unwrap();
+        snapshot::with_font(&font, || {
+            api.draw_window_text_at_once(window, "Test", None);
+            ethornell_vm::GraphApi::set_window_text_overlay_mask(&mut api, window, true);
+            let pixel = |alpha| DecodedImage { width: 1, height: 1, rgba: vec![255, 0, 0, alpha] };
+            api.set_selection_image_overlay(window, 0, pixel(0), 2, 0, 0);
+            let original = snapshot::mask_window_text(&api, window, 1.0, |_| true).unwrap().image;
+            let index = original.rgba.chunks_exact(4).position(|pixel| pixel[3] != 0).unwrap();
+            let x = (index % original.width as usize) as i32;
+            let y = (index / original.width as usize) as i32;
+            api.set_selection_image_overlay(window, 0, pixel(128), 2, x, y);
+            let masked = snapshot::mask_window_text(&api, window, 1.0, |_| true).unwrap().image;
+            let mut expected = original;
+            expected.rgba[index * 4..index * 4 + 4].fill(0);
+            assert_eq!(masked.rgba, expected.rgba);
+            assert!(api.text_nodes.values().any(|node| node.text == "Test"));
+            ethornell_vm::GraphApi::set_window_text_overlay_mask(&mut api, window, false);
+            assert!(snapshot::mask_window_text(&api, window, 1.0, |_| true).is_none());
+        });
     }
 
     #[test]
