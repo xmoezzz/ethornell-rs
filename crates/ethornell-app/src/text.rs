@@ -1,11 +1,13 @@
 use super::{NATIVE_DISPLAY_Z, RuntimeTraceApi, value_to_i32};
 use crate::display_tree::NativeDisplayKind;
 use crate::graph::{RuntimeGraphLayer, RuntimeUserControl};
+use crate::graph_defaults::MessageTextStyle;
 use crate::ruby_registry::RubyRegistry;
 use crate::text_anim::{
     ParsedMessageMarkup, RuntimeLinkSpan, RuntimeRubySpan, RuntimeTextStyle, RuntimeTextStyleSpan,
     RuntimeTimelineMark, normalize_message_text, parse_message_markup_with,
 };
+use ethornell_render::ZERO_WIDTH_SPACE;
 use std::collections::BTreeMap;
 
 const MESSAGE_TEXT_NODE_ID: i32 = -20_000;
@@ -1134,29 +1136,37 @@ impl RuntimeTraceApi {
         state
     }
 
-    /// Records the colour and style of the new text a 92:90/92:91 call draws
-    /// in `target`. An empty message wait leaves committed glyphs unchanged.
-    pub(crate) fn set_message_text_style(
+    /// The native colour query observes even a control-only call. The drawing
+    /// style is applied separately, once the formatter knows what it draws.
+    pub(crate) fn message_text_style(
         &mut self,
         target: i32,
-        text: &str,
         packed_rgb: i32,
         style: [i32; 5],
-    ) {
+    ) -> MessageTextStyle {
         self.system92_text_colour = packed_rgb;
-        // 92:90 also installs a message wait for an empty string. The target
-        // has already blitted the previous glyph records into the window;
-        // this call's colours cannot repaint them (sub_435290/sub_437940).
-        if text.is_empty() {
-            return;
-        }
         let font_size = self.window_text_state(Some(target)).font_size.round() as i32;
-        self.surface_text_states
-            .entry(target)
-            .or_default()
-            .message_style = Some(crate::graph_defaults::MessageTextStyle::from_operands(
-            packed_rgb, style, font_size,
-        ));
+        MessageTextStyle::from_operands(packed_rgb, style, font_size)
+    }
+
+    fn apply_new_message_style(
+        &mut self,
+        window: i32,
+        state: &mut TextState,
+        style: Option<MessageTextStyle>,
+        mut new_chars: impl Iterator<Item = char>,
+    ) {
+        // The target has already blitted committed glyphs to the window.
+        // A wait or layout control alone cannot repaint them.
+        if let Some(style) = style
+            && new_chars.any(|ch| !matches!(ch, '\n' | ZERO_WIDTH_SPACE))
+        {
+            self.surface_text_states
+                .entry(window)
+                .or_default()
+                .message_style = Some(style);
+            state.color = style.color(state.color[3]);
+        }
     }
 
     /// The shadow a text node is drawn with: its window's message style when
@@ -1209,6 +1219,7 @@ impl RuntimeTraceApi {
         window: i32,
         text: &str,
         encoding: Option<&'static encoding_rs::Encoding>,
+        style: Option<MessageTextStyle>,
     ) -> (TextState, ParsedMessageMarkup, usize) {
         let text = match text.rfind('\x0c') {
             Some(page_feed) => {
@@ -1217,7 +1228,6 @@ impl RuntimeTraceApi {
             }
             None => text,
         };
-        let mut state = self.window_text_state(Some(window));
         // `92:9F` stores dword_507650; -1 leaves link glyphs uncoloured.
         let link_color = (self.system92_text_render_override != -1)
             .then(|| (self.system92_text_render_override as u32) & 0x00ff_ffff);
@@ -1225,6 +1235,7 @@ impl RuntimeTraceApi {
             text, &mut self.graph_defaults.ruby_registry, link_color,
             self.bp_profile == ethornell_vm::NativeAbiProfile::ModernFused, encoding,
         );
+        let mut state = self.window_text_state(Some(window));
         let (page_chars, markup) = match self.message_pages.get(&window) {
             Some(page) => {
                 // window_text_state measured the room from the cursor; the
@@ -1243,6 +1254,12 @@ impl RuntimeTraceApi {
         let (parsed, map) = wrap_parsed_message(markup.clone(), &state);
         self.system92_text_fragment_records = link_fragment_records(&parsed, &state);
         let committed_chars = map.get(page_chars).copied().unwrap_or_default();
+        self.apply_new_message_style(
+            window,
+            &mut state,
+            style,
+            parsed.text.chars().skip(committed_chars),
+        );
         let line_offsets = self.message_line_offsets(window, &parsed.text, &state);
         let (mut cursor_x, cursor_y) = message_end_cursor(&parsed.text, &state);
         if cursor_x > state.x as i32 {
@@ -1430,8 +1447,10 @@ impl RuntimeTraceApi {
         window: i32,
         text: &str,
         encoding: Option<&'static encoding_rs::Encoding>,
+        style: Option<MessageTextStyle>,
     ) -> String {
-        let (state, parsed, committed_chars) = self.continue_message_page(window, text, encoding);
+        let (state, parsed, committed_chars) =
+            self.continue_message_page(window, text, encoding, style);
         let drawn = parsed.text.chars().skip(committed_chars).collect();
         let page_chars = parsed.text.chars().count();
         self.native_message_surface_target = Some(window);
@@ -1453,8 +1472,8 @@ impl RuntimeTraceApi {
         target: i32,
         text: &str,
         encoding: Option<&'static encoding_rs::Encoding>,
+        style: Option<MessageTextStyle>,
     ) {
-        let state = self.window_text_state(Some(target));
         if !text.is_empty() {
             // sub_486500 and the message procedure both enter
             // sub_42B710, so direct formatted draws must preserve the
@@ -1466,13 +1485,15 @@ impl RuntimeTraceApi {
                 // a message draws. It is laid out on the window's
                 // page: from a cursor in mid-line it goes on to the
                 // window's right edge and wraps to its left edge.
-                let drawn = self.draw_window_text_at_once(target, text, encoding);
+                let drawn = self.draw_window_text_at_once(target, text, encoding, style);
                 self.surface_text_buffers
                     .entry(target)
                     .or_default()
                     .push_str(&drawn);
             } else {
+                let mut state = self.window_text_state(Some(target));
                 let parsed = parse_and_wrap_styled_message(text, &state);
+                self.apply_new_message_style(target, &mut state, style, parsed.text.chars());
                 self.surface_text_buffers
                     .entry(target)
                     .or_default()
@@ -1538,7 +1559,7 @@ impl RuntimeTraceApi {
             .message_style = Some(crate::graph_defaults::MessageTextStyle::from_operands(
             rgb, style, size,
         ));
-        self.draw_formatted_window_text(target, text, None);
+        self.draw_formatted_window_text(target, text, None, None);
     }
 
     pub(crate) fn start_native_message(
@@ -1546,7 +1567,7 @@ impl RuntimeTraceApi {
         text: String,
         target_surface: Option<i32>,
     ) -> i32 {
-        self.start_native_message_with_encoding(text, target_surface, None)
+        self.start_native_message_with_encoding(text, target_surface, None, None)
     }
 
     pub(crate) fn start_native_message_with_encoding(
@@ -1554,9 +1575,10 @@ impl RuntimeTraceApi {
         text: String,
         target_surface: Option<i32>,
         encoding: Option<&'static encoding_rs::Encoding>,
+        style: Option<MessageTextStyle>,
     ) -> i32 {
         let (state, parsed, committed_chars) = match target_surface {
-            Some(window) => self.continue_message_page(window, &text, encoding),
+            Some(window) => self.continue_message_page(window, &text, encoding, style),
             None => {
                 let state = self.window_text_state(None);
                 let parsed = self.parse_message_with_registry(&text, &state);
@@ -2675,11 +2697,10 @@ fn link_fragment_records(
 /// right edge of its valid rectangle (`state.width`): a glyph goes on the
 /// line while it ends at or before that edge (`sub_42C680`), measured with
 /// the glyph advances text is drawn with. Wide (CJK) glyphs break anywhere,
-/// with the kinsoku rules; other glyphs form words that break only at
-/// spaces, as Wonderful Everyday's English build does (the reference build
-/// has no word rule): a word goes on the line if it ends at least one font
-/// height before the edge, or at the edge when it ends in hanging
-/// punctuation, as the target lays out bitmap text (`sub_435290`). A space
+/// with the kinsoku rules. Other glyphs form words separated by spaces or
+/// zero-width spaces. As in Wonderful Everyday's English build, a word goes
+/// on the line if it ends at least one font height before the edge, or at
+/// the edge when it ends in hanging punctuation (`sub_435290`). A space
 /// never starts a new line: it stays at the end of the line it follows. A
 /// word longer than a whole line breaks by glyph.
 fn wrap_text_to_state_with_map(
@@ -2728,7 +2749,7 @@ fn wrap_text_to_state_with_map(
         let single = chunk_end == index + 1;
         let word_start =
             single && is_word_char(chars[index]) && (index == 0 || !is_word_char(chars[index - 1]));
-        let needed = if single && chars[index] == ' ' {
+        let needed = if single && matches!(chars[index], ' ' | ZERO_WIDTH_SPACE) {
             0.0
         } else if word_start {
             let length = chars[index..]
@@ -2787,7 +2808,8 @@ fn wrap_text_to_state_with_map(
 /// CJK glyphs (CJK symbols, kana, ideographs, Hangul, full- and half-width
 /// forms).
 fn is_word_char(ch: char) -> bool {
-    !ch.is_whitespace()
+    ch != ZERO_WIDTH_SPACE
+        && !ch.is_whitespace()
         && !matches!(
             ch as u32,
             0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF
@@ -2920,6 +2942,14 @@ mod tests {
         assert_eq!(
             wrap_text_to_state("aaaa bbbb cccc dd ee\u{2019}e.", &latin_text_state()),
             "aaaa bbbb cccc dd \nee\u{2019}e."
+        );
+    }
+
+    #[test]
+    fn zero_width_space_provides_a_word_break_without_advance() {
+        assert_eq!(
+            wrap_text_to_state("aaaa bbbb cccc ddd\u{200b}eeee", &latin_text_state()),
+            "aaaa bbbb cccc ddd\u{200b}\neeee"
         );
     }
 

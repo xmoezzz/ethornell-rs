@@ -454,6 +454,10 @@ pub(crate) fn rasterize_text_with_cache(
                 })
                 .unwrap_or(base_rgba);
             let resolved = fallback.resolve(font, ch);
+            let Some(id) = resolved.id else {
+                char_index += 1;
+                continue;
+            };
             let scale = resolved.scale(px_height);
             let qx = (cursor_x * 4.0).round() as i32;
             let origin_x = qx.div_euclid(4);
@@ -461,7 +465,7 @@ pub(crate) fn rasterize_text_with_cache(
             let advance = resolved.advance(px_height);
             if let Some(cache) = glyph_cache.as_deref_mut() {
                 let cached =
-                    cache.get_or_rasterize(&resolved.font, resolved.id, scale, sub_x, sub_y);
+                    cache.get_or_rasterize(&resolved.font, id, scale, sub_x, sub_y);
                 let bw = cached.width as usize;
                 let bh = cached.height as usize;
                 if bw > 0 && bh > 0 {
@@ -543,9 +547,7 @@ pub(crate) fn rasterize_text_with_cache(
                     }
                 }
             } else {
-                let glyph = resolved
-                    .id
-                    .with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline_y));
+                let glyph = id.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline_y));
                 if let Some(outlined) = resolved.font.outline_glyph(glyph) {
                     let bounds = outlined.px_bounds();
                     outlined.draw(|gx, gy, coverage| {

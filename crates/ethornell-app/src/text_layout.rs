@@ -84,7 +84,13 @@ pub(crate) fn layout_text_variable(
 )->(TextLayout,Vec<i32>) {
     let chars = text.chars().collect::<Vec<_>>();
     let pitch = line_pitch(params.size, params.pitch_percent);
-    let step = |index:usize,ch: char| advance_of(index,ch) + params.spacing;
+    let step = |index: usize, ch: char| {
+        if ch == ethornell_render::ZERO_WIDTH_SPACE {
+            0.0
+        } else {
+            advance_of(index, ch) + params.spacing
+        }
+    };
     let right = params.bitmap_width;
 
     let indent = if params.kinsoku && params.indent_brackets && chars.first().is_some_and(|c| INDENT_OPENERS.contains(*c)) {
@@ -114,6 +120,9 @@ pub(crate) fn layout_text_variable(
         while metric<metrics.len()&&metrics[metric].0<=index {
             let (_,set,size)=metrics[metric];
             maximum=if set {size as f32} else {maximum.max(size as f32)};metric+=1;
+        }
+        if ch == ethornell_render::ZERO_WIDTH_SPACE {
+            continue;
         }
         if (ch as u32) < 0x20 {
             if ch == '\n' {

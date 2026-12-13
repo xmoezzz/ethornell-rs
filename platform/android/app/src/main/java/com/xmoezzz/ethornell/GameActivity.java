@@ -32,7 +32,9 @@ import org.json.JSONObject;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -46,16 +48,32 @@ public final class GameActivity extends Activity
     static final String EXTRA_GAME = "game";
     private static final String TAG = "ethornell";
 
+    // Native sessions and their windows must be created and destroyed on the
+    // same thread. Keep it alive across Activity recreation.
+    private static final class EngineQueue {
+        static final Handler HANDLER = start();
+        static final Map<File, GameActivity> owners = new HashMap<>();
+
+        private static Handler start() {
+            HandlerThread thread = new HandlerThread("ethornell-engine");
+            thread.start();
+            return new Handler(thread.getLooper());
+        }
+    }
+
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private HandlerThread engineThread;
-    private Handler engine;
+    private final Handler engine = EngineQueue.HANDLER;
     private SurfaceView view;
 
     // Engine thread only.
     private long handle;
     private long generation;
     private boolean running;
+    private File sessionUser;
     private final long[] eventMeta = new long[3];
+
+    // Written on the engine thread after native teardown, read by UI callbacks.
+    private volatile boolean sessionEnded;
 
     // UI thread only: lifecycle and audio focus.
     private final PauseState pauseState = new PauseState();
@@ -91,7 +109,6 @@ public final class GameActivity extends Activity
         view = new SurfaceView(this);
         view.setFocusable(true);
         view.setFocusableInTouchMode(true);
-        view.getHolder().addCallback(this);
         view.setOnTouchListener((v, event) -> onTouch(event));
         setContentView(view);
         hideSystemBars();
@@ -111,24 +128,32 @@ public final class GameActivity extends Activity
         int flags = library.hidpiText() ? NativeEngine.CONFIG_HIDPI_TEXT : 0;
         setTitle(game);
 
-        engineThread = new HandlerThread("ethornell-engine");
-        engineThread.start();
-        engine = new Handler(engineThread.getLooper());
         engine.post(() -> {
             if (library.isLinked(game) && !root.isDirectory()) {
                 fail(getString(R.string.link_folder_unavailable));
                 return;
             }
-            NativeEngine.nativeInit(getApplicationContext());
+            if (NativeEngine.nativeInit(getApplicationContext()) != 0) {
+                fail(NativeEngine.nativeLastError());
+                return;
+            }
+            GameActivity previous = EngineQueue.owners.get(user);
+            if (previous != null) {
+                previous.stopSession();
+                ui.post(previous::finish);
+            }
             handle = NativeEngine.nativeCreate(
                     root.getAbsolutePath(), user.getAbsolutePath(), "", encoding, flags);
             if (handle == 0) {
                 fail(NativeEngine.nativeLastError());
                 return;
             }
+            sessionUser = user;
+            EngineQueue.owners.put(user, this);
             running = true;
             Choreographer.getInstance().postFrameCallback(this);
         });
+        view.getHolder().addCallback(this);
     }
 
     // ---- engine thread ----
@@ -161,18 +186,18 @@ public final class GameActivity extends Activity
                     Log.i(TAG, message);
                     break;
                 case NativeEngine.EVENT_CONFIRMATION:
-                    ui.post(() -> showRequest(requestId, code, message));
+                    postToUi(() -> showRequest(requestId, code, message));
                     break;
                 case NativeEngine.EVENT_CLOSED:
                     running = false;
-                    ui.post(this::finish);
+                    postToUi(this::finish);
                     return;
                 case NativeEngine.EVENT_TITLE:
-                    ui.post(() -> setTitle(message));
+                    postToUi(() -> setTitle(message));
                     break;
                 case NativeEngine.EVENT_DIALOG: {
                     String payload = NativeEngine.nativeRequestPayload(handle, requestId);
-                    ui.post(() -> showDialog(requestId, payload));
+                    postToUi(() -> showDialog(requestId, payload));
                     break;
                 }
                 default:
@@ -181,13 +206,18 @@ public final class GameActivity extends Activity
         }
     }
 
+    private void postToUi(Runnable callback) {
+        ui.post(() -> {
+            if (!sessionEnded && !destroyed && !isFinishing()) {
+                callback.run();
+            }
+        });
+    }
+
     private void fail(String message) {
         running = false;
         Log.e(TAG, "engine stopped: " + message);
-        ui.post(() -> {
-            if (isFinishing()) {
-                return;
-            }
+        postToUi(() -> {
             new AlertDialog.Builder(this)
                     .setTitle(R.string.engine_error)
                     .setMessage(message)
@@ -388,6 +418,9 @@ public final class GameActivity extends Activity
 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
+        if (sessionEnded) {
+            return;
+        }
         // The engine must be done with the window before it goes away.
         CountDownLatch detached = new CountDownLatch(1);
         engine.post(() -> {
@@ -405,7 +438,7 @@ public final class GameActivity extends Activity
 
     private void publishPauseState() {
         int mask = pauseState.mask();
-        if (engine != null && !destroyed) {
+        if (!destroyed && !sessionEnded) {
             engine.post(() -> {
                 if (handle != 0 && running && NativeEngine.nativeSetPaused(handle, mask) < 0) {
                     fail(NativeEngine.nativeLastError());
@@ -474,18 +507,23 @@ public final class GameActivity extends Activity
         super.onPause();
     }
 
+    private void stopSession() {
+        running = false;
+        Choreographer.getInstance().removeFrameCallback(this);
+        if (handle != 0) {
+            NativeEngine.nativeDestroy(handle);
+            handle = 0;
+            EngineQueue.owners.remove(sessionUser, this);
+            sessionUser = null;
+        }
+        sessionEnded = true;
+    }
+
     @Override
     protected void onDestroy() {
         destroyed = true;
         abandonAudioFocus();
-        engine.post(() -> {
-            running = false;
-            if (handle != 0) {
-                NativeEngine.nativeDestroy(handle);
-                handle = 0;
-            }
-        });
-        engineThread.quitSafely();
+        engine.post(this::stopSession);
         super.onDestroy();
     }
 

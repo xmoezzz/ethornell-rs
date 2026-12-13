@@ -6,7 +6,7 @@
 //! has returned, as `platform/android/include/ABI.md` asks of a JNI host.
 use super::*;
 use jni::JNIEnv;
-use jni::objects::{JClass, JLongArray, JObject, JString};
+use jni::objects::{GlobalRef, JClass, JLongArray, JObject, JString};
 use jni::sys::{jfloat, jint, jlong, jstring};
 
 #[link(name = "android")]
@@ -25,6 +25,9 @@ struct Window {
 thread_local! {
     static WINDOWS: RefCell<BTreeMap<u64, Window>> = const { RefCell::new(BTreeMap::new()) };
 }
+
+// The C ABI borrows this reference for the lifetime of the Android process.
+static APPLICATION: Mutex<Option<GlobalRef>> = Mutex::new(None);
 
 fn release_window(handle: u64, generation: Option<u64>) {
     WINDOWS.with(|windows| {
@@ -60,6 +63,19 @@ pub extern "system" fn Java_com_xmoezzz_ethornell_NativeEngine_nativeInit(
     _: JClass,
     context: JObject,
 ) -> jint {
+    if context.is_null() {
+        return fail(ARG, "null Application context");
+    }
+    let Ok(mut application) = APPLICATION.lock() else {
+        return fail(STATE, "Application context lock poisoned");
+    };
+    if let Some(current) = application.as_ref() {
+        return match env.is_same_object(&context, current.as_obj()) {
+            Ok(true) => 0,
+            Ok(false) => fail(STATE, "context already initialized with a different Application"),
+            Err(_) => fail(STATE, "Application identity check failed"),
+        };
+    }
     let Ok(vm) = env.get_java_vm() else {
         return fail(STATE, "JavaVM unavailable");
     };
@@ -70,8 +86,9 @@ pub extern "system" fn Java_com_xmoezzz_ethornell_NativeEngine_nativeInit(
         vm.get_java_vm_pointer().cast(),
         global.as_obj().as_raw().cast(),
     );
-    // The context stays referenced for the life of the process (ABI v1).
-    std::mem::forget(global);
+    if status == 0 {
+        *application = Some(global);
+    }
     status
 }
 

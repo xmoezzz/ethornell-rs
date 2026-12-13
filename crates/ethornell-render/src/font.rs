@@ -133,7 +133,7 @@ impl FontProvider {
 /// The printable chars of `text`, each once, in order.
 fn required_chars(text: &str) -> Vec<char> {
     text.chars()
-        .filter(|ch| !ch.is_control())
+        .filter(|&ch| !ch.is_control() && ch != crate::ZERO_WIDTH_SPACE)
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
