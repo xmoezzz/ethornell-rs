@@ -17903,7 +17903,7 @@ mod input_tests {
         let Value::Int(window) = call_graph(&mut api, 0x90, 0x80, &mut create).unwrap() else {
             panic!("window");
         };
-        api.draw_window_text_at_once(window, "kept", None);
+        api.draw_window_text_at_once(window, "kept", None, None);
         let mut fill = vec![Value::Int(window), Value::Int(0x80123456_u32 as i32)];
         call_graph(&mut api, 0x92, 0x8a, &mut fill).unwrap();
         assert_eq!(
@@ -18277,10 +18277,32 @@ mod input_tests {
     }
 
     #[test]
-    fn empty_styled_message_wait_preserves_the_already_drawn_text_style() {
+    fn control_only_styled_message_wait_preserves_the_already_drawn_text_style() {
+        for profile in [
+            ethornell_vm::NativeAbiProfile::Tayutama,
+            ethornell_vm::NativeAbiProfile::ModernFused,
+        ] {
+            for (wait, layout_suffix) in [
+                ("", ""),
+                ("\r", ""),
+                ("\x02", ""),
+                ("\n", "\n"),
+                ("\u{200b}", "\u{200b}"),
+            ] {
+                assert_styled_message_wait(profile, wait, layout_suffix);
+            }
+        }
+    }
+
+    fn assert_styled_message_wait(
+        profile: ethornell_vm::NativeAbiProfile,
+        wait_text: &str,
+        layout_suffix: &str,
+    ) {
         let manager =
             ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
+        api.bp_profile = profile;
         let window = message_window(&mut api);
         api.surface_text_states.entry(window).or_default().font_size = 28;
         // Draw a coloured sentence with a black edge, then install a wait
@@ -18302,12 +18324,16 @@ mod input_tests {
         ]
         .map(Value::Int)
         .to_vec();
-        wait[1] = Value::Str(String::new());
+        wait[1] = Value::Str(wait_text.into());
         call_graph(&mut api, 0x92, 0x90, &mut wait).unwrap();
         api.tick_text(10_000);
 
         let after = &api.text_nodes[&node];
-        assert_eq!(after.text, before.text);
+        assert_eq!(
+            after.text,
+            format!("{}{layout_suffix}", before.text),
+            "{profile:?} {wait_text:?}"
+        );
         assert_eq!(
             after.color, before.color,
             "a wait must not recolour committed glyphs"
@@ -18323,7 +18349,7 @@ mod input_tests {
         );
         assert!(
             api.native_message_active,
-            "the empty call must still install the message wait"
+            "the control-only call must still install the message wait"
         );
     }
 
@@ -29816,21 +29842,20 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 // Source order (object, text, colour, _, _, _, five style
                 // fields): the system scripts pass their text colour setting
                 // and its edge style here.
-                if args.len() == 11 {
+                let style = (args.len() == 11).then(|| {
                     let int = |index: usize| value_to_i32(&args[index]);
-                    self.set_message_text_style(
+                    self.message_text_style(
                         target,
-                        text.as_deref().unwrap_or_default(),
                         int(8),
                         [int(4), int(3), int(2), int(1), int(0)],
-                    );
-                }
+                    )
+                });
                 // 444EA0 -> 416C30: final formatter flag reserves one
                 // font cell for centred text, including immediate skip draws.
                 self.surface_text_states.entry(target).or_default().alignment_reserve_cell =
                     args.get(5).map(value_to_i32).unwrap_or_default() != 0;
                 if let Some(text) = text.as_deref() {
-                    self.draw_formatted_window_text(target, text, text_encoding);
+                    self.draw_formatted_window_text(target, text, text_encoding, style);
                 }
                 tracing::debug!(
                     target,
@@ -29887,15 +29912,14 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 }
                 // Source order (object, text, colour, _, _, _, five style
                 // fields, ...), the same head as Graph92:91.
-                if args.len() == 15 {
+                let style = (args.len() == 15).then(|| {
                     let int = |index: usize| value_to_i32(&args[index]);
-                    self.set_message_text_style(
+                    self.message_text_style(
                         target,
-                        text.as_deref().unwrap_or_default(),
                         int(12),
                         [int(8), int(7), int(6), int(5), int(4)],
-                    );
-                }
+                    )
+                });
                 // Itsusora 444D60 -> 44B9A0 -> 41DAA0: the operand
                 // after the ruby controls reserves the alignment end cell.
                 self.surface_text_states.entry(target).or_default().alignment_reserve_cell =
@@ -29905,7 +29929,12 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                     // CDspObjWindow. The target has no title-departure or
                     // preselected-message-surface gate here.
                     self.native_message_surface_target = Some(target);
-                    self.start_native_message_with_encoding(text.clone(), Some(target), text_encoding);
+                    self.start_native_message_with_encoding(
+                        text.clone(),
+                        Some(target),
+                        text_encoding,
+                        style,
+                    );
                     let class = if self
                         .graph_surfaces
                         .get(&target)
