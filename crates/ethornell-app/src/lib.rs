@@ -24587,6 +24587,15 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
         }
     }
 
+    fn windowed_client_dimensions(&mut self) -> (i32, i32) {
+        let (width, height) = self.windowed_client_size;
+        if width > 0 && height > 0 {
+            (width, height)
+        } else {
+            self.display_mode_size()
+        }
+    }
+
     /// Sys81:64 (sub_48CC80 -> sub_45ECD0): two nonzero dimensions become
     /// the windowed client size; otherwise the size follows the display
     /// mode again. Windowed, the window is resized at once (sub_461670).
