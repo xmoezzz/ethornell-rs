@@ -785,6 +785,10 @@ pub trait SysApi {
         (1280, 720)
     }
 
+    fn windowed_client_dimensions(&mut self) -> (i32, i32) {
+        self.runtime_screen_dimensions()
+    }
+
     fn configure_screen_size(&mut self, _width: i32, _height: i32) {}
 
     /// Logical host-owned window identity. Never an HWND or GPU pointer;
@@ -7094,13 +7098,31 @@ impl Vm {
         native_abi::lookup_profile(self.native_abi_profile,group,id).map(|a|a.installs_procedure).unwrap_or_else(||native_abi::installs_procedure(group,id))
     }
     fn effective_strict_support(&self,opcode:NativeOpcode)->bool {
-        if matches!(self.native_abi_profile,NativeAbiProfile::Anipani|NativeAbiProfile::ModernFused)
-            && opcode.group==0xb0&&matches!(opcode.id,0x2a|0xc5) {return true;}
+        if (opcode.group, opcode.id) == (0xb0, 0xc5)
+            && self.native_abi_profile.supports_charset_font_enumeration()
+        {
+            return true;
+        }
+        if matches!(self.native_abi_profile, NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused)
+            && (opcode.group, opcode.id) == (0xb0, 0x2a)
+        {
+            return true;
+        }
         if self.native_abi_profile==NativeAbiProfile::ModernFused && opcode.group==0xb0 && matches!(opcode.id,0x12|0x1b|0x1e|0x1f|0x60..=0x63|0x66..=0x68|0x6a|0x6c|0x6d|0x6f|0xc8|0xcf) {return true;}
 
         if matches!(self.native_abi_profile, NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused)
-            && matches!((opcode.group,opcode.id), (0x80,0x03|0x9f|0xec|0xed|0xee) | (0x81,0x00|0x20|0x21|0x27|0x48|0x80|0xb8|0xb9|0xd8|0xda)) {return true;}
-        if self.native_abi_profile == NativeAbiProfile::ModernFused && opcode.group==0x81 && matches!(opcode.id,0x06|0x34|0x66|0x67|0x6c|0x8c..=0x8f) {return true;}
+            && matches!((opcode.group,opcode.id), (0x80,0x03|0x9f|0xec|0xed|0xee) | (0x81,0x00|0x20|0x21|0x27|0x48|0x80|0xb8|0xb9)) {return true;}
+        if matches!((opcode.group, opcode.id), (0x81, 0xd8 | 0xda))
+            && self.native_abi_profile.supports_incremental_sentence_tables()
+        {
+            return true;
+        }
+        if self.native_abi_profile == NativeAbiProfile::ModernFused && opcode.group==0x81 && matches!(opcode.id,0x06|0x34|0x8c..=0x8f) {return true;}
+        if matches!((opcode.group, opcode.id), (0x81, 0x66 | 0x67 | 0x6c))
+            && self.native_abi_profile.supports_window_presentation_calls()
+        {
+            return true;
+        }
 
         if matches!((opcode.group,opcode.id),(0x90,0xc1 | 0xcf) | (0x92,0x31 | 0x3d)) { return true; }
 
@@ -14392,6 +14414,8 @@ mod tests {
         performance_profiling_enabled: Option<i32>,
         performance_metric: i32,
         presentation_state: i32,
+        presentation_size: Option<(i32, i32)>,
+        window_resizable: Option<bool>,
         graphics_capability_record: [u32; 16],
         graphics_memory_metric: i32,
         physical_memory_bytes: (u64, u64),
@@ -14430,6 +14454,19 @@ mod tests {
 
         fn presentation_state(&mut self) -> i32 {
             self.presentation_state
+        }
+
+        fn configure_presentation_size(&mut self, width: i32, height: i32) -> bool {
+            self.presentation_size = Some((width, height));
+            true
+        }
+
+        fn windowed_client_dimensions(&mut self) -> (i32, i32) {
+            self.presentation_size.unwrap_or((1280, 720))
+        }
+
+        fn configure_window_resizable(&mut self, enabled: bool) {
+            self.window_resizable = Some(enabled);
         }
 
         fn graphics_capability_record(&mut self) -> [u32; 16] {
@@ -18221,26 +18258,72 @@ mod tests {
     }
 
     #[test]
-    fn modern_fused_font_enumeration_pushes_ansi_byte_count() {
-        // NSM_MYST ipl._bp enumerates charset 128 then 0 with B0:C5 and
-        // frees each result; 1400D3830 pushes the result of 14006B180.
-        let mut vm = Vm::new();
-        vm.set_native_abi_profile(super::NativeAbiProfile::ModernFused);
+    fn charset_font_enumeration_pushes_byte_and_family_counts() {
+        // The bootstrap queries the byte count, allocates a buffer, then
+        // calls the same selector to fill it and obtain the family count.
         let mut api = SchedulingApi {
             font_families: vec!["ＭＳ ゴシック".into(), "ＭＳ 明朝".into()],
             ..SchedulingApi::default()
         };
         let enumerate = test_instruction(0x10, 0xb0, "usr1", vec![0xb0, 0xc5], Vec::new());
-        let expected: usize = api
+        let expected_bytes: usize = api
             .font_families
             .iter()
             .map(|name| encoding_rs::SHIFT_JIS.encode(name).0.len() + 1)
             .sum();
 
-        vm.stack.extend([Value::Int(12345), Value::Int(0), Value::Int(0)]);
-        vm.dispatch(&enumerate, &mut api).unwrap();
-        assert_eq!(vm.stack, [Value::Int(12345), Value::Int(expected as i32)]);
+        for profile in [
+            super::NativeAbiProfile::Anipani,
+            super::NativeAbiProfile::Modern,
+            super::NativeAbiProfile::ModernFused,
+        ] {
+            let mut vm = Vm::new();
+            vm.set_native_abi_profile(profile);
+            assert!(vm.effective_strict_support(super::NativeOpcode { group: 0xb0, id: 0xc5 }));
+
+            vm.stack.extend([Value::Int(12345), Value::Int(0), Value::Int(128)]);
+            vm.dispatch(&enumerate, &mut api).unwrap();
+            assert_eq!(vm.stack, [Value::Int(12345), Value::Int(expected_bytes as i32)]);
+
+            vm.stack.pop();
+            let destination = vm.alloc_heap(expected_bytes as u32);
+            vm.stack.extend([Value::Ptr(destination), Value::Int(128)]);
+            vm.dispatch(&enumerate, &mut api).unwrap();
+            assert_eq!(vm.stack, [Value::Int(12345), Value::Int(2)]);
+        }
         assert!(api.user_font_families_for_charset(134).is_empty());
+    }
+
+    #[test]
+    fn modern_window_presentation_calls_match_the_native_abi() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::Modern);
+        for id in [0x66, 0x67, 0x6c] {
+            assert!(vm.effective_strict_support(super::NativeOpcode { group: 0x81, id }));
+        }
+        let mut api = SchedulingApi {
+            presentation_size: Some((960, 540)),
+            ..SchedulingApi::default()
+        };
+        let sizing = test_instruction(0x10, 0x81, "sys2", vec![0x81, 0x6c], Vec::new());
+        for (width, height, accepted) in [(3840, 2160, 1), (3844, 2160, 0), (0, 2160, 1)] {
+            vm.stack = vec![Value::Int(12345), Value::Int(width), Value::Int(height)];
+            vm.dispatch(&sizing, &mut api).unwrap();
+            assert_eq!(vm.stack, [Value::Int(12345), Value::Int(accepted)]);
+        }
+        let resizable = test_instruction(0x10, 0x81, "sys2", vec![0x81, 0x66], Vec::new());
+        vm.stack = vec![Value::Int(12345), Value::Int(1)];
+        vm.dispatch(&resizable, &mut api).unwrap();
+        assert_eq!(vm.stack, [Value::Int(12345)]);
+        assert_eq!(api.window_resizable, Some(true));
+
+        let client = test_instruction(0x10, 0x81, "sys2", vec![0x81, 0x67], Vec::new());
+        let destination = vm.alloc_heap(8);
+        vm.stack.push(Value::Ptr(destination));
+        vm.dispatch(&client, &mut api).unwrap();
+        assert_eq!(vm.stack, [Value::Int(12345)]);
+        assert_eq!(vm.read_int(destination, 2).unwrap(), 960);
+        assert_eq!(vm.read_int(destination + 4, 2).unwrap(), 540);
     }
 
     #[test]

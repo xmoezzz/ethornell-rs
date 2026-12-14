@@ -11810,6 +11810,9 @@ mod input_tests {
         assert!(args.is_empty());
         assert_eq!(ethornell_vm::SoundApi::user_font_families(&api), families);
         assert_eq!(ethornell_vm::SoundApi::user_font_families_for_charset(&api, 0), families);
+        assert_eq!(ethornell_vm::SoundApi::user_font_families_for_charset(&api, 134), ["SimSun"]);
+        assert_eq!(ethornell_vm::SoundApi::user_font_families_for_charset(&api, 136), ["MingLiU"]);
+        assert!(ethornell_vm::SoundApi::user_font_families_for_charset(&api, 255).is_empty());
     }
 
     #[test]
@@ -24587,6 +24590,15 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
         }
     }
 
+    fn windowed_client_dimensions(&mut self) -> (i32, i32) {
+        let (width, height) = self.windowed_client_size;
+        if width > 0 && height > 0 {
+            (width, height)
+        } else {
+            self.display_mode_size()
+        }
+    }
+
     /// Sys81:64 (sub_48CC80 -> sub_45ECD0): two nonzero dimensions become
     /// the windowed client size; otherwise the size follows the display
     /// mode again. Windowed, the window is resized at once (sub_461670).
@@ -30991,6 +31003,17 @@ impl ethornell_vm::SoundApi for RuntimeTraceApi {
         (0..2)
             .filter_map(|id| self.native_user.font_face(id).map(str::to_owned))
             .collect()
+    }
+
+    fn user_font_families_for_charset(&self, charset: u8) -> Vec<String> {
+        // The renderer resolves these guest family names through its session
+        // CJK font and glyph fallbacks. Keep the names ASCII for the guest.
+        match charset {
+            0 | 1 | 128 => self.user_font_families(),
+            134 => vec!["SimSun".into()],
+            136 => vec!["MingLiU".into()],
+            _ => Vec::new(),
+        }
     }
 
     fn show_user_dialog(

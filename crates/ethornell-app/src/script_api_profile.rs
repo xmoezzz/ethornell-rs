@@ -15,7 +15,7 @@ use std::{
 };
 
 // Bump when the selection rules or relevant API set contracts change.
-const ANALYSIS_REVISION: &[u8] = b"ethornell-bp-api-set-v1";
+const ANALYSIS_REVISION: &[u8] = b"ethornell-bp-api-set-v2";
 const API_SETS: &[(&str, NativeAbiProfile)] = &[
     ("tayutama", NativeAbiProfile::Tayutama),
     ("amachoco", NativeAbiProfile::Amachoco),
