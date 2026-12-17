@@ -101,7 +101,10 @@ struct NativeEditControl {
     font_scale: i32,
     color: i32,
     hide_on_enter: bool,
-    printable_input_enabled: bool,
+    /// dword_566010: when set, the edit subclass swallows ASCII
+    /// printable WM_CHAR codes (0x20..=0x7F). Bytes above 0x7F,
+    /// such as Shift-JIS double-byte characters, still reach the edit.
+    ascii_printable_suppressed: bool,
 }
 
 impl Default for NativeEditControl {
@@ -120,7 +123,7 @@ impl Default for NativeEditControl {
             font_scale: 100,
             color: 0,
             hide_on_enter: false,
-            printable_input_enabled: true,
+            ascii_printable_suppressed: false,
         }
     }
 }
@@ -903,12 +906,18 @@ impl RuntimeTraceApi {
     pub(super) fn append_native_edit_text(&mut self, text: &str) -> bool {
         if self.native_user.inspectors.text(text) {return true;}
         let edit = &self.native_user.edit;
-        if !edit.active || !edit.visible || !edit.focused || !edit.printable_input_enabled {
+        if !edit.active || !edit.visible || !edit.focused {
             return false;
         }
+        let suppress_ascii = edit.ascii_printable_suppressed;
 
         let mut candidate = self.native_user.text.clone();
         for ch in text.chars().filter(|ch| !ch.is_control()) {
+            // sub_4648D0: a nonzero dword_566010 suppresses WM_CHAR codes
+            // 0x20..=0x7F only; non-ASCII characters still pass through.
+            if suppress_ascii && ch.is_ascii() {
+                continue;
+            }
             if candidate.chars().count() >= edit.max_chars {
                 break;
             }
@@ -1501,7 +1510,11 @@ impl RuntimeTraceApi {
                 ethornell_vm::Value::None
             }
             0x29 => {
-                self.native_user.edit.printable_input_enabled =
+                // sub_4796F0 -> sub_4648C0: nonzero suppresses ASCII
+                // printable characters in the edit subclass. Zero restores
+                // normal typing; the flag is independent of the control and
+                // may be set before B0:20 creates it.
+                self.native_user.edit.ascii_printable_suppressed =
                     pop_int_value(stack).unwrap_or_default() != 0;
                 ethornell_vm::Value::None
             }
@@ -1893,5 +1906,67 @@ mod tests {
         let text = "あ".repeat(200);
         let truncated = truncate_shift_jis(&text, MAX_EDIT_TEXT_BYTES);
         assert!(encoding_rs::SHIFT_JIS.encode(&truncated).0.len() <= MAX_EDIT_TEXT_BYTES);
+    }
+
+    fn dispatch_user(api: &mut crate::RuntimeTraceApi, id: u16, args: Vec<ethornell_vm::Value>) {
+        let mut call = ethornell_vm::NativeCallFrame::new(
+            ethornell_vm::NativeOpcode { group: 0xB0, id },
+            args,
+        );
+        api.dispatch_native_user(&mut call).unwrap().unwrap();
+    }
+
+    #[test]
+    fn name_entry_accepts_printable_text_after_b0_29_zero() {
+        let manager = crate::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = crate::RuntimeTraceApi::new(manager);
+        api.screen_width = 1280;
+        api.screen_height = 720;
+        // nameinput._bp: B0:22(100), B0:25(colour), B0:26(initial),
+        // B0:28(1), B0:29(0), B0:2A(1), then B0:20(... focus=1).
+        dispatch_user(&mut api, 0x22, vec![ethornell_vm::Value::Int(100)]);
+        dispatch_user(
+            &mut api,
+            0x25,
+            vec![ethornell_vm::Value::Int(8257596)],
+        );
+        dispatch_user(
+            &mut api,
+            0x26,
+            vec![ethornell_vm::Value::Str(String::new())],
+        );
+        dispatch_user(&mut api, 0x28, vec![ethornell_vm::Value::Int(1)]);
+        dispatch_user(&mut api, 0x29, vec![ethornell_vm::Value::Int(0)]);
+        dispatch_user(&mut api, 0x2A, vec![ethornell_vm::Value::Int(1)]);
+        dispatch_user(
+            &mut api,
+            0x20,
+            vec![
+                ethornell_vm::Value::Int(271),
+                ethornell_vm::Value::Int(300),
+                ethornell_vm::Value::Int(30),
+                ethornell_vm::Value::Int(18),
+                ethornell_vm::Value::Int(0),
+                ethornell_vm::Value::Int(30),
+                ethornell_vm::Value::Int(18),
+                ethornell_vm::Value::Int(1),
+            ],
+        );
+        assert!(api.append_native_edit_text("A"));
+        assert!(api.append_native_edit_text("b1"));
+        assert_eq!(api.native_user.text, "Ab1");
+
+        // B0:29(nonzero) mirrors sub_4648D0: ASCII printable codes are
+        // swallowed, while non-ASCII characters still reach the edit control.
+        dispatch_user(&mut api, 0x29, vec![ethornell_vm::Value::Int(1)]);
+        assert!(api.append_native_edit_text("Z"));
+        assert!(api.append_native_edit_text("あ"));
+        assert_eq!(api.native_user.text, "Ab1あ");
+
+        // Backspace and Enter remain handled by the edit control key path.
+        assert!(api.handle_native_edit_key(KeyCode::Backspace));
+        assert_eq!(api.native_user.text, "Ab1");
+        assert!(api.handle_native_edit_key(KeyCode::Enter));
+        assert!(!api.append_native_edit_text("x"));
     }
 }
