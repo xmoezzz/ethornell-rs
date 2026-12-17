@@ -7,7 +7,7 @@ use winit::event::{
 };
 use winit::event_loop::DndAction;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::PhysicalKey;
+use winit::keyboard::{ModifiersState, PhysicalKey};
 use winit::monitor::Fullscreen;
 use winit::window::{Window, WindowAttributes, WindowId};
 
@@ -47,6 +47,7 @@ struct WindowApp {
     trackpad_scroll: TrackpadScroll,
     /// Alt is held: keys go out as WM_SYSKEYDOWN/WM_SYSKEYUP.
     alt_held: bool,
+    modifiers: ModifiersState,
     failure: Arc<Mutex<Option<String>>>,
     font: ab_glyph::FontArc,
     font_fallback: ethornell_render::FontFallback,
@@ -140,6 +141,7 @@ impl ApplicationHandler for WindowApp {
             input_script,
             trackpad_scroll,
             alt_held,
+            modifiers,
             failure,
             ..
         } = self;
@@ -224,6 +226,9 @@ impl ApplicationHandler for WindowApp {
                     }
                 }
             }
+            WindowEvent::ModifiersChanged(modifiers_changed) => {
+                *modifiers = modifiers_changed.state();
+            }
             WindowEvent::DragEntered { id, .. } => {
                 if runtime
                     .as_ref()
@@ -292,7 +297,17 @@ impl ApplicationHandler for WindowApp {
                 let modeless_consumed = runtime
                     .as_ref()
                     .is_some_and(|runtime| runtime.api.has_visible_user_modeless_dialog());
-                let edit_consumed = runtime.as_mut().is_some_and(|runtime| {
+                let paste_consumed = runtime.as_mut().is_some_and(|runtime| {
+                    if is_paste_shortcut(code, *modifiers) && runtime.api.native_edit_is_focused() {
+                        if let Some(text) = read_system_clipboard_text() {
+                            runtime.api.append_native_edit_text(&text);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                });
+                let edit_consumed = paste_consumed || runtime.as_mut().is_some_and(|runtime| {
                     runtime.api.handle_native_edit_key(code)
                         || text
                             .as_deref()
@@ -880,6 +895,35 @@ impl WindowApp {
     }
 }
 
+/// Cmd+V on macOS, Ctrl+V elsewhere. Ctrl+V is also accepted on macOS for
+/// people used to the Windows edit shortcuts.
+fn is_paste_shortcut(code: KeyCode, modifiers: ModifiersState) -> bool {
+    if code != KeyCode::KeyV || modifiers.alt_key() {
+        return false;
+    }
+    if cfg!(target_os = "macos") {
+        modifiers.meta_key() || modifiers.control_key()
+    } else {
+        modifiers.control_key()
+    }
+}
+
+fn read_system_clipboard_text() -> Option<String> {
+    match arboard::Clipboard::new() {
+        Ok(mut clipboard) => match clipboard.get_text() {
+            Ok(text) => Some(text),
+            Err(error) => {
+                tracing::debug!(%error, "system clipboard has no text");
+                None
+            }
+        },
+        Err(error) => {
+            tracing::debug!(%error, "system clipboard unavailable");
+            None
+        }
+    }
+}
+
 /// The window size, in points, for a game of `game` pixels: the game's own
 /// size, or, when that doesn't fit a screen of `screen` points with room
 /// left for the menu bar, the title bar and the Dock, the largest size of the
@@ -985,6 +1029,7 @@ pub(super) fn run_window(
         input_script: HeadlessInputScript::from_env(),
         trackpad_scroll: TrackpadScroll::default(),
         alt_held: false,
+        modifiers: ModifiersState::empty(),
         failure: failure.clone(),
         font,
         font_fallback,
@@ -1003,6 +1048,7 @@ mod tests {
     use super::{TRACKPAD_POINTS_PER_NOTCH, TrackpadScroll};
     use std::time::{Duration, Instant};
     use winit::event::TouchPhase;
+    use winit::keyboard::KeyCode;
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -1047,4 +1093,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn paste_shortcut_uses_command_on_mac_and_control_elsewhere() {
+        #[cfg(target_os = "macos")]
+        {
+            use winit::keyboard::ModifiersState;
+            assert!(super::is_paste_shortcut(
+                KeyCode::KeyV,
+                ModifiersState::META
+            ));
+            // Ctrl+V is accepted on macOS too, matching Windows habits.
+            assert!(super::is_paste_shortcut(
+                KeyCode::KeyV,
+                ModifiersState::CONTROL
+            ));
+            assert!(!super::is_paste_shortcut(
+                KeyCode::KeyV,
+                ModifiersState::META | ModifiersState::ALT
+            ));
+            assert!(!super::is_paste_shortcut(
+                KeyCode::KeyC,
+                ModifiersState::META
+            ));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            use winit::keyboard::ModifiersState;
+            assert!(super::is_paste_shortcut(
+                KeyCode::KeyV,
+                ModifiersState::CONTROL
+            ));
+            assert!(!super::is_paste_shortcut(
+                KeyCode::KeyV,
+                ModifiersState::META
+            ));
+            assert!(!super::is_paste_shortcut(
+                KeyCode::KeyV,
+                ModifiersState::CONTROL | ModifiersState::ALT
+            ));
+        }
+    }
 }

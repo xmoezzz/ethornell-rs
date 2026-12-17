@@ -833,6 +833,13 @@ impl RuntimeTraceApi {
         self.store_runtime_bitmap(EDIT_BITMAP,image,1);self.native_user.last_edit_image=Some(signature);
     }
 
+    /// Whether typed text (including paste) belongs to the portable edit
+    /// control right now.
+    pub(super) fn native_edit_is_focused(&self) -> bool {
+        let edit=&self.native_user.edit;
+        edit.active&&edit.visible&&edit.focused&&!self.native_user.inspectors.focused()
+    }
+
     pub(super) fn has_active_native_screen_shake(&self) -> bool {
         self.native_user.screen_shake.active
     }

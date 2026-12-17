@@ -10,7 +10,7 @@ workspace = true
 nfs = ["dep:game-network", "game-network/nfs"]
 smb = ["dep:game-network", "game-network/smb"]
 default = ["desktop-window"]
-desktop-window = ["winit", "ethornell-render/desktop-window"]
+desktop-window = ["winit", "dep:arboard", "ethornell-render/desktop-window"]
 host-driven = []
 console = ["host-driven", "ethornell-render/native-gpu"]
 
@@ -37,6 +37,7 @@ toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 pollster.workspace = true
 tracing.workspace = true
 winit = { workspace = true, optional = true }
+arboard = { workspace = true, optional = true }
 image = { workspace = true, features = ["ico"] }
 pelite = { version = "0.10", default-features = false, features = ["std"] }
 libc = "0.2"

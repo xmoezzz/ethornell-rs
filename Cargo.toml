@@ -47,3 +47,4 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 bytemuck = { version = "1", features = ["derive"] }
 ab_glyph = "0.2"
 ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
+arboard = { version = "3.7", default-features = false }
