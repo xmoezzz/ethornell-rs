@@ -5532,11 +5532,11 @@ pub mod opcodes {
     /// | 1 | `size_out` | ptr->u32 | Receives the entry count (destination given) or the required bytes (null destination). | writable, 4 bytes |
     /// | 2 | `archive` | string | Archive file path (relative to the game root or absolute). | any |
     ///
-    /// Returns: i32: 1 when the archive cannot be opened; on success the older
-    /// ABI returns the native address of size_out (nonzero, not 1). The
-    /// Modern 1.680 profile (used by `anmdef._bp` in Lovepical Poppy) and the
-    /// ModernFused x64 profile (1400EBDF0 -> 1400BA1C0) return status 0 on
-    /// success, for both the size query and the directory copy.
+    /// Returns: i32: 1 when the archive cannot be opened. On success BGI
+    /// 1.610/1.622 return the native address of size_out, Madokino 1.663.3
+    /// (499680 -> 474780) returns 1, and Lovepical 1.680 and the ModernFused
+    /// x64 profile return 0. Each build uses the same return convention for
+    /// the size query and the directory copy.
     ///
     /// Scheduling: continue
     ///

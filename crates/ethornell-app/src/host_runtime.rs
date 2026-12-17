@@ -1051,6 +1051,7 @@ impl RuntimeEngine {
         );
         vm.set_native_abi_profile(profile.abi);
         vm.set_modern_pointer_tags(profile.modern_pointer_tags);
+        vm.set_archive_enumeration_success_status(profile.archive_enumeration_success_status);
         encoding.configure_vm(&mut vm);
         vm.start(&program);
         Ok(Self {

@@ -92,6 +92,17 @@ impl NativeVersion {
         })
     }
 
+    fn archive_enumeration_success_status(self) -> Option<i32> {
+        match self.engine {
+            // Madokino 499680 pushes the result of 474780, whose size query
+            // and directory copy both write the out parameter and return 1.
+            Some([1, 663, 3, 0]) => Some(1),
+            // Lovepical 1.680's anmdef._bp continues loading on status zero.
+            Some([1, 680, 0, 0]) => Some(0),
+            _ => None,
+        }
+    }
+
     fn fused(self, width: usize, complete: bool, compact: bool) -> Result<bool> {
         // 1.685.3 and NSM 1.686.4 omit D4..DF, unlike Triple Pairing 1.687.
         // All three have the x64 E2/E8..EA/F0..F2/F4/F5/F7..FB fused family
@@ -687,6 +698,9 @@ pub(super) fn apply(
     if let Some(layout) = version.getchar_layout() {
         profile.known_getchar_layout = Some(layout);
     }
+    if version.engine.is_some() {
+        profile.archive_enumeration_success_status = version.archive_enumeration_success_status();
+    }
     let caps = match detected {
         ExecutableCapabilities::Confirmed(caps) => caps,
         ExecutableCapabilities::Unavailable { error, display_modes, .. } => {
@@ -871,6 +885,27 @@ mod tests {
         }
         let compatibility_only = NativeVersion { engine: None, compatibility: Some([1, 72]) };
         assert_eq!(compatibility_only.getchar_layout(), None);
+    }
+
+    #[test]
+    fn archive_enumeration_status_distinguishes_audited_engine_builds() {
+        for (engine, status) in [
+            ([1, 610, 1, 0], None),
+            ([1, 622, 0, 0], None),
+            ([1, 663, 3, 0], Some(1)),
+            ([1, 680, 0, 0], Some(0)),
+            ([1, 680, 1, 0], None),
+        ] {
+            let version = NativeVersion {
+                engine: Some(engine),
+                compatibility: Some([1, 72]),
+            };
+            assert_eq!(version.archive_enumeration_success_status(), status);
+        }
+        assert_eq!(
+            NativeVersion::default().archive_enumeration_success_status(),
+            None
+        );
     }
 
     #[test]
