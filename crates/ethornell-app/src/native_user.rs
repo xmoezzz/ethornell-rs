@@ -102,6 +102,8 @@ struct NativeEditControl {
     color: i32,
     hide_on_enter: bool,
     printable_input_enabled: bool,
+    /// IME composition text shown after the committed text until commit.
+    preedit: String,
 }
 
 impl Default for NativeEditControl {
@@ -121,6 +123,7 @@ impl Default for NativeEditControl {
             color: 0,
             hide_on_enter: false,
             printable_input_enabled: true,
+            preedit: String::new(),
         }
     }
 }
@@ -820,17 +823,54 @@ impl RuntimeTraceApi {
     fn refresh_native_edit_surface(&mut self) {
         let edit=&self.native_user.edit;
         if !edit.active||!edit.visible||edit.width<=0||edit.height<=0 {return}
-        let signature=(self.native_user.text.clone(),[edit.width,edit.height,edit.font_id,edit.font_size,edit.font_scale,edit.color]);
+        let display=if edit.preedit.is_empty() {self.native_user.text.clone()} else {format!("{}{}",self.native_user.text,edit.preedit)};
+        let signature=(display.clone(),[edit.width,edit.height,edit.font_id,edit.font_size,edit.font_scale,edit.color]);
         let signature_text=format!("{}|{}",self.native_user.edit_alignment,signature.0);
         let signature=(signature_text,signature.1);
         if self.native_user.last_edit_image.as_ref()==Some(&signature) {return}
         let (width,height,size,scale,color)=(edit.width,edit.height,edit.font_size,edit.font_scale,edit.color as u32);
-        let advance=(snapshot::measure_text_advance(&self.native_user.text,size as f32,0.) as f32*scale as f32/100.) as i32;
+        let advance=(snapshot::measure_text_advance(&display,size as f32,0.) as f32*scale as f32/100.) as i32;
         let x=match self.native_user.edit_alignment {1=>(width-advance)/2,2=>width-advance,_=>0}.max(0);
         let mut image=DecodedImage {width:width as u32,height:height as u32,rgba:vec![255;(width*height*4) as usize]};
-        snapshot::rasterize_bitmap_text(&mut image,&self.native_user.text,x,0,size as f32,0.,scale as f32,
+        snapshot::rasterize_bitmap_text(&mut image,&display,x,0,size as f32,0.,scale as f32,
             [((color>>16)&255) as f32/255.,((color>>8)&255) as f32/255.,(color&255) as f32/255.,1.]);
         self.store_runtime_bitmap(EDIT_BITMAP,image,1);self.native_user.last_edit_image=Some(signature);
+    }
+
+    /// Whether typed text (including IME commits) belongs to the portable
+    /// edit control right now.
+    pub(super) fn native_edit_is_focused(&self) -> bool {
+        let edit=&self.native_user.edit;
+        edit.active&&edit.visible&&edit.focused&&!self.native_user.inspectors.focused()
+    }
+
+    /// The edit control rectangle in game coordinates, used to place the
+    /// IME candidate window over the field.
+    pub(super) fn native_edit_rect(&self) -> Option<(i32,i32,i32,i32)> {
+        let edit=&self.native_user.edit;
+        (edit.active&&edit.visible&&edit.width>0&&edit.height>0)
+            .then_some((edit.x,edit.y,edit.width,edit.height))
+    }
+
+    /// Update the inline IME composition preview. Committed text is untouched
+    /// until `commit_native_edit_ime`.
+    pub(super) fn set_native_edit_preedit(&mut self,text:&str) -> bool {
+        if !self.native_edit_is_focused() {return false}
+        let edit=&mut self.native_user.edit;
+        if edit.preedit!=text {
+            edit.preedit.clear();
+            edit.preedit.push_str(text);
+        }
+        true
+    }
+
+    pub(super) fn commit_native_edit_ime(&mut self,text:&str) -> bool {
+        self.native_user.edit.preedit.clear();
+        self.append_native_edit_text(text)
+    }
+
+    pub(super) fn clear_native_edit_preedit(&mut self) {
+        self.native_user.edit.preedit.clear();
     }
 
     pub(super) fn has_active_native_screen_shake(&self) -> bool {
@@ -883,17 +923,23 @@ impl RuntimeTraceApi {
             KeyCode::Tab => {
                 edit.visible = false;
                 edit.focused = false;
+                edit.preedit.clear();
                 true
             }
             KeyCode::Enter | KeyCode::NumpadEnter => {
                 edit.focused = false;
+                edit.preedit.clear();
                 if edit.hide_on_enter {
                     edit.visible = false;
                 }
                 true
             }
             KeyCode::Backspace => {
-                self.native_user.text.pop();
+                if !edit.preedit.is_empty() {
+                    edit.preedit.pop();
+                } else {
+                    self.native_user.text.pop();
+                }
                 true
             }
             _ => false,
@@ -975,7 +1021,10 @@ impl RuntimeTraceApi {
         let edit=&mut self.native_user.edit;
         if edit.active&&edit.visible {
             let inside=x>=edit.x as f32&&y>=edit.y as f32&&x<(edit.x+edit.width) as f32&&y<(edit.y+edit.height) as f32;
-            if pressed {edit.focused=inside;}
+            if pressed {
+                edit.focused=inside;
+                if !inside {edit.preedit.clear();}
+            }
             if inside {return true;}
         }
 
@@ -1443,6 +1492,7 @@ impl RuntimeTraceApi {
                 self.native_user.edit.font_size = font_size;
                 self.native_user.edit.max_chars = max_chars as usize;
                 self.native_user.edit.focused = focus;
+                self.native_user.edit.preedit.clear();
                 ethornell_vm::Value::None
             }
             // sub_4795D0 -> sub_4646F0 always pushes 0.
@@ -1450,6 +1500,7 @@ impl RuntimeTraceApi {
                 self.native_user.edit.active = false;
                 self.native_user.edit.visible = false;
                 self.native_user.edit.focused = false;
+                self.native_user.edit.preedit.clear();
                 ethornell_vm::Value::Int(0)
             }
             0x22 => {
@@ -1469,6 +1520,7 @@ impl RuntimeTraceApi {
                 let visible = pop_int_value(stack).unwrap_or_default() != 0;
                 if self.native_user.edit.active {
                     self.native_user.edit.visible = visible;
+                    if !visible {self.native_user.edit.preedit.clear();}
                 }
                 ethornell_vm::Value::None
             }
@@ -1893,5 +1945,72 @@ mod tests {
         let text = "あ".repeat(200);
         let truncated = truncate_shift_jis(&text, MAX_EDIT_TEXT_BYTES);
         assert!(encoding_rs::SHIFT_JIS.encode(&truncated).0.len() <= MAX_EDIT_TEXT_BYTES);
+    }
+
+    #[test]
+    fn ime_preedit_and_commit_update_the_edit_buffer() {
+        let manager = crate::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = crate::RuntimeTraceApi::new(manager);
+        api.native_user.edit = NativeEditControl {
+            active: true,
+            visible: true,
+            focused: true,
+            x: 10,
+            y: 20,
+            width: 296,
+            height: 56,
+            font_size: 30,
+            max_chars: 18,
+            ..NativeEditControl::default()
+        };
+        assert!(api.native_edit_is_focused());
+        assert_eq!(api.native_edit_rect(), Some((10, 20, 296, 56)));
+
+        // Composition text is preview-only until the IME commits it.
+        assert!(api.set_native_edit_preedit("にほ"));
+        assert_eq!(api.native_user.text, "");
+        assert_eq!(api.native_user.edit.preedit, "にほ");
+        assert!(api.commit_native_edit_ime("日本"));
+        assert_eq!(api.native_user.text, "日本");
+        assert_eq!(api.native_user.edit.preedit, "");
+
+        // Backspace edits the composition first; Tab clears it and releases
+        // focus so the host disables the IME.
+        assert!(api.set_native_edit_preedit("ご"));
+        assert!(api.handle_native_edit_key(KeyCode::Backspace));
+        assert_eq!(api.native_user.edit.preedit, "");
+        assert_eq!(api.native_user.text, "日本");
+        assert!(api.set_native_edit_preedit("ご"));
+        assert!(api.handle_native_edit_key(KeyCode::Tab));
+        assert_eq!(api.native_user.edit.preedit, "");
+        assert!(!api.native_edit_is_focused());
+    }
+
+    #[test]
+    fn ime_and_appended_text_accept_non_jis_unicode_characters() {
+        let manager = crate::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = crate::RuntimeTraceApi::new(manager);
+        api.native_user.edit = NativeEditControl {
+            active: true,
+            visible: true,
+            focused: true,
+            width: 296,
+            height: 56,
+            max_chars: 18,
+            ..NativeEditControl::default()
+        };
+        // The edit buffer is Unicode, not Shift-JIS: non-JIS characters
+        // from IME commits and appended text must remain editable for games
+        // using other encodings or characters.
+        assert!(api.append_native_edit_text("Aあ"));
+        assert!(api.append_native_edit_text("😀"));
+        assert_eq!(api.native_user.text, "Aあ😀");
+        assert!(api.commit_native_edit_ime("日本😀語"));
+        assert_eq!(api.native_user.text, "Aあ😀日本😀語");
+
+        // Multi-character appended text goes through the same max-length rule.
+        assert!(api.append_native_edit_text(&"い".repeat(20)));
+        assert_eq!(api.native_user.text.chars().count(), 18);
+        assert_eq!(api.native_user.text, format!("Aあ😀日本😀語{}", "い".repeat(11)));
     }
 }
