@@ -10193,11 +10193,16 @@ impl Vm {
                         self.clear_shadow_values(destination, packed.len());
                     }
                     self.write_int(required_destination, 2, output)?;
-                    // Triple Pairing x64: 1400EBDF0 -> 1400BA1C0 returns
-                    // status 0 on both successful passes, not size_out.
-                    // anmdef._bp tests this before loading the definitions.
+                    // Modern 1.680 (anmdef._bp) and the 1.685+ x64 profile
+                    // expect status 0 on both successful passes, not the
+                    // size_out register. anmdef branches to its cleanup on a
+                    // nonzero result, so a nonzero return silently leaves the
+                    // animation-definition tables empty (no character sprites).
                     // Preserve the older 1.610/1.622 return-register ABI.
-                    Value::Int(if self.native_abi_profile == NativeAbiProfile::ModernFused {
+                    Value::Int(if matches!(
+                        self.native_abi_profile,
+                        NativeAbiProfile::Modern | NativeAbiProfile::ModernFused
+                    ) {
                         0
                     } else {
                         required_destination as i32
@@ -14970,17 +14975,19 @@ mod tests {
             assert_eq!(vm.stack.pop(), Some(Value::Int(0x100)));
             assert_eq!(vm.read_int(0x100, 2).unwrap(), 0);
         }
-        vm.set_native_abi_profile(super::NativeAbiProfile::ModernFused);
-        for destination in [0, 0x200] {
-            vm.stack = vec![Value::Int(77), Value::Ptr(destination), Value::Ptr(0x100), Value::Str("animation.arc".into())];
-            vm.dispatch(&op, &mut api).unwrap();
-            assert_eq!(vm.stack, [Value::Int(77), Value::Int(0)]);
-            assert_eq!(vm.read_int(0x100, 2).unwrap(), if destination == 0 { packed.len() as u32 } else { 2 });
-            assert_eq!(&vm.memory[0x200..0x200 + packed.len()], packed);
-            vm.stack = vec![Value::Ptr(destination), Value::Ptr(0x100), Value::Str("absent.arc".into())];
-            vm.dispatch(&op, &mut api).unwrap();
-            assert_eq!(vm.stack, [Value::Int(1)]);
-            assert_eq!(vm.read_int(0x100, 2).unwrap(), if destination == 0 { packed.len() as u32 } else { 2 });
+        for profile in [super::NativeAbiProfile::Modern, super::NativeAbiProfile::ModernFused] {
+            vm.set_native_abi_profile(profile);
+            for destination in [0, 0x200] {
+                vm.stack = vec![Value::Int(77), Value::Ptr(destination), Value::Ptr(0x100), Value::Str("animation.arc".into())];
+                vm.dispatch(&op, &mut api).unwrap();
+                assert_eq!(vm.stack, [Value::Int(77), Value::Int(0)]);
+                assert_eq!(vm.read_int(0x100, 2).unwrap(), if destination == 0 { packed.len() as u32 } else { 2 });
+                assert_eq!(&vm.memory[0x200..0x200 + packed.len()], packed);
+                vm.stack = vec![Value::Ptr(destination), Value::Ptr(0x100), Value::Str("absent.arc".into())];
+                vm.dispatch(&op, &mut api).unwrap();
+                assert_eq!(vm.stack, [Value::Int(1)]);
+                assert_eq!(vm.read_int(0x100, 2).unwrap(), if destination == 0 { packed.len() as u32 } else { 2 });
+            }
         }
     }
 
