@@ -22,8 +22,11 @@ For other games, compare the bootstrap and visible archived BP modules
 against the known API sets. Check instruction boundaries and static branch
 targets, call availability, and stack effects in the straight-line
 bootstrap prefix where the incoming stack is known.
-Keep display modes independently identified in an executable's data sections
-available to the selected profile.
+Keep independently confirmed executable capabilities in the selected profile.
+A legacy pointer layout can coexist with newer native call contracts. Use an
+extended legacy dispatch table to rule out fused BP, then use the scripts to
+select the call contracts. This preserves the executable's pointer layout
+when the scripts need the newer calls.
 
 Select an API set when exactly one candidate matches. Cache a new result
 after the VM reaches a successful startup milestone. When analysis is
@@ -36,14 +39,16 @@ A game may declare a verified `api-set` under `[game]` in its `config.toml`.
 Use it after executable and resource recognition and before the generated
 cache or automatic candidate selection. Validate the configured set against
 the bootstrap and archived BP modules with the same checks as automatic
-selection. Report an incompatible script and offset as a configuration error.
+selection. A configured set must agree with confirmed executable dispatch
+capabilities. Report an incompatible script and offset as a configuration error.
 
 The generated file is named `api-profile-<fingerprint>.toml`. The fingerprint
 is a 16-digit lowercase hexadecimal FNV-1a digest. Its inputs are the
-analysis revision, the bootstrap name and decoded bytes, and the
-archive-relative path, entry name, and decoded bytes of each analyzed BP
-module in sorted order. Each input is length-prefixed. Update the analysis
-revision when the selection rules or relevant API set contracts change.
+analysis revision, any confirmed dispatch restriction, the bootstrap name
+and decoded bytes, and each analyzed BP module's archive-relative path,
+entry name, and decoded bytes in sorted order. Each input is length-prefixed.
+Update the analysis revision when the selection rules or relevant API set
+contracts change.
 The TOML body contains one key, `api-set`, with the stable ID from the
 repository's API set table.
 

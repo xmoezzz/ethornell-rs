@@ -339,22 +339,37 @@ fn resolve_native_profile(
     script: &str,
     bootstrap: &[u8],
 ) -> Result<NativeProfileResolution> {
+    use script_api_profile::DispatchEvidence;
+
     let resource_profile = resource_native_profile(manager, bootstrap);
     let mut resolution = NativeProfileResolution {
         profile: resource_profile.unwrap_or_default(),
         pending_api_profile: None,
         missing_layout: None,
     };
-    let unavailable = match native_profile::apply(manager, &mut resolution.profile)? {
-        native_profile::ProfileInspection::Confirmed => return Ok(resolution),
-        native_profile::ProfileInspection::Unavailable(error) => error,
-    };
+    let (dispatch, legacy, unavailable) =
+        match native_profile::apply(manager, &mut resolution.profile)? {
+            native_profile::ProfileInspection::Confirmed => return Ok(resolution),
+            native_profile::ProfileInspection::LegacyDispatch(legacy) => (
+                DispatchEvidence::Unfused,
+                Some(legacy),
+                Some(EthornellError::UnsupportedFormat(
+                    "unrecognized BP native call ABI".into(),
+                )),
+            ),
+            native_profile::ProfileInspection::Unavailable(error) => {
+                (DispatchEvidence::Unknown, None, error)
+            }
+        };
     if resource_profile.is_some() {
+        if let Some(legacy) = legacy {
+            legacy.apply(&mut resolution.profile);
+        }
         return Ok(resolution);
     }
-    let fallback = match script_api_profile::configured(manager, script, bootstrap)? {
+    let fallback = match script_api_profile::configured(manager, script, bootstrap, dispatch)? {
         Some(selected) => Some((selected, None)),
-        None => match script_api_profile::detect(manager, script, bootstrap) {
+        None => match script_api_profile::detect(manager, script, bootstrap, dispatch) {
             Ok(selected) => selected,
             Err(error) => {
                 tracing::warn!(%error, "could not analyze BP modules for API set selection");
@@ -367,6 +382,9 @@ fn resolve_native_profile(
             resolution.profile.archive_enumeration_success_status;
         selected.known_getchar_layout = resolution.profile.known_getchar_layout;
         selected.display_modes = resolution.profile.display_modes;
+        if let Some(legacy) = legacy {
+            legacy.apply(&mut selected);
+        }
         resolution.profile = selected;
         resolution.pending_api_profile = pending;
         return Ok(resolution);

@@ -15,7 +15,7 @@ use std::{
 };
 
 // Bump when the selection rules or relevant API set contracts change.
-const ANALYSIS_REVISION: &[u8] = b"ethornell-bp-api-set-v2";
+const ANALYSIS_REVISION: &[u8] = b"ethornell-bp-api-set-v3";
 const API_SETS: &[(&str, NativeAbiProfile)] = &[
     ("tayutama", NativeAbiProfile::Tayutama),
     ("amachoco", NativeAbiProfile::Amachoco),
@@ -25,6 +25,18 @@ const API_SETS: &[(&str, NativeAbiProfile)] = &[
     ("modern", NativeAbiProfile::Modern),
     ("modern-fused", NativeAbiProfile::ModernFused),
 ];
+
+#[derive(Clone, Copy)]
+pub(super) enum DispatchEvidence {
+    Unknown,
+    Unfused,
+}
+
+impl DispatchEvidence {
+    fn allows(self, abi: NativeAbiProfile) -> bool {
+        matches!(self, Self::Unknown) || abi != NativeAbiProfile::ModernFused
+    }
+}
 
 fn runtime_profile(abi: NativeAbiProfile) -> NativeRuntimeProfile {
     let modern_pointer_tags = matches!(
@@ -185,6 +197,7 @@ pub(super) fn configured(
     manager: &ResourceManager,
     bootstrap_name: &str,
     bootstrap: &[u8],
+    dispatch: DispatchEvidence,
 ) -> Result<Option<NativeRuntimeProfile>> {
     let file = match file_policy::active() {
         Some(policy) => policy.read_loose("bgi-resource/config.toml"),
@@ -205,6 +218,11 @@ pub(super) fn configured(
         .iter()
         .find(|&&(name, _)| name == id)
         .ok_or_else(|| game_config::invalid(format!("unknown game.api-set {id:?}")))?;
+    if !dispatch.allows(abi) {
+        return Err(game_config::invalid(format!(
+            "game.api-set {id:?} conflicts with the executable's BP dispatch"
+        )));
+    }
 
     let validate = |name: &str, bytes: &[u8], is_bootstrap| {
         let program = parse_bp_program_profile(None, bytes, abi);
@@ -239,10 +257,14 @@ pub(super) fn detect(
     manager: &ResourceManager,
     bootstrap_name: &str,
     bootstrap: &[u8],
+    dispatch: DispatchEvidence,
 ) -> Result<Option<(NativeRuntimeProfile, Option<PendingProfile>)>> {
     let scripts = bp_scripts(manager);
     let cache = ProfileCache::open();
     let mut hash = Fingerprint::new();
+    if matches!(dispatch, DispatchEvidence::Unfused) {
+        hash.add(b"unfused-bp-dispatch");
+    }
     hash.add(bootstrap_name.as_bytes());
     hash.add(bootstrap);
     for script in &scripts {
@@ -257,12 +279,20 @@ pub(super) fn detect(
         hash.add(&manager.read_by_entry_decoded(script)?);
     }
     let filename = hash.filename();
-    if let Some(abi) = cache.as_ref().and_then(|cache| cache.read(&filename)) {
+    if let Some(abi) = cache
+        .as_ref()
+        .and_then(|cache| cache.read(&filename))
+        .filter(|&abi| dispatch.allows(abi))
+    {
         tracing::info!(?abi, "using saved BP API set");
         return Ok(Some((runtime_profile(abi), None)));
     }
 
-    let mut candidates = API_SETS.to_vec();
+    let mut candidates = API_SETS
+        .iter()
+        .copied()
+        .filter(|&(_, abi)| dispatch.allows(abi))
+        .collect::<Vec<_>>();
     retain_candidates(&mut candidates, bootstrap_name, bootstrap, true);
     for script in scripts {
         if candidates.is_empty() {
@@ -484,6 +514,30 @@ mod tests {
         let bootstrap = [0xd4, 0, 0, 0x17];
         let label = "system.arc:ipl._bp";
         file_policy::scope(&policy, || {
+            // The script uses call contracts shared by Modern and ModernFused.
+            let shared = [0x00, 1, 0x81, 0x03, 0xb0, 0xc5, 0x17];
+            assert!(
+                detect(&manager, label, &shared, DispatchEvidence::Unknown)
+                    .unwrap()
+                    .is_none()
+            );
+            let (profile, pending) = detect(&manager, label, &shared, DispatchEvidence::Unfused)
+                .unwrap()
+                .unwrap();
+            assert_eq!(profile.abi, NativeAbiProfile::Modern);
+            let pending = pending.unwrap();
+            pending.cache.write(&pending.filename, "modern-fused").unwrap();
+            let (profile, pending) = detect(&manager, label, &shared, DispatchEvidence::Unfused)
+                .unwrap()
+                .unwrap();
+            assert_eq!(profile.abi, NativeAbiProfile::Modern);
+            assert!(pending.is_some());
+            assert!(
+                detect(&manager, label, &bootstrap, DispatchEvidence::Unfused)
+                    .unwrap()
+                    .is_none()
+            );
+
             let mut runtime = RuntimeEngine::new(
                 label,
                 &bootstrap,
@@ -509,14 +563,18 @@ mod tests {
                 "api-set = \"modern-fused\"\n"
             );
 
-            let (cached, pending) = detect(&manager, label, &bootstrap).unwrap().unwrap();
+            let (cached, pending) = detect(&manager, label, &bootstrap, DispatchEvidence::Unknown)
+                .unwrap()
+                .unwrap();
             assert_eq!(cached.abi, NativeAbiProfile::ModernFused);
             assert!(pending.is_none());
             assert_eq!(std::fs::read_dir(&resource).unwrap().count(), 1);
 
             write_archive(&[0x00, 1, 0x17]);
             let patched = ResourceManager::open_game(&resource).unwrap();
-            let (_, pending) = detect(&patched, label, &bootstrap).unwrap().unwrap();
+            let (_, pending) = detect(&patched, label, &bootstrap, DispatchEvidence::Unknown)
+                .unwrap()
+                .unwrap();
             assert_ne!(pending.unwrap().filename, filename);
         });
         std::fs::remove_dir_all(&root).unwrap();
