@@ -1224,7 +1224,8 @@ pub trait GraphApi {
     }
     fn register_decoded_graph_bitmap(&mut self,_bitmap:i32,_bytes:&[u8],_namespace:Option<&str>,_name:Option<&str>,_bg_store:bool) -> i32 {1}
 
-    /// 1.687 Graph92:94: peek/drain line-height DWORDs by layout token.
+    /// Graph92:94 (Modern, ModernFused and HaremKingdom): peek/drain
+    /// line-height DWORDs by layout token.
     fn text_line_height_record(&mut self, _token:i32, _drain:bool) -> Vec<i32> { Vec::new() }
     /// 1.687 Graph91:BD: configure one EEx item's natural-cubic path.
     fn configure_icon_path(&mut self, _args:[i32;10], _points:&[[i32;4]]) -> VmResult<i32> {
@@ -18125,6 +18126,20 @@ mod tests {
             assert_eq!(vm.stack, [Value::Int(123), Value::Int(accepted)]);
             assert_eq!(vm.system81_shared.lock().unwrap().graph91_resource_mode, active);
         }
+    }
+
+    #[test]
+    fn modern_profile_dispatches_graph_line_height_record() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(super::NativeAbiProfile::Modern);
+        assert_eq!(vm.effective_arg_count(0x92, 0x94), Some(2));
+        assert_eq!(vm.effective_output_count(0x92, 0x94), 1);
+        assert!(vm.effective_strict_support(super::NativeOpcode { group: 0x92, id: 0x94 }));
+        vm.stack = vec![Value::Int(0), Value::Int(7)];
+        let graph = test_instruction(0, 0x92, "grp3", vec![0x92, 0x94], Vec::new());
+        vm.dispatch(&graph, &mut TraceApi).unwrap();
+        // Unknown token: the host returns no values, so the count is zero.
+        assert_eq!(vm.stack, [Value::Int(0)]);
     }
 
     #[test]
