@@ -65,7 +65,7 @@ impl NativeAbiProfile {
     }
 
     pub fn supports_text_line_height_record(self) -> bool {
-        matches!(self, Self::HaremKingdom | Self::ModernFused)
+        matches!(self, Self::HaremKingdom | Self::Modern | Self::ModernFused)
     }
 
     pub fn supports_graph91_resource_mode(self) -> bool {
@@ -540,6 +540,21 @@ mod tests {
             assert_eq!(caret.argc, 3);
             assert_eq!(caret.stack_outputs, usize::from(profile == NativeAbiProfile::ModernFused));
         }
+    }
+
+    #[test]
+    fn modern_profiles_support_text_line_height_record() {
+        for profile in [
+            NativeAbiProfile::Modern,
+            NativeAbiProfile::ModernFused,
+            NativeAbiProfile::HaremKingdom,
+        ] {
+            assert!(profile.supports_text_line_height_record());
+            let abi = lookup_profile(profile, 0x92, 0x94).unwrap();
+            assert_eq!((abi.argc, abi.stack_outputs), (2, 1));
+            assert!(abi.raw_descriptor_bit8);
+        }
+        assert!(!NativeAbiProfile::Tayutama.supports_text_line_height_record());
     }
 
     #[test]
