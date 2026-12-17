@@ -3,13 +3,16 @@ use winit::application::ApplicationHandler;
 use winit::data_transfer::TypeHint;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{
-    ButtonSource, ElementState, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
+    ButtonSource, ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
 };
 use winit::event_loop::DndAction;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::PhysicalKey;
 use winit::monitor::Fullscreen;
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::window::{
+    ImeCapabilities, ImeEnableRequest, ImeHint, ImePurpose, ImeRequest, ImeRequestData, Window,
+    WindowAttributes, WindowId,
+};
 
 struct Graphics {
     renderer: Renderer<'static>,
@@ -47,6 +50,9 @@ struct WindowApp {
     trackpad_scroll: TrackpadScroll,
     /// Alt is held: keys go out as WM_SYSKEYDOWN/WM_SYSKEYUP.
     alt_held: bool,
+    window_focused: bool,
+    ime_enabled: bool,
+    ime_cursor_area: Option<(i32, i32, u32, u32)>,
     failure: Arc<Mutex<Option<String>>>,
     font: ab_glyph::FontArc,
     font_fallback: ethornell_render::FontFallback,
@@ -120,6 +126,12 @@ impl ApplicationHandler for WindowApp {
 
     fn destroy_surfaces(&mut self, _target: &dyn ActiveEventLoop) {
         self.graphics = None;
+        self.ime_enabled = false;
+        self.ime_cursor_area = None;
+        self.window_focused = false;
+        if let Some(runtime) = self.runtime.as_mut() {
+            runtime.api.clear_native_edit_preedit();
+        }
     }
 
     fn window_event(&mut self, target: &dyn ActiveEventLoop, id: WindowId, event: WindowEvent) {
@@ -140,6 +152,9 @@ impl ApplicationHandler for WindowApp {
             input_script,
             trackpad_scroll,
             alt_held,
+            window_focused,
+            ime_enabled,
+            ime_cursor_area,
             failure,
             ..
         } = self;
@@ -207,6 +222,10 @@ impl ApplicationHandler for WindowApp {
                 // Alt+Tab away delivers the Alt release to the other window,
                 // so a stale flag would turn the next Enter into Alt+Enter.
                 *alt_held = false;
+                *window_focused = focused;
+                if !focused && let Some(runtime) = runtime.as_mut() {
+                    runtime.api.clear_native_edit_preedit();
+                }
                 if let Some(runtime) = runtime.as_mut() {
                     runtime
                         .api
@@ -222,6 +241,21 @@ impl ApplicationHandler for WindowApp {
                         runtime.api.mouse_pressed = false;
                         runtime.api.finish_graph_knob_drag();
                     }
+                }
+            }
+            WindowEvent::Ime(ime) => {
+                let Some(runtime) = runtime.as_mut() else { return; };
+                match ime {
+                    Ime::Preedit(text, _) => {
+                        runtime.api.set_native_edit_preedit(&text);
+                    }
+                    Ime::Commit(text) => {
+                        runtime.api.commit_native_edit_ime(&text);
+                    }
+                    Ime::Disabled => {
+                        runtime.api.clear_native_edit_preedit();
+                    }
+                    _ => {}
                 }
             }
             WindowEvent::DragEntered { id, .. } => {
@@ -581,6 +615,14 @@ impl ApplicationHandler for WindowApp {
                             }
                         }
                     }
+                    sync_host_ime(
+                        window.as_ref(),
+                        renderer as &Renderer<'_>,
+                        runtime,
+                        *window_focused,
+                        ime_enabled,
+                        ime_cursor_area,
+                    );
                     let last_report = frame_report.last_report;
                     if std::mem::take(&mut runtime.api.pending_window_close_request)
                         && runtime.api.handle_host_window_close("Sys80:69")
@@ -880,6 +922,72 @@ impl WindowApp {
     }
 }
 
+fn edit_ime_cursor_area(
+    renderer: &Renderer<'_>,
+    api: &RuntimeTraceApi,
+) -> Option<(i32, i32, u32, u32)> {
+    let (x, y, width, height) = api.native_edit_rect()?;
+    let (sx, sy, sw, sh) =
+        renderer.game_to_surface_rect(x as f32, y as f32, width as f32, height as f32);
+    Some((
+        sx.round() as i32,
+        sy.round() as i32,
+        sw.round().max(1.0) as u32,
+        sh.round().max(1.0) as u32,
+    ))
+}
+
+/// Keep the platform IME attached to the portable edit control only while it
+/// owns typed text, and place the candidate window over the field.
+fn sync_host_ime(
+    window: &dyn Window,
+    renderer: &Renderer<'_>,
+    runtime: &mut RuntimeEngine,
+    window_focused: bool,
+    ime_enabled: &mut bool,
+    ime_cursor_area: &mut Option<(i32, i32, u32, u32)>,
+) {
+    let wants_ime = window_focused && runtime.api.native_edit_is_focused();
+    if !wants_ime {
+        if *ime_enabled {
+            let _ = window.request_ime_update(ImeRequest::Disable);
+            *ime_enabled = false;
+            *ime_cursor_area = None;
+        }
+        runtime.api.clear_native_edit_preedit();
+        return;
+    }
+    let area = edit_ime_cursor_area(renderer, &runtime.api).unwrap_or((0, 0, 1, 1));
+    if !*ime_enabled {
+        let capabilities = ImeCapabilities::new().with_cursor_area().with_hint_and_purpose();
+        let data = ImeRequestData::default()
+            .with_hint_and_purpose(ImeHint::NONE, ImePurpose::Normal)
+            .with_cursor_area(
+                winit::dpi::Position::Physical(PhysicalPosition::new(area.0, area.1)),
+                winit::dpi::Size::Physical(PhysicalSize::new(area.2, area.3)),
+            );
+        let Some(request) = ImeEnableRequest::new(capabilities, data) else { return; };
+        match window.request_ime_update(ImeRequest::Enable(request)) {
+            Ok(()) => {
+                *ime_enabled = true;
+                *ime_cursor_area = Some(area);
+            }
+            Err(error) => tracing::debug!(%error, "IME enable failed"),
+        }
+        return;
+    }
+    if *ime_cursor_area != Some(area) {
+        let data = ImeRequestData::default().with_cursor_area(
+            winit::dpi::Position::Physical(PhysicalPosition::new(area.0, area.1)),
+            winit::dpi::Size::Physical(PhysicalSize::new(area.2, area.3)),
+        );
+        match window.request_ime_update(ImeRequest::Update(data)) {
+            Ok(()) => *ime_cursor_area = Some(area),
+            Err(error) => tracing::debug!(%error, "IME cursor area update failed"),
+        }
+    }
+}
+
 /// The window size, in points, for a game of `game` pixels: the game's own
 /// size, or, when that doesn't fit a screen of `screen` points with room
 /// left for the menu bar, the title bar and the Dock, the largest size of the
@@ -985,6 +1093,9 @@ pub(super) fn run_window(
         input_script: HeadlessInputScript::from_env(),
         trackpad_scroll: TrackpadScroll::default(),
         alt_held: false,
+        window_focused: false,
+        ime_enabled: false,
+        ime_cursor_area: None,
         failure: failure.clone(),
         font,
         font_fallback,
