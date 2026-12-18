@@ -1080,7 +1080,8 @@ pub trait SysApi {
         _working_directory: &str,
         _command_line: &str,
         _error_message: Option<&str>,
-    ) {
+    ) -> VmResult<()> {
+        Ok(())
     }
 
     fn shell_open(&mut self, _target: &str) -> bool {
@@ -9961,24 +9962,6 @@ impl Vm {
                     .message_auxiliary_input_mask = mask;
                 Value::None
             }
-            (0x81, 0x21) => {
-                if self.native_abi_profile!=NativeAbiProfile::Amachoco {return Ok(None);}
-                // amachoco.exe's sub_4953A0 pops source then destination and
-                // converts the source from CP932 to UTF-8. Retain the decoded
-                // string as a shadow value so later BP copies and graph calls
-                // do not lose it by treating the pointer as an integer.
-                let source = self.pop_value()?;
-                let destination = self.pop_ptr()?;
-                let text = self.value_as_native_string_lossy(source)?;
-                let bytes=text.as_bytes();
-                let range=self.resolve_write_range(destination,bytes.len()+1)?;
-                self.memory[range.start..range.start+bytes.len()].copy_from_slice(bytes);
-                self.memory[range.start+bytes.len()]=0;
-                self.clear_shadow_values(destination,bytes.len()+1);
-                self.mem_values
-                    .insert(self.value_key(destination), Value::Str(text));
-                Value::None
-            }
             (0x81, 0x28) => self.sys81_open_stream(api)?,
             (0x81, 0x29) => self.sys81_close_stream()?,
             (0x81, 0x2a) => self.sys81_transfer_stream(api)?,
@@ -11696,7 +11679,7 @@ impl Vm {
                     let directory = self.read_c_string(working_directory_ptr)?;
                     (format!("{directory}\\{command}"), directory)
                 };
-                api.schedule_restart(&working_directory, &command_line, error_message.as_deref());
+                api.schedule_restart(&working_directory, &command_line, error_message.as_deref())?;
                 self.scheduler_signal = Some(SchedulerSignal::TerminateInterpreter);
                 Value::None
             }

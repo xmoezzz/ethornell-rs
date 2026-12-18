@@ -17,6 +17,7 @@ pub(crate) fn drive_runtime_frame(
         pacing,
         elapsed_ms,
         audio_elapsed_ms,
+        audio.as_deref_mut(),
     );
     let mut requests =
         coalesce_channel_replacements(std::mem::take(&mut runtime.api.audio_requests));
@@ -59,6 +60,7 @@ pub(crate) fn drive_runtime_frame_checked(
         pacing,
         elapsed_ms,
         audio_elapsed_ms,
+        audio.as_deref_mut(),
     );
     let mut requests =
         coalesce_channel_replacements(std::mem::take(&mut runtime.api.audio_requests));
@@ -138,6 +140,7 @@ fn drive_frame(
     pacing: RuntimeFramePacing,
     elapsed_ms: u64,
     audio_elapsed_ms: u64,
+    audio: Option<&mut AudioSystem>,
 ) -> RuntimeFrameReport {
     // The target message pump processes the host messages accumulated before
     // the native tick. Consuming only one message per redraw can leave a
@@ -158,6 +161,9 @@ fn drive_frame(
     let report = runtime.run_frame(pacing, elapsed_ms, audio_elapsed_ms);
     runtime.api.performance_profile.end(false);
     if let Some(restarted) = runtime.take_restart() {
+        if let Some(audio) = audio {
+            audio.stop_all();
+        }
         *runtime = restarted;
     }
     report

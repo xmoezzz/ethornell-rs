@@ -277,8 +277,12 @@ impl Vm {
             // BGI 1.656.3 4971F0 reads six operands and returns the first matching index.
             return Ok(Some(Value::Int(self.search_native_records(false)?)));
         }
-        let legacy_conversion = group == 0x81 && id == 0x21
-            && matches!(self.native_abi_profile, NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern);
+        let legacy_conversion = group == 0x81
+            && id == 0x21
+            && matches!(
+                self.native_abi_profile,
+                NativeAbiProfile::Amachoco | NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern
+            );
         let window_presentation = matches!((group, id), (0x81, 0x66 | 0x67 | 0x6c))
             && self.native_abi_profile.supports_window_presentation_calls();
         let sentence_table = matches!((group, id), (0x81, 0xd8 | 0xda))
@@ -470,11 +474,32 @@ impl Vm {
                 }
             }
             (0x81, 0x21) => {
-                // 494E20 -> 49ECC0 / 1400EC6B0 -> F7D30 explicitly converts legacy text to UTF-8.
-                let source = self.pop_guest_string()?;
+                let source = self.pop_value()?;
                 let output = self.pop_ptr()?;
-                let text = source.encoding.unwrap_or(self.system_encoding())
-                    .decode_without_bom_handling(&source.bytes).0;
+                let text = if legacy_conversion {
+                    // BGI 1.667.3 49A3F0 -> 4A49F0 passes code page 932 to
+                    // MultiByteToWideChar, including for BCS sentence keys.
+                    match source {
+                        Value::Str(text) => text,
+                        value => {
+                            let ptr = value.as_i32() as u32;
+                            let bytes = self.read_c_string_bytes(ptr)?;
+                            if bytes.is_empty() {
+                                self.shadow_string_at(ptr).unwrap_or_default()
+                            } else {
+                                SHIFT_JIS.decode_without_bom_handling(&bytes).0.into_owned()
+                            }
+                        }
+                    }
+                } else {
+                    let source = self.guest_string_value(source)?;
+                    source
+                        .encoding
+                        .unwrap_or(self.system_encoding())
+                        .decode_without_bom_handling(&source.bytes)
+                        .0
+                        .into_owned()
+                };
                 self.write_version_utf8(output, &text)?;
                 Value::None
             }
@@ -582,7 +607,11 @@ mod tests {
     }
     #[test]
     fn pre_fused_conversion_has_a_two_argument_zero_result_contract() {
-        for profile in [NativeAbiProfile::HoukagoFd, NativeAbiProfile::Modern] {
+        for profile in [
+            NativeAbiProfile::Amachoco,
+            NativeAbiProfile::HoukagoFd,
+            NativeAbiProfile::Modern,
+        ] {
             let mut vm = Vm::new();
             vm.set_native_abi_profile(profile);
             let opcode = NativeOpcode { group: 0x81, id: 0x21 };
@@ -590,9 +619,12 @@ mod tests {
             assert_eq!(vm.effective_arg_count(0x81, 0x21), Some(2));
             assert_eq!(vm.effective_output_count(0x81, 0x21), 0);
             let bytes = encoding_rs::SHIFT_JIS.encode("ＭＳ ゴシック").0.into_owned();
+            let len = bytes.len();
             for (offset, byte) in bytes.into_iter().chain([0]).enumerate() {
                 vm.write_int(256 + offset as u32, 0, u32::from(byte)).unwrap();
             }
+            vm.set_game_encodings(SHIFT_JIS, GBK);
+            vm.remember_guest_string(256, len + 1, GBK);
             vm.stack = vec![Value::Int(77), Value::Ptr(512), Value::Ptr(256)];
             assert_eq!(vm.try_builtin_sys_with_api(&mut Host, 0x81, 0x21).unwrap(), Some(Value::None));
             assert_eq!(vm.stack, [Value::Int(77)]);

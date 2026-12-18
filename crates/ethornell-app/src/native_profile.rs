@@ -2,6 +2,8 @@
 //! Allocation sizes, SE bank bounds and BP pointer tags are independent.
 use super::*;
 
+const EXECUTABLE_INSPECTION_BUDGET: u64 = 64 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Capabilities {
     version: NativeVersion,
@@ -689,6 +691,36 @@ impl LegacyDispatch {
     }
 }
 
+pub(super) fn is_runtime_executable(root: &std::path::Path, name: &str) -> bool {
+    let policy = file_policy::active();
+    read_executable(root, policy.as_ref(), name, EXECUTABLE_INSPECTION_BUDGET).is_some_and(|bytes| {
+        matches!(
+            inspect_outcome(&bytes),
+            Ok(InspectOutcome::Detected(_) | InspectOutcome::MissingDispatchLayout { .. })
+        )
+    })
+}
+
+fn read_executable(
+    root: &std::path::Path,
+    policy: Option<&file_policy::FilePolicy>,
+    name: &str,
+    remaining: u64,
+) -> Option<Vec<u8>> {
+    if let Some(policy) = policy {
+        return policy.read_resource(&format!("bgi-resource/{name}"), remaining).ok();
+    }
+    use std::io::Read;
+    let file = std::fs::File::open(root.join(name)).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > remaining {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(remaining + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= remaining).then_some(bytes)
+}
+
 pub(super) fn apply(
     manager: &ResourceManager,
     profile: &mut NativeRuntimeProfile,
@@ -716,29 +748,10 @@ pub(super) fn apply(
             || name == "bgiforinstalling.exe")
     });
     names.sort();
-    let mut remaining = 64 * 1024 * 1024u64;
+    let mut remaining = EXECUTABLE_INSPECTION_BUDGET;
     let detected = resolve_capabilities(names, |name| {
-        let bytes = if let Some(policy) = &policy {
-            policy
-                .read_resource(&format!("bgi-resource/{name}"), remaining)
-                .ok()
-        } else {
-            let path = manager.archives().root.join(name);
-            use std::io::Read;
-            std::fs::File::open(path).ok().and_then(|file| {
-                if !file
-                    .metadata()
-                    .ok()
-                    .is_some_and(|m| m.is_file() && m.len() <= remaining)
-                {
-                    return None;
-                }
-                let mut bytes = Vec::new();
-                file.take(remaining + 1).read_to_end(&mut bytes).ok()?;
-                (bytes.len() as u64 <= remaining).then_some(bytes)
-            })
-        };
-        let Some(bytes) = bytes else {
+        let Some(bytes) = read_executable(&manager.archives().root, policy.as_ref(), name, remaining)
+        else {
             return Ok(InspectOutcome::Ignored);
         };
         remaining = remaining.saturating_sub(bytes.len() as u64);

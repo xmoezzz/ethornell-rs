@@ -15,7 +15,7 @@ pub(super) struct NativeSystemState {
     pub(super) cursor_index: i32,
     pub(super) native_close_mode: i32,
     pub(super) raster_wait_enabled: i32,
-    /// Sys80:6B: (root, archive, file) of the pending engine restart.
+    /// (root, archive, file) of a restart within the portable engine.
     pub(super) bootstrap_request: Option<(Option<String>, String, String)>,
     cursor_button_mode: i32,
     pub(super) uninstaller_mutex_name: String,
@@ -410,6 +410,40 @@ pub(super) fn split_native_command_line(command_line: &str) -> Vec<String> {
     args
 }
 
+pub(super) fn same_game_restart_executable(
+    root: &str,
+    directory: &str,
+    command: &str,
+) -> Option<String> {
+    let root = root.replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    let directory = directory.replace('\\', "/");
+    if root.is_empty() || !root.eq_ignore_ascii_case(directory.trim_end_matches('/')) {
+        return None;
+    }
+    // BGI quotes its root verbatim, including the trailing backslash. Strip
+    // the directory prefix first, and normalize separators before splitting
+    // so that its trailing backslash is not read as an escaped quote.
+    let command = command.replace('\\', "/");
+    let (prefix, command) = (command.get(..root.len())?, command.get(root.len()..)?);
+    if !root.eq_ignore_ascii_case(prefix) || !command.starts_with('/') {
+        return None;
+    }
+    let arguments = split_native_command_line(command.trim_start_matches('/'));
+    let (executable, arguments) = arguments.split_first()?;
+    let is_root = |path: &str| root.eq_ignore_ascii_case(path.trim_end_matches('/'));
+    let same_game_arguments = match arguments {
+        [] => true,
+        [arg] => is_root(arg) || arg == "Do not use mutex.",
+        [path, arg] => is_root(path) && arg == "Do not use mutex.",
+        _ => false,
+    };
+    (same_game_arguments
+        && !executable.contains(['/', ':'])
+        && executable.to_ascii_lowercase().ends_with(".exe"))
+    .then(|| executable.clone())
+}
+
 pub(super) fn decode_native_text(bytes: &[u8]) -> String {
     let (decoded, _, _) = encoding_rs::SHIFT_JIS.decode(bytes);
     decoded.into_owned()
@@ -478,6 +512,40 @@ fn enumerate_native_directory(
 
 #[cfg(test)]
 mod tests {
+    use super::same_game_restart_executable;
+
+    #[test]
+    fn same_game_restart_accepts_the_resource_root_and_bgi_mutex_argument() {
+        let root = "bgi-resource\\";
+        assert_eq!(
+            same_game_restart_executable(
+                root,
+                root,
+                r#"bgi-resource\\game.exe "bgi-resource\" "Do not use mutex.""#,
+            ),
+            Some("game.exe".into()),
+        );
+        assert_eq!(
+            same_game_restart_executable(
+                r"C:\Games\Example Game",
+                r"C:\Games\Example Game",
+                r#"C:\Games\Example Game\Game.exe "C:\Games\Example Game\""#,
+            ),
+            Some("Game.exe".into()),
+        );
+        for command in [
+            "bgi-resource-extra/game.exe",
+            "bgi-resource/../game.exe",
+            "bgi-resource/game.exe other-game",
+        ] {
+            assert_eq!(same_game_restart_executable(root, root, command), None);
+        }
+        assert_eq!(
+            same_game_restart_executable(root, "bgi-user", "bgi-resource/game.exe"),
+            None,
+        );
+    }
+
     #[test]
     fn vm_dispatched_group_80_handlers_are_explicitly_owned() {
         for id in [

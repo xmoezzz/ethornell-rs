@@ -122,6 +122,13 @@ pub(super) struct HostServices {
     input_trace_count: u32,
 }
 impl HostServices {
+    pub(super) fn discard_requests_for_previous_vm(&mut self) {
+        self.events.retain(|event| event.request_id == 0);
+        self.pending.clear();
+        self.dialogs.clear();
+        self.retries.clear();
+    }
+
     pub(super) fn has_fatal_error(&self) -> bool {
         self.fatal.is_some()
     }
@@ -207,6 +214,23 @@ impl HostServices {
             text,
         });
         id
+    }
+}
+
+impl RuntimeTraceApi {
+    pub(super) fn configure_host_mode(&mut self, trace: bool) {
+        self.host.enabled = true;
+        self.host.input_trace = trace;
+        self.native_dialog_presentation = false;
+        // Desktop diagnostic environment knobs must not inject synthetic
+        // input or filesystem diagnostics in a host session.
+        self.debug_graph = false;
+        self.trace_render_tree = false;
+        self.auto_title_click = false;
+        self.auto_user_click = false;
+        self.title_compatibility_render_fallback = false;
+        self.legacy_scenario_mode_input = false;
+        self.call_coverage_enabled = false;
     }
 }
 
@@ -315,18 +339,7 @@ impl HostRuntime {
             })
         })?;
         runtime.use_host_clock();
-        runtime.api.host.enabled = true;
-        runtime.api.host.input_trace = config.trace;
-        runtime.api.native_dialog_presentation = false;
-        // Desktop diagnostic environment knobs are not session configuration.
-        // None may inject synthetic input or filesystem diagnostics in a host.
-        runtime.api.debug_graph = false;
-        runtime.api.trace_render_tree = false;
-        runtime.api.auto_title_click = false;
-        runtime.api.auto_user_click = false;
-        runtime.api.title_compatibility_render_fallback = false;
-        runtime.api.legacy_scenario_mode_input = false;
-        runtime.api.call_coverage_enabled = false;
+        runtime.api.configure_host_mode(config.trace);
         let audio = if config.silent {
             None
         } else {
@@ -1473,7 +1486,13 @@ mod tests {
     #[test]
     fn native_host_routing_is_group_specific_and_nonhost_queries_fall_through() {
         let mut api = api();
-        for (group, id) in [(0x80, 0xFD), (0x81, 0x3C), (0x90, 0x11), (0xB0, 0x83)] {
+        for (group, id) in [
+            (0x80, 0xE1),
+            (0x80, 0xFD),
+            (0x81, 0x3C),
+            (0x90, 0x11),
+            (0xB0, 0x83),
+        ] {
             assert_eq!(
                 api.begin_host_request(&HostRequest::Native {
                     opcode: ethornell_vm::NativeOpcode { group, id },
@@ -1485,7 +1504,6 @@ mod tests {
         }
         for (group, id) in [
             (0x80, 0x3B),
-            (0x80, 0xE1),
             (0x80, 0xF2),
             (0x81, 0x38),
             (0xB0, 0xF0),
@@ -1511,6 +1529,21 @@ mod tests {
                 "normalized SJIS string"
             );
         }
+    }
+    #[test]
+    #[cfg(unix)]
+    fn restart_cannot_launch_an_external_process_in_host_mode() {
+        let (root, mut host) = minimal_host("restart");
+        host.scope(|host| {
+            let api = &mut host.runtime.api;
+            for command in ["bgi-resource\\helper.exe", "C:\\other\\game.exe"] {
+                assert!(api.schedule_restart("bgi-resource\\", command, None).is_err());
+            }
+            assert!(api.native_system.bootstrap_request.is_none());
+            assert!(api.native_system.restart.is_none());
+        });
+        drop(host);
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     #[cfg(unix)]
@@ -1648,9 +1681,13 @@ mod tests {
             "system.arc".into(),
             "ipl._bp".into(),
         ));
-        let restarted = host.runtime.take_restart().unwrap();
+        host.runtime.api.window_surface_width = 1920;
+        host.runtime.api.window_surface_height = 1080;
+        let restarted = host.scope(|host| host.runtime.take_restart().unwrap());
         assert_eq!(restarted.vm.system_encoding(), encoding_rs::GBK);
         assert_eq!(restarted.vm.scenario_encoding(), encoding_rs::UTF_8);
+        assert!(restarted.api.host.enabled);
+        assert_eq!(restarted.api.available_display_size(), (1920, 1080));
         drop(restarted);
         drop(host);
         std::fs::remove_dir_all(root).unwrap();
