@@ -13,6 +13,10 @@ use std::collections::BTreeMap;
 const MESSAGE_TEXT_NODE_ID: i32 = -20_000;
 const MESSAGE_NAME_TEXT_NODE_ID: i32 = -20_001;
 const MESSAGE_OVERLAY_TEXT_NODE_ID: i32 = -20_050;
+/// Reserved text-node ids for the sixteen native Window slots. Each window
+/// keeps its own message page: a message on another window must not move or
+/// clear text the first window still shows.
+const MESSAGE_WINDOW_TEXT_NODE_BASE: i32 = -30_000;
 pub(crate) const MESSAGE_WINDOW_LAYER_ID: i32 = -20_010;
 pub(crate) const MESSAGE_NAME_WINDOW_LAYER_ID: i32 = -20_011;
 pub(crate) const MESSAGE_WINDOW_KEY: &str = "sysgrp.arc:SGMsgWnd800000";
@@ -1207,7 +1211,22 @@ impl RuntimeTraceApi {
     pub(crate) fn clear_window_text(&mut self, window: i32) {
         self.reset_window_text_cursor(window);
         self.clear_bitmap_text(window);
+        self.clear_window_message_text_node(window);
         self.surface_text_buffers.insert(window, String::new());
+    }
+
+    /// Drop the message text owned by `window` without touching another
+    /// window's page. Window handles are reused slots, so the node id is
+    /// derived from the slot and needs no separate registry.
+    pub(crate) fn clear_window_message_text_node(&mut self, window: i32) {
+        if !Self::is_window_surface_handle(window) {
+            return;
+        }
+        let node = Self::message_text_node_id(Some(window));
+        self.text_nodes.remove(&node);
+        if self.text_runtime.target_node == Some(node) {
+            self.reset_native_message_text();
+        }
     }
 
     /// Lay out a message drawn on `window` after the text its page already
@@ -1406,7 +1425,7 @@ impl RuntimeTraceApi {
     /// The message text node, laid out from `state` on `target_surface`'s
     /// page (or on the screen).
     fn place_message_text_node(&mut self, target_surface: Option<i32>, state: &TextState) -> i32 {
-        let target = self.ensure_message_text_node();
+        let target = self.ensure_message_text_node_for(target_surface);
         if let Some(node) = self.text_nodes.get_mut(&target) {
             node.owner_object = target_surface;
             node.screen_attached = target_surface.is_none();
@@ -1425,8 +1444,8 @@ impl RuntimeTraceApi {
         target
     }
 
-    /// Whether the message text node can take `window`'s page: the engine
-    /// keeps one, so while it shows another window's text, that text stays.
+    /// Whether the shared text runtime can take `window`'s page without
+    /// interrupting a message that is still animating on another window.
     pub(crate) fn message_text_node_is_free_for(&self, window: i32) -> bool {
         self.text_runtime
             .target_node
@@ -1761,10 +1780,13 @@ impl RuntimeTraceApi {
     }
 
     pub(crate) fn reset_native_message_text(&mut self) {
+        let target = self.text_runtime.target_node;
         self.text_runtime = Default::default();
         self.text_runtime
             .set_glyph_delay_ms(self.graph_defaults.text_animation.glyph_delay_ms);
-        if let Some(node) = self.text_nodes.get_mut(&MESSAGE_TEXT_NODE_ID) {
+        if let Some(target) = target
+            && let Some(node) = self.text_nodes.get_mut(&target)
+        {
             node.text.clear();
             node.ruby_spans.clear();
             node.style_spans.clear();
@@ -1834,7 +1856,7 @@ impl RuntimeTraceApi {
     /// Where the message window's text ends: the window-local cell top after
     /// the last glyph, where the next glyph would go.
     pub(crate) fn message_text_end(&self) -> Option<MessageTextEnd> {
-        let node = self.text_nodes.get(&MESSAGE_TEXT_NODE_ID)?;
+        let node = self.text_nodes.get(&self.text_runtime.target_node?)?;
         let window = node.target_surface?;
         let layout = self.formatted_text_layout(node);
         let lines = node.text.split('\n').collect::<Vec<_>>();
@@ -2047,34 +2069,48 @@ impl RuntimeTraceApi {
         self.post_message_timeline_events();
     }
 
-    fn ensure_message_text_node(&mut self) -> i32 {
-        if let Some(target) = self.text_runtime.target_node.filter(|target| {
-            *target == MESSAGE_TEXT_NODE_ID && self.text_nodes.contains_key(target)
-        }) {
-            return target;
+    fn message_text_node_id(target_surface: Option<i32>) -> i32 {
+        match target_surface {
+            Some(window) if Self::is_window_surface_handle(window) => {
+                MESSAGE_WINDOW_TEXT_NODE_BASE
+                    - (window as u32).wrapping_sub(0xB000_0000) as i32
+            }
+            _ => MESSAGE_TEXT_NODE_ID,
         }
-        let target = MESSAGE_TEXT_NODE_ID;
-        self.text_nodes.insert(
-            target,
-            RuntimeTextNode {
-                text: String::new(),
-                enabled: true,
-                owner_object: None,
-                screen_attached: true,
-                target_surface: None,
-                x: self.text_state.x,
-                y: self.text_state.y,
-                size: self.text_state.font_size,
-                line_height: self.text_state.line_height,
-                formatted_layout: false,
-                color: self.text_state.color,
-                z: MESSAGE_TEXT_Z,
-                ruby_spans: Vec::new(),
-                style_spans: Vec::new(),
-            },
-        );
+    }
+
+    fn ensure_message_text_node_for(&mut self, target_surface: Option<i32>) -> i32 {
+        let target = Self::message_text_node_id(target_surface);
+        if !self.text_nodes.contains_key(&target) {
+            self.text_nodes.insert(
+                target,
+                RuntimeTextNode {
+                    text: String::new(),
+                    enabled: true,
+                    owner_object: target_surface,
+                    screen_attached: target_surface.is_none(),
+                    target_surface,
+                    x: self.text_state.x,
+                    y: self.text_state.y,
+                    size: self.text_state.font_size,
+                    line_height: self.text_state.line_height,
+                    formatted_layout: false,
+                    color: self.text_state.color,
+                    z: MESSAGE_TEXT_Z,
+                    ruby_spans: Vec::new(),
+                    style_spans: Vec::new(),
+                },
+            );
+            self.trace_graph(format!(
+                "create message text node #{target} for target={target_surface:?}"
+            ));
+        }
+        target
+    }
+
+    fn ensure_message_text_node(&mut self) -> i32 {
+        let target = self.ensure_message_text_node_for(None);
         self.text_runtime.target_node = Some(target);
-        self.trace_graph(format!("create message text node #{target}"));
         target
     }
 

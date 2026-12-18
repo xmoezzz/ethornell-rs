@@ -5908,6 +5908,7 @@ impl RuntimeTraceApi {
         // window layouts, and after 16 such switches GraphCreateWindowObject
         // returned 0.
         self.clear_bitmap_text(surface);
+        self.clear_window_message_text_node(surface);
         // So does its caret (child sprite 0).
         if self.message_caret.is_some_and(|caret| caret.window == surface) {
             self.message_caret = None;
@@ -18652,6 +18653,114 @@ mod input_tests {
     }
 
     #[test]
+    fn graph92_8e_preserves_another_windows_message_after_drawing_the_name_area() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let main = message_window(&mut api);
+        let name_area = main + 1;
+        let balloon = main + 3;
+        for window in [name_area, balloon] {
+            api.graph_surfaces
+                .insert(window, RuntimeSurface::display(window, 520.0, 150.0));
+        }
+        let source = 128;
+        api.recreate_native_bitmap(source, 4, 2, 2);
+
+        let mut message = [balloon, 0, 0, 0, 0, 0].map(Value::Int).to_vec();
+        message[1] = Value::Str("Keep this balloon.".into());
+        call_graph(&mut api, 0x90, 0x90, &mut message).unwrap();
+        api.tick_text(10_000);
+        assert_eq!(shown_message(&api), "Keep this balloon.");
+
+        let mut copy = [name_area, 0, 0, source, 128, 0].map(Value::Int).to_vec();
+        call_graph(&mut api, 0x92, 0x89, &mut copy).unwrap();
+        assert_eq!(api.native_message_surface_target, Some(main));
+        call_graph(&mut api, 0x92, 0x8e, &mut vec![Value::Int(main)]).unwrap();
+        assert_eq!(shown_message(&api), "Keep this balloon.");
+        assert!(api.native_message_active);
+    }
+
+    #[test]
+    fn window_messages_keep_their_own_text_when_another_window_shows_a_message() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let windows = [
+            0xB000_0003_u32 as i32,
+            0xB000_0004_u32 as i32,
+            0xB000_0006_u32 as i32,
+        ];
+        for window in windows {
+            api.graph_surfaces
+                .insert(window, RuntimeSurface::display(window, 520.0, 150.0));
+            api.reset_window_text_cursor(window);
+        }
+
+        // Lovepical's sub-window scene accumulates three speech balloons.
+        // Starting the next balloon's message must leave the earlier
+        // windows' committed text alone.
+        let texts = ["First line.", "Second line.", "Third line."];
+        for (window, text) in windows.into_iter().zip(texts) {
+            api.start_native_message(text.into(), Some(window));
+            api.tick_text(10_000);
+        }
+        for (window, text) in windows.into_iter().zip(texts) {
+            assert!(
+                api.text_nodes
+                    .values()
+                    .any(|node| node.target_surface == Some(window) && node.text == text),
+                "window #{window} lost its message text"
+            );
+        }
+
+        // scrmsg clears the regular message window with an empty Graph92:90
+        // right after a balloon line. That control call must not steal the
+        // balloon's text either.
+        let main = 0xB000_0000_u32 as i32;
+        api.graph_surfaces
+            .insert(main, RuntimeSurface::display(main, 1128.0, 200.0));
+        api.reset_window_text_cursor(main);
+        api.start_native_message(String::new(), Some(main));
+        for (window, text) in windows.into_iter().zip(texts) {
+            assert!(
+                api.text_nodes
+                    .values()
+                    .any(|node| node.target_surface == Some(window) && node.text == text),
+                "empty message on the main window cleared #{window}"
+            );
+        }
+
+        // A reset applies to one target window only.
+        api.clear_window_text(windows[1]);
+        assert!(api
+            .text_nodes
+            .values()
+            .all(|node| node.target_surface != Some(windows[1])));
+        for (window, text) in [(windows[0], texts[0]), (windows[2], texts[2])] {
+            assert!(api
+                .text_nodes
+                .values()
+                .any(|node| node.target_surface == Some(window) && node.text == text));
+        }
+        call_graph(&mut api, 0x92, 0x8e, &mut vec![Value::Int(main)]).unwrap();
+        for (window, text) in [(windows[0], texts[0]), (windows[2], texts[2])] {
+            assert!(api
+                .text_nodes
+                .values()
+                .any(|node| node.target_surface == Some(window) && node.text == text));
+        }
+
+        // Releasing a window also releases its message text, so a reused
+        // slot cannot inherit the previous scene's balloon.
+        api.remove_graph_surface(windows[0]);
+        assert!(api
+            .text_nodes
+            .values()
+            .all(|node| node.target_surface != Some(windows[0])));
+    }
+
+    #[test]
     fn graph_icon_batch_rebuilds_window_backing_in_record_order() {
         let manager =
             ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
@@ -29993,9 +30102,6 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 let target = pop_int_value(stack).unwrap_or_default();
                 self.graph92_require_window(target)?;
                 self.clear_window_text(target);
-                if self.native_message_surface_target == Some(target) {
-                    self.reset_native_message_text();
-                }
                 tracing::debug!(target, "GraphResetTextSurface");
             }
             (0x92, 0x8c) => {
