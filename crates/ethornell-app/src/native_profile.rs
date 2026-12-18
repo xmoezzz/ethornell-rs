@@ -104,6 +104,31 @@ impl NativeVersion {
         }
     }
 
+    fn known_display_modes(self) -> Option<[(i32, i32); 16]> {
+        // The unpacked BGI 1.678 x86 executable for Amairo Chocolate 3
+        // stores this table at file offset 0x146288. Packed builds retain
+        // the version resource even when the table cannot be read directly.
+        (self.engine == Some([1, 678, 0, 0]) && self.compatibility == Some([1, 72]))
+            .then_some([
+                (320, 240),
+                (640, 480),
+                (800, 600),
+                (1024, 768),
+                (1024, 576),
+                (1280, 960),
+                (1280, 720),
+                (1920, 1440),
+                (1920, 1080),
+                (2560, 1920),
+                (2560, 1440),
+                (3840, 2880),
+                (3840, 2160),
+                (1600, 900),
+                (1366, 768),
+                (960, 540),
+            ])
+    }
+
     fn fused(self, width: usize, complete: bool, compact: bool) -> Result<bool> {
         // 1.685.3 and NSM 1.686.4 omit D4..DF, unlike Triple Pairing 1.687.
         // All three have the x64 E2/E8..EA/F0..F2/F4/F5/F7..FB fused family
@@ -662,7 +687,11 @@ where
         }
         error.get_or_insert(missing);
     }
-    Ok(ExecutableCapabilities::Unavailable { version: identity, error, display_modes })
+    Ok(ExecutableCapabilities::Unavailable {
+        version: identity,
+        error,
+        display_modes: display_modes.or_else(|| identity.known_display_modes()),
+    })
 }
 
 pub(super) enum ProfileInspection {
@@ -822,6 +851,31 @@ mod tests {
         assert!(!NativeVersion::default().identifies_wrapped_legacy_dispatch(&table));
         table[0xe2] = 1;
         assert!(!version.identifies_wrapped_legacy_dispatch(&table));
+    }
+
+    #[test]
+    fn wrapped_1678_uses_the_versioned_display_table_when_its_table_is_missing() {
+        let version = NativeVersion {
+            engine: Some([1, 678, 0, 0]),
+            compatibility: Some([1, 72]),
+        };
+        for (read_table, expected_mode) in
+            [(None, (1920, 1080)), (Some([(960, 540); 16]), (960, 540))]
+        {
+            let resolved = resolve_capabilities(["BGI.exe".into()], |_| {
+                Ok(InspectOutcome::MissingDispatchLayout {
+                    version,
+                    error: unsupported("unrecognized BP pointer layout"),
+                    display_modes: read_table,
+                })
+            })
+            .unwrap();
+            assert!(matches!(
+                resolved,
+                ExecutableCapabilities::Unavailable { display_modes: Some(modes), .. }
+                    if modes[8] == expected_mode
+            ));
+        }
     }
 
     #[test]

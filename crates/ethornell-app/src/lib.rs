@@ -19148,6 +19148,36 @@ mod input_tests {
     }
 
     #[test]
+    fn graph92_98_uses_modern_private_glyph_slots_and_legacy_aliases() {
+        use ethornell_vm::NativeAbiProfile::{Modern, ModernFused, Tayutama};
+
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let bitmap = 3791;
+        api.recreate_native_bitmap(bitmap, 40, 40, 2);
+        for profile in [Modern, ModernFused] {
+            api.bp_profile = profile;
+            let mut register = [0xF001, bitmap, 0, 0, 40, 40].map(Value::Int).to_vec();
+            call_graph(&mut api, 0x92, 0x98, &mut register).unwrap();
+            assert!(api.graphic_resource_keys.contains_key(&(0xF001, 0)));
+            let mut clear = [0xFF01, -1, 0, 0, 0, 0].map(Value::Int).to_vec();
+            call_graph(&mut api, 0x92, 0x98, &mut clear).unwrap();
+            assert!(!api.graphic_resource_keys.contains_key(&(0xF001, 0)));
+            for code in [0xF000, 0xF800] {
+                let mut invalid = [code, -1, 0, 0, 0, 0].map(Value::Int).to_vec();
+                assert!(call_graph(&mut api, 0x92, 0x98, &mut invalid).is_err());
+            }
+        }
+        api.bp_profile = Tayutama;
+        let mut invalid = [0xF001, -1, 0, 0, 0, 0].map(Value::Int).to_vec();
+        assert!(call_graph(&mut api, 0x92, 0x98, &mut invalid).is_err());
+        let mut register = [0xFF01, bitmap, 0, 0, 40, 40].map(Value::Int).to_vec();
+        call_graph(&mut api, 0x92, 0x98, &mut register).unwrap();
+        assert!(api.graphic_resource_keys.contains_key(&(0xFF01, 0)));
+    }
+
+    #[test]
     fn font_override_does_not_clobber_persistent_ruby_style_globals() {
         let manager =
             ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();

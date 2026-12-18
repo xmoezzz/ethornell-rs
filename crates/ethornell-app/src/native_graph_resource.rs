@@ -52,20 +52,18 @@ impl RuntimeTraceApi {
                 tracing::debug!(object, value, "GraphSetTextObjectAuxiliaryValue");
                 ethornell_vm::Value::None
             }
-            // sub_487150 -> sub_433210: a glyph image for a character code
-            // in 0xFF01..=0xFFFF (sub_433200). Bitmap -1 clears it; otherwise
-            // the bitmap must exist and the size be nonzero. The image is the
-            // (x, y, width, height) crop of the bitmap.
+            // Bitmap -1 clears the slot. Otherwise it refers to a region in
+            // an existing bitmap and both dimensions must be nonzero.
             0x98 => {
                 let args = pop_args(stack, 6);
                 let values = args.iter().map(value_to_i32).collect::<Vec<_>>();
                 if let [height, width, y, x, source, code] = values.as_slice() {
                     let fail = |text: String| Some(Err(ethornell_vm::VmError::Runtime(text)));
-                    if (*code as u32).wrapping_sub(0xFF01) > 0xFE {
+                    let Some(slot) = bitmap_glyph_slot(self.bp_profile, *code) else {
                         return fail(format!("無効な文字コード [ {code} ] が指定されました"));
-                    }
+                    };
                     if *source == -1 {
-                        self.graphic_resource_keys.remove(&(*code, 0));
+                        self.graphic_resource_keys.remove(&(slot, 0));
                     } else {
                         let Some(key) = self.resolve_resource_key(*source).map(str::to_string)
                         else {
@@ -76,7 +74,7 @@ impl RuntimeTraceApi {
                                 "無効なイメージサイズ [ {width} , {height} ] が指定されました"
                             ));
                         }
-                        self.graphic_resource_keys.insert((*code, 0), key);
+                        self.graphic_resource_keys.insert((slot, 0), key);
                     }
                     tracing::debug!(code, source, x, y, width, height, "GraphConfigureGlyphImage");
                 }
@@ -188,4 +186,19 @@ impl RuntimeTraceApi {
             .insert(bitmap, RuntimeGraphResource::whole(key));
         0
     }
+}
+
+fn bitmap_glyph_slot(profile: ethornell_vm::NativeAbiProfile, code: i32) -> Option<i32> {
+    use ethornell_vm::NativeAbiProfile::{Modern, ModernFused};
+
+    // BGI 1.678 x86, 0x482E50 and 0x4F1AF0: Shift-JIS glyph slots
+    // alias the first 255 Unicode private-use glyph slots.
+    let legacy = (0xFF01..=0xFFFF).contains(&code);
+    if matches!(profile, Modern | ModernFused) {
+        if legacy {
+            return Some(0xF000 | (code & 0xFF));
+        }
+        return (0xF001..=0xF7FF).contains(&code).then_some(code);
+    }
+    legacy.then_some(code)
 }
