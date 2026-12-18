@@ -15363,6 +15363,30 @@ mod input_tests {
     }
 
     #[test]
+    fn graph90_58_modern_leaves_mismatched_bitmap_transitions_unconfigured() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.bitmap_dimensions.insert(501, (1920, 1440));
+        api.bitmap_dimensions.insert(502, (1920, 1080));
+
+        let mut create = Vec::new();
+        let Value::Int(sprite) = call_graph(&mut api, 0x90, 0x50, &mut create).unwrap() else {
+            panic!("expected sprite handle");
+        };
+        let args = [sprite, 0, 0, 501, 502, 256, 0, 2192, 1].map(Value::Int);
+        assert!(call_graph(&mut api, 0x90, 0x58, &mut args.to_vec()).is_err());
+
+        api.bp_profile = ethornell_vm::NativeAbiProfile::Modern;
+        assert_eq!(
+            call_graph(&mut api, 0x90, 0x58, &mut args.to_vec()).unwrap(),
+            Value::None
+        );
+        assert!(!api.graph_transition_nodes.contains_key(&sprite));
+        assert!(!api.graph_layers.contains_key(&sprite));
+    }
+
+    #[test]
     fn graph90_58_mode1_keeps_transition_value_separate_from_object_alpha() {
         let manager =
             ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();

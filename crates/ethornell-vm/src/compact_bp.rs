@@ -77,16 +77,13 @@ impl Vm {
                             "compact BP frame adjustment outside owned data region".into(),
                         )
                     })?;
-                // Native 0x488370 directly changes SP without initializing memory.
-                // The portable runtime deliberately initializes newly exposed
-                // frame bytes, consistently with store_base; malformed changes
-                // fail before touching SP or another thread's reservation.
+                // The native adjustment only changes SP (1.678.0: 4D03D0).
+                // A returned pointer can still address frame bytes until a
+                // later instruction overwrites them.
                 if next > self.mem_ptr {
                     let ptr = FRAME_SEGMENT | self.mem_ptr;
                     let size = (next - self.mem_ptr) as usize;
-                    let range = self.resolve_write_range(ptr, size)?;
-                    self.memory[range].fill(0);
-                    self.clear_shadow_values(ptr, size);
+                    self.resolve_write_range(ptr, size)?;
                 }
                 self.mem_ptr = next;
             }
@@ -208,6 +205,17 @@ mod tests {
         assert_eq!(vm.mem_ptr, 0);
         assert!(exec(&mut vm, &[0x12, 0x7f]).is_err());
         assert_eq!(vm.mem_ptr, 0);
+    }
+
+    #[test]
+    fn compact_bp_frame_adjustment_preserves_bytes_at_returned_addresses() {
+        let mut vm = Vm::new();
+        exec(&mut vm, &[0x12, 0x20]).unwrap();
+        let chapter = FRAME_SEGMENT | 8;
+        vm.write_c_string(chapter, "chapter").unwrap();
+        exec(&mut vm, &[0x12, 0x60]).unwrap();
+        exec(&mut vm, &[0x12, 0x10]).unwrap();
+        assert_eq!(vm.read_c_string(chapter).unwrap(), "chapter");
     }
 
     #[test]

@@ -3604,7 +3604,7 @@ impl RuntimeTraceApi {
                 // sub_47C470: bitmap handles < 0x4000, transition and value
                 // <= 256, priority < 0x10000; sub_462390 then fails on a
                 // missing sprite (255), a missing bitmap (1) and bitmaps of
-                // different sizes (2) -- all script errors.
+                // different sizes (2) in the legacy ABI.
                 if args.len() != 9 {
                     return Some(Err(ethornell_vm::VmError::Runtime(
                         "Graph90:58 expected nine arguments".into(),
@@ -3635,6 +3635,12 @@ impl RuntimeTraceApi {
                     ));
                 }
                 if sizes[0] != sizes[1] {
+                    // BGI 1.678.0 (493150) and 1.680.0 (496100) map the
+                    // size mismatch to status 9. Their BP handlers ignore
+                    // that status and leave the transition unconfigured.
+                    if self.bp_profile == ethornell_vm::NativeAbiProfile::Modern {
+                        return Some(Ok(ethornell_vm::Value::None));
+                    }
                     return fail(format!(
                         "ビットマップ [ {} , {} ] のサイズが一致しません",
                         args[3], args[4]
