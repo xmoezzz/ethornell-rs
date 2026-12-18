@@ -134,6 +134,8 @@ impl RuntimeTraceApi {
         self.user_controls
             .retain(|_, control| control.owner_id == crate::text::MESSAGE_CONTROL_OWNER_ID);
         self.clear_transient_screen_text_nodes();
+        // Clear the outgoing title layers here. A resident title program can
+        // build them again on return, with visibility controlled by its native objects.
         self.clear_title_graph_layers();
         self.trace_graph(format!(
             "title ui departed after control #{} loaded {file}",

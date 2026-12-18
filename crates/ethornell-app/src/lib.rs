@@ -9958,9 +9958,6 @@ impl RuntimeTraceApi {
             return false;
         }
         let key = layer.key.as_str();
-        if self.title_ui_departed && is_title_layer(key) {
-            return false;
-        }
         // Only the portable fallback controls are governed by the synthetic
         // message-control state machine.  Native DCIPIcon child Sprites can use
         // the same SGMsgWnd000xxx resources, and key-name matching must never
@@ -11934,6 +11931,42 @@ mod input_tests {
             }),
             "loading SGTitle resources alone must not present the legacy fully-opaque title composite"
         );
+    }
+
+    #[test]
+    fn title_sprite_rebuilt_after_departure_follows_native_visibility() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let key = "sysgrp.arc:SGTitle000100";
+        let bitmap = 2052;
+        api.store_graph_image(
+            key.to_string(),
+            DecodedImage {
+                width: 1,
+                height: 1,
+                rgba: vec![255; 4],
+            },
+        );
+        api.graph_resources
+            .insert(bitmap, RuntimeGraphResource::whole(key.to_string()));
+        let Value::Int(sprite) = call_graph(&mut api, 0x90, 0x50, &mut Vec::new()).unwrap() else {
+            panic!("sprite creation did not return a handle");
+        };
+        let configure = [sprite, 0, 0, bitmap, 1, 0, 100].map(Value::Int);
+        let visible =
+            |api: &super::RuntimeTraceApi| api.graph_draw_items().iter().any(|item| item.key == key);
+        call_graph(&mut api, 0x90, 0x56, &mut configure.to_vec()).unwrap();
+        call_graph(&mut api, 0x90, 0x54, &mut vec![Value::Int(sprite), Value::Int(1)]).unwrap();
+        assert!(visible(&api));
+
+        api.depart_title_ui_for_scenario("scrmain._bp");
+        assert!(!visible(&api));
+        call_graph(&mut api, 0x90, 0x56, &mut configure.to_vec()).unwrap();
+        assert!(visible(&api));
+
+        call_graph(&mut api, 0x90, 0x54, &mut vec![Value::Int(sprite), Value::Int(0)]).unwrap();
+        assert!(!visible(&api));
     }
 
     #[test]
