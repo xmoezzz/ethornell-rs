@@ -1221,6 +1221,9 @@ mod tests {
         ethornell_core::init_tracing();
         let resource =
             PathBuf::from(std::env::var_os("ETHORNELL_RESTRICTED_REPRO_GAME").expect("game copy"));
+        let expected_notice = std::env::var("ETHORNELL_RESTRICTED_REPRO_ACK_MESSAGE")
+            .ok()
+            .filter(|message| !message.is_empty());
         // An explicitly supplied private user root permits cross-session
         // save/load repros. The default remains a disposable fresh root.
         let retained_user = std::env::var_os("ETHORNELL_RESTRICTED_REPRO_USER_ROOT").map(PathBuf::from);
@@ -1246,6 +1249,7 @@ mod tests {
             })?;
             host.scope(|host| -> Result<()> {
                 let mut input = HeadlessInputScript::from_env();
+                let mut notice_acknowledged = false;
                 let frames = parse_usize_env("ETHORNELL_RESTRICTED_REPRO_FRAMES")
                     .unwrap_or(2000)
                     .min(10000);
@@ -1280,22 +1284,37 @@ mod tests {
                             "restricted startup frame={frame}: {report:?}",
                         )));
                     }
-                    if let Some(event) = host
-                        .runtime
-                        .api
-                        .host
-                        .events
-                        .iter()
-                        .find(|event| event.kind == 2)
-                    {
+                    if host.runtime.api.quit_requested || host.runtime.normal_root_completion() {
                         return Err(EthornellError::Other(format!(
-                            "restricted startup prompt frame={frame}: {}",
-                            event.text,
+                            "restricted startup exited at frame={frame}: {}",
+                            host.diagnostics(),
                         )));
+                    }
+                    while let Some(event) = host.poll_event() {
+                        if event.kind != 2 {
+                            continue;
+                        }
+                        if !notice_acknowledged
+                            && event.code == 0
+                            && expected_notice.as_ref().is_some_and(|text| event.text.contains(text))
+                        {
+                            host.complete_request(event.request_id, 0)?;
+                            notice_acknowledged = true;
+                        } else {
+                            return Err(EthornellError::Other(format!(
+                                "restricted startup prompt frame={frame}: {}",
+                                event.text,
+                            )));
+                        }
                     }
                     if frame % 300 == 0 {
                         eprintln!("restricted startup frame={frame}: {}", host.diagnostics());
                     }
+                }
+                if expected_notice.is_some() && !notice_acknowledged {
+                    return Err(EthornellError::Other(
+                        "restricted startup did not show the expected notice".into(),
+                    ));
                 }
                 if let Some(path) = std::env::var_os("ETHORNELL_RESTRICTED_REPRO_SNAPSHOT") {
                     snapshot::write_runtime_snapshot(&host.runtime.api, Path::new(&path))?;
