@@ -127,6 +127,19 @@ impl NativeVersion {
         }
         Ok(fused)
     }
+
+    fn identifies_wrapped_legacy_dispatch(self, table: &[u64]) -> bool {
+        // The audited 32-bit 1.663.3 runtime uses the legacy frame tag
+        // with BP76 present. Its wrapper leaves the dispatch table intact
+        // even when the opcode bodies cannot be read on disk.
+        self.engine == Some([1, 663, 3, 0])
+            && self.compatibility == Some([1, 72])
+            && table[0x76] != 0
+            && table[0x77] != 0
+            && [0xd4, 0xe2, 0xf4, 0xfa, 0xfb]
+                .into_iter()
+                .all(|opcode| table[opcode] == 0)
+    }
 }
 
 struct Executable<'a> {
@@ -444,9 +457,9 @@ fn inspect_image(bytes: &[u8]) -> Result<InspectOutcome> {
 }
 
 fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<InspectOutcome> {
-    let (base, width) = match pe.optional_header() {
-        pelite::Wrap::T32(h) => (u64::from(h.ImageBase), 4),
-        pelite::Wrap::T64(h) => (h.ImageBase, 8),
+    let (base, width, entrypoint) = match pe.optional_header() {
+        pelite::Wrap::T32(h) => (u64::from(h.ImageBase), 4, h.AddressOfEntryPoint),
+        pelite::Wrap::T64(h) => (h.ImageBase, 8, h.AddressOfEntryPoint),
     };
     let exe = Executable { pe, base, width };
     let tables = exe.tables(
@@ -480,7 +493,18 @@ fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Insp
             || code.windows(4).any(|s| s == [0x0f, 0xba, 0xe8, 29]);
         (old != modern).then_some((modern, table[0x76] != 0))
     });
-    let Some((modern_tags, mut has_bp76)) = layouts.next() else {
+    let pointer_layout = layouts.next().or_else(|| {
+        let [table] = tables.as_slice() else { return None };
+        let wrapped_x86 = width == 4
+            && pe.section_headers().iter().any(|section| {
+                section.Name == *b".bind\0\0\0"
+                    && entrypoint.checked_sub(section.VirtualAddress)
+                        .is_some_and(|offset| offset < section.SizeOfRawData)
+            });
+        (wrapped_x86 && version.identifies_wrapped_legacy_dispatch(table))
+            .then_some((false, true))
+    });
+    let Some((modern_tags, mut has_bp76)) = pointer_layout else {
         return Ok(InspectOutcome::MissingDispatchLayout {
             version,
             error: unsupported("unrecognized BP pointer layout"),
@@ -785,6 +809,22 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_legacy_dispatch_needs_version_and_table_evidence() {
+        let version = NativeVersion::read(
+            None,
+            Some("Version : 1.663.3 - Compatibility : 1.72"),
+        ).unwrap();
+        let mut table = [0; 256];
+        table[0x76] = 1;
+        assert!(!version.identifies_wrapped_legacy_dispatch(&table));
+        table[0x77] = 1;
+        assert!(version.identifies_wrapped_legacy_dispatch(&table));
+        assert!(!NativeVersion::default().identifies_wrapped_legacy_dispatch(&table));
+        table[0xe2] = 1;
+        assert!(!version.identifies_wrapped_legacy_dispatch(&table));
+    }
+
+    #[test]
     fn packed_or_launcher_companion_defers_to_unpacked_runtime_only_when_present() {
         let v169 = NativeVersion {
             engine: Some([1, 69, 0, 0]),
@@ -988,6 +1028,7 @@ mod tests {
         match caps.version.engine {
             Some([1,685,3,0] | [1,686,4,0] | [1,687,0,0]) => assert!(caps.fused_bp),
             Some([1,653,3,0] | [1,69,0,0]) => assert!(!caps.fused_bp),
+            Some([1,663,3,0]) => assert!(caps.legacy_dispatch_with_bp76 && !caps.fused_bp),
             _ => (),
         }
     }

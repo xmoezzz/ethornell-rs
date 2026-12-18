@@ -27,6 +27,9 @@ A legacy pointer layout can coexist with newer native call contracts. Use an
 extended legacy dispatch table to rule out fused BP, then use the scripts to
 select the call contracts. This preserves the executable's pointer layout
 when the scripts need the newer calls.
+For an audited wrapped build, the executable's version and a matching
+readable dispatch table can establish the layout when the handler code
+is unavailable.
 
 Select an API set when exactly one candidate matches. Cache a new result
 after the VM reaches a successful startup milestone. When analysis is
