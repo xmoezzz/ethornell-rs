@@ -1225,11 +1225,7 @@ impl RuntimeTraceApi {
         let node = Self::message_text_node_id(Some(window));
         self.text_nodes.remove(&node);
         if self.text_runtime.target_node == Some(node) {
-            self.text_runtime = Default::default();
-            self.text_runtime
-                .set_glyph_delay_ms(self.graph_defaults.text_animation.glyph_delay_ms);
-            self.native_message_active = false;
-            self.message_caret = None;
+            self.reset_native_message_text();
         }
     }
 
