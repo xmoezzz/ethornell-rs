@@ -2448,6 +2448,7 @@ fn placeholder_loaded_program(
 pub struct Vm {
     parallel_worker_index:Option<i32>,
     native_abi_profile: NativeAbiProfile,
+    archive_enumeration_success_status: Option<i32>,
     modern_pointer_tags: bool,
     trace_id: u64,
     pending_host_request: Option<host_request::PendingHostRequest>,
@@ -7081,6 +7082,13 @@ impl Vm {
     pub fn set_modern_pointer_tags(&mut self, enabled: bool) {
         self.modern_pointer_tags = enabled;
     }
+
+    /// Set the executable's known Sys81:39 success status before startup.
+    /// None uses the selected ABI's existing return convention.
+    pub fn set_archive_enumeration_success_status(&mut self, status: Option<i32>) {
+        self.archive_enumeration_success_status = status;
+    }
+
     fn bp_frame_tag(&self) -> u32 { if self.modern_pointer_tags { 0x2000_0000 } else { FRAME_SEGMENT } }
     fn bp_code_tag(&self) -> u32 { if self.modern_pointer_tags { 0x1000_0000 } else { CODE_SEGMENT } }
 
@@ -10194,15 +10202,16 @@ impl Vm {
                         self.clear_shadow_values(destination, packed.len());
                     }
                     self.write_int(required_destination, 2, output)?;
-                    // Triple Pairing x64: 1400EBDF0 -> 1400BA1C0 returns
-                    // status 0 on both successful passes, not size_out.
-                    // anmdef._bp tests this before loading the definitions.
-                    // Preserve the older 1.610/1.622 return-register ABI.
-                    Value::Int(if self.native_abi_profile == NativeAbiProfile::ModernFused {
-                        0
-                    } else {
-                        required_destination as i32
-                    })
+                    // An executable can supply a fixed success status for
+                    // both passes. Triple Pairing x64 uses zero by default.
+                    let status = self.archive_enumeration_success_status.unwrap_or_else(|| {
+                        if self.native_abi_profile == NativeAbiProfile::ModernFused {
+                            0
+                        } else {
+                            required_destination as i32
+                        }
+                    });
+                    Value::Int(status)
                 } else {
                     // Native failure returns before touching either output.
                     Value::Int(1)
@@ -14971,17 +14980,25 @@ mod tests {
             assert_eq!(vm.stack.pop(), Some(Value::Int(0x100)));
             assert_eq!(vm.read_int(0x100, 2).unwrap(), 0);
         }
-        vm.set_native_abi_profile(super::NativeAbiProfile::ModernFused);
-        for destination in [0, 0x200] {
-            vm.stack = vec![Value::Int(77), Value::Ptr(destination), Value::Ptr(0x100), Value::Str("animation.arc".into())];
-            vm.dispatch(&op, &mut api).unwrap();
-            assert_eq!(vm.stack, [Value::Int(77), Value::Int(0)]);
-            assert_eq!(vm.read_int(0x100, 2).unwrap(), if destination == 0 { packed.len() as u32 } else { 2 });
-            assert_eq!(&vm.memory[0x200..0x200 + packed.len()], packed);
-            vm.stack = vec![Value::Ptr(destination), Value::Ptr(0x100), Value::Str("absent.arc".into())];
-            vm.dispatch(&op, &mut api).unwrap();
-            assert_eq!(vm.stack, [Value::Int(1)]);
-            assert_eq!(vm.read_int(0x100, 2).unwrap(), if destination == 0 { packed.len() as u32 } else { 2 });
+        for (profile, status, expected) in [
+            (NativeAbiProfile::Modern, None, 0x100),
+            (NativeAbiProfile::Modern, Some(0), 0),
+            (NativeAbiProfile::Modern, Some(1), 1),
+            (NativeAbiProfile::ModernFused, None, 0),
+        ] {
+            vm.set_native_abi_profile(profile);
+            vm.set_archive_enumeration_success_status(status);
+            for destination in [0, 0x200] {
+                vm.stack = vec![Value::Int(77), Value::Ptr(destination), Value::Ptr(0x100), Value::Str("animation.arc".into())];
+                vm.dispatch(&op, &mut api).unwrap();
+                assert_eq!(vm.stack, [Value::Int(77), Value::Int(expected)]);
+                assert_eq!(vm.read_int(0x100, 2).unwrap(), if destination == 0 { packed.len() as u32 } else { 2 });
+                assert_eq!(&vm.memory[0x200..0x200 + packed.len()], packed);
+                vm.stack = vec![Value::Ptr(destination), Value::Ptr(0x100), Value::Str("absent.arc".into())];
+                vm.dispatch(&op, &mut api).unwrap();
+                assert_eq!(vm.stack, [Value::Int(1)]);
+                assert_eq!(vm.read_int(0x100, 2).unwrap(), if destination == 0 { packed.len() as u32 } else { 2 });
+            }
         }
     }
 

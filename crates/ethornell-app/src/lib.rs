@@ -250,6 +250,7 @@ fn configured_game_id(manager: &ResourceManager) -> (String, &'static str) {
 #[derive(Clone, Copy)]
 struct NativeRuntimeProfile {
     known_getchar_layout: Option<GetcharLayout>,
+    archive_enumeration_success_status: Option<i32>,
     abi: ethornell_vm::NativeAbiProfile,
     se_channels: usize,
     modern_gradient_blur: bool,
@@ -263,6 +264,7 @@ impl Default for NativeRuntimeProfile {
     fn default() -> Self {
         Self {
             known_getchar_layout: None,
+            archive_enumeration_success_status: None,
             abi: ethornell_vm::NativeAbiProfile::Tayutama,
             se_channels: 64,
             modern_gradient_blur: false,
@@ -361,6 +363,8 @@ fn resolve_native_profile(
         },
     };
     if let Some((mut selected, pending)) = fallback {
+        selected.archive_enumeration_success_status =
+            resolution.profile.archive_enumeration_success_status;
         selected.known_getchar_layout = resolution.profile.known_getchar_layout;
         selected.display_modes = resolution.profile.display_modes;
         resolution.profile = selected;
@@ -438,11 +442,12 @@ fn resource_native_profile(manager: &ResourceManager, bootstrap: &[u8]) -> Optio
                 ..NativeRuntimeProfile::default()
             },
         )),
-        // lovepical: original pointer resolver uses code/data tags 1/2 <<28;
-        // native startup still allocates 8 MiB code / 4 MiB data, 128 SE slots.
+        // Lovepical 1.680 uses code/data tags 1/2 <<28, allocates 8 MiB
+        // code / 4 MiB data and 128 SE slots, and returns zero on Sys81:39 success.
         (14320, 0xce17f41f47bd9ebd) => Some((
             13200, 0xe03d3384de352602,
             NativeRuntimeProfile {
+                archive_enumeration_success_status: Some(0),
                 se_channels: 128,
                 abi: ethornell_vm::NativeAbiProfile::Modern,
                 modern_gradient_blur: true,
@@ -10648,6 +10653,7 @@ impl RuntimeEngine {
         );
         vm.set_native_abi_profile(profile.abi);
         vm.set_modern_pointer_tags(profile.modern_pointer_tags);
+        vm.set_archive_enumeration_success_status(profile.archive_enumeration_success_status);
         encoding.configure_vm(&mut vm);
         vm.start(&program);
         Ok(Self {
