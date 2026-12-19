@@ -925,13 +925,23 @@ pub fn parse_bp_program_with_layout(
     profile: native_abi::NativeAbiProfile,
     getchar_layout: native_abi::GetcharLayout,
 ) -> BpProgram {
-    let range = detect_code_range(buf);
-    let module_size = declared_module_size(buf);
+    let (image, module_size) = declared_bp_image(buf).unwrap_or((
+        CodeRange {
+            start: 0,
+            end: buf.len(),
+        },
+        0,
+    ));
+    let code_end = if module_size != 0 {
+        detect_bp_code_end(buf, image.start, image.end)
+    } else {
+        image.end
+    };
+    let range = image.start..code_end;
     // The disassembly boundary excludes the literal pool after the last ret.
     // CThread copies the full declared image, including that pool: raw guest
     // pointers (e.g. yesnownd's native confirmation text) still address it.
-    let image_end = declared_code_range(buf).map_or(range.end, |image| image.end);
-    let code = Arc::new(buf[range.start..image_end].to_vec());
+    let code = Arc::new(buf[image.start..image.end].to_vec());
     let mut cursor = Cursor::new(&code[..range.end - range.start]);
     let mut instructions = Vec::new();
     let mut labels = HashMap::new();
@@ -1232,37 +1242,28 @@ pub fn parse_bp_program_with_layout(
     }
 }
 
-/// Header `instr_size` of a BP image (`a2[1]` in sub_465AB0); zero for images
-/// without a consistent header.
-fn declared_module_size(buf: &[u8]) -> u32 {
-    declared_code_range(buf)
-        .map(|range| (range.end - range.start) as u32)
-        .unwrap_or(0)
-}
-
-fn declared_code_range(buf: &[u8]) -> Option<CodeRange> {
+/// The available image bytes and the size advertised to the native loader.
+fn declared_bp_image(buf: &[u8]) -> Option<(CodeRange, u32)> {
     let header = buf.get(..8)?;
     let start = u32::from_le_bytes(header[..4].try_into().ok()?) as usize;
-    let size = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
-    let end = start.checked_add(size)?;
-    // Lovepical sub_498490 copies a2[1] bytes from a2 + a2[0], then
-    // advances the module chain by a2[1]. Bytes after that declared image
-    // are not BP instructions. Requiring exact file length instead made
-    // such images fall back to executing their header at offset zero.
-    (start >= 8 && end <= buf.len()).then_some(CodeRange { start, end })
-}
-
-fn detect_code_range(buf: &[u8]) -> CodeRange {
-    if let Some(range) = declared_code_range(buf) {
-        return CodeRange {
-            start: range.start,
-            end: detect_bp_code_end(buf, range.start, range.end),
-        };
+    let size = u32::from_le_bytes(header[4..8].try_into().ok()?);
+    let end = start.checked_add(size as usize)?;
+    if start < 8 || start > buf.len() {
+        return None;
     }
-    CodeRange {
-        start: 0,
-        end: buf.len(),
+    // Some localized BP images retain the original module size after their
+    // string pool shrinks. The standard 16-byte header still identifies the
+    // entry point. Keep the declared module span and parse the available bytes.
+    if end > buf.len() && (start != 16 || buf[8..16] != [0; 8]) {
+        return None;
     }
+    Some((
+        CodeRange {
+            start,
+            end: end.min(buf.len()),
+        },
+        size,
+    ))
 }
 
 fn detect_bp_code_end(buf: &[u8], start: usize, nominal_end: usize) -> usize {
@@ -1593,10 +1594,25 @@ mod tests {
         assert_eq!(&*program.code, &[0x17, 0, 0, 0, 0]);
 
         bytes[4..8].copy_from_slice(&100_u32.to_le_bytes());
-        assert!(declared_code_range(&bytes).is_none());
+        bytes[8] = 1;
+        assert!(declared_bp_image(&bytes).is_none());
         bytes[..4].copy_from_slice(&u32::MAX.to_le_bytes());
         bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(declared_code_range(&bytes).is_none());
+        assert!(declared_bp_image(&bytes).is_none());
+    }
+
+    #[test]
+    fn bp_shortened_string_pool_keeps_the_declared_module_span() {
+        let mut bytes = vec![0; 16];
+        bytes[..4].copy_from_slice(&16_u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&64_u32.to_le_bytes());
+        bytes.extend(b"\x17text\0");
+
+        let program = parse_bp_program(None, &bytes);
+        assert_eq!(program.module_size, 64);
+        assert_eq!(program.instructions.len(), 1);
+        assert_eq!(program.instructions[0].offset, 16);
+        assert_eq!(&*program.code, b"\x17text\0");
     }
 
     #[test]
