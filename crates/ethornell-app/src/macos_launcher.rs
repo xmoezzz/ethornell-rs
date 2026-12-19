@@ -1,12 +1,34 @@
+use ethornell_core::Result;
 use objc2::{MainThreadMarker, rc::autoreleasepool};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSButton, NSControlStateValueOff,
-    NSControlStateValueOn, NSModalResponseOK, NSOpenPanel, NSView,
+    NSButton, NSControlStateValueOff, NSControlStateValueOn, NSModalResponseOK, NSOpenPanel, NSView,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSUserDefaults, ns_string};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-pub(super) fn saved_hidpi_text() -> Option<bool> {
+use crate::launcher_settings::LauncherSettings;
+
+pub(super) fn default_hidpi_text() -> Result<bool> {
+    if let Some(saved) = saved_hidpi_text() {
+        return Ok(saved);
+    }
+    let exe = std::env::current_exe()?;
+    if let Some(macos) = exe.parent()
+        && macos.ends_with("MacOS")
+        && let Some(contents) = macos.parent()
+        && contents.ends_with("Contents")
+        && contents
+            .parent()
+            .and_then(Path::extension)
+            .is_some_and(|ext| ext == "app")
+    {
+        let settings = LauncherSettings::read(&contents.join("Resources/launcher.toml"))?;
+        return Ok(settings.hidpi_text);
+    }
+    Ok(false)
+}
+
+fn saved_hidpi_text() -> Option<bool> {
     autoreleasepool(|_| {
         let preferences = NSUserDefaults::standardUserDefaults();
         let key = ns_string!("HiDPIText");
@@ -15,17 +37,15 @@ pub(super) fn saved_hidpi_text() -> Option<bool> {
     })
 }
 
+/// Asks for the game folder and its HiDPI text option. This runs from the
+/// winit event loop's startup callback, so the application object and its
+/// activation are already owned by winit.
 pub(super) fn choose_game_folder(hidpi_text: bool, editable: bool) -> Option<(PathBuf, bool)> {
     if cfg!(test) || std::env::var_os("ETHORNELL_NO_HOST_DIALOGS").is_some() {
         return None;
     }
     let main_thread = MainThreadMarker::new()?;
     autoreleasepool(|_| {
-        let app = NSApplication::sharedApplication(main_thread);
-        app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-        #[allow(deprecated)]
-        app.activateIgnoringOtherApps(true);
-
         let panel = NSOpenPanel::openPanel(main_thread);
         panel.setTitle(Some(ns_string!("Ethornell")));
         panel.setMessage(Some(ns_string!(
