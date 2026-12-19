@@ -245,6 +245,7 @@ impl RuntimeTraceApi {
                 opacity: 1.0,
                 z: native.priority as i32,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: native
                     .primary_offset_x
                     .wrapping_add(native.secondary_offset_x) as f32,

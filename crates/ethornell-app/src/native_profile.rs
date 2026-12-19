@@ -106,6 +106,17 @@ impl NativeVersion {
         }
     }
 
+    fn extended_icon_item_draw_disable(self) -> Option<bool> {
+        match self.engine {
+            // Lovepical 1.680 constructs each DCIPIconEx item child with
+            // draw-enabled = !(item+0xC0 & 0x40) (4A18AC -> 4A198B ->
+            // 47C400 -> 46C760). The 1.622 reference does not consume bit 6,
+            // so only the audited build enables this interpretation.
+            Some([1, 680, 0, 0]) => Some(true),
+            _ => None,
+        }
+    }
+
     fn fused(self, width: usize, complete: bool, compact: bool) -> Result<bool> {
         // 1.685.3 and NSM 1.686.4 omit D4..DF, unlike Triple Pairing 1.687.
         // All three have the x64 E2/E8..EA/F0..F2/F4/F5/F7..FB fused family
@@ -766,6 +777,7 @@ pub(super) fn apply(
     }
     if version.engine.is_some() {
         profile.archive_enumeration_success_status = version.archive_enumeration_success_status();
+        profile.extended_icon_item_draw_disable = version.extended_icon_item_draw_disable();
     }
     let caps = match detected {
         ExecutableCapabilities::Confirmed(caps) => caps,
@@ -995,6 +1007,27 @@ mod tests {
         }
         assert_eq!(
             NativeVersion::default().archive_enumeration_success_status(),
+            None
+        );
+    }
+
+    #[test]
+    fn extended_icon_draw_disable_is_scoped_to_audited_engine_build() {
+        for (engine, expected) in [
+            ([1, 622, 0, 0], None),
+            ([1, 680, 0, 0], Some(true)),
+            ([1, 680, 1, 0], None),
+            ([1, 685, 3, 0], None),
+            ([1, 687, 0, 0], None),
+        ] {
+            let version = NativeVersion {
+                engine: Some(engine),
+                compatibility: Some([1, 72]),
+            };
+            assert_eq!(version.extended_icon_item_draw_disable(), expected);
+        }
+        assert_eq!(
+            NativeVersion::default().extended_icon_item_draw_disable(),
             None
         );
     }

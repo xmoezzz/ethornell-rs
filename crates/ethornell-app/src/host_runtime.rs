@@ -1076,6 +1076,7 @@ impl RuntimeEngine {
                 api.getchar_layout = profile.getchar_layout();
                 if let Some(sizes)=profile.display_modes {api.display_mode_sizes=sizes.map(Some);api.display_mode_limit=16;}
                 api.modern_gradient_blur = profile.modern_gradient_blur;
+                api.extended_icon_item_draw_disable = profile.extended_icon_item_draw_disable;
                 api
             },
             options: ethornell_vm::VmRunOptions {

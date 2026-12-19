@@ -673,7 +673,10 @@ fn capture_draw_item(
         if let Some(clip) = item.clip.as_mut() { clip.x -= origin_x; clip.y -= origin_y; }
         return Some(item);
     }
-    if !layer.enabled || !api.object_enabled_for_layer(layer.owner_object) {
+    if !layer.draw_enabled
+        || !layer.enabled
+        || !api.object_enabled_for_layer(layer.owner_object)
+    {
         return None;
     }
     let object_opacity =
