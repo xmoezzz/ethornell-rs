@@ -251,6 +251,7 @@ fn configured_game_id(manager: &ResourceManager) -> (String, &'static str) {
 struct NativeRuntimeProfile {
     known_getchar_layout: Option<GetcharLayout>,
     archive_enumeration_success_status: Option<i32>,
+    extended_icon_item_draw_disable: Option<bool>,
     abi: ethornell_vm::NativeAbiProfile,
     se_channels: usize,
     modern_gradient_blur: bool,
@@ -265,6 +266,7 @@ impl Default for NativeRuntimeProfile {
         Self {
             known_getchar_layout: None,
             archive_enumeration_success_status: None,
+            extended_icon_item_draw_disable: None,
             abi: ethornell_vm::NativeAbiProfile::Tayutama,
             se_channels: 64,
             modern_gradient_blur: false,
@@ -380,6 +382,8 @@ fn resolve_native_profile(
     if let Some((mut selected, pending)) = fallback {
         selected.archive_enumeration_success_status =
             resolution.profile.archive_enumeration_success_status;
+        selected.extended_icon_item_draw_disable =
+            resolution.profile.extended_icon_item_draw_disable;
         selected.known_getchar_layout = resolution.profile.known_getchar_layout;
         selected.display_modes = resolution.profile.display_modes;
         if let Some(legacy) = legacy {
@@ -461,11 +465,13 @@ fn resource_native_profile(manager: &ResourceManager, bootstrap: &[u8]) -> Optio
             },
         )),
         // Lovepical 1.680 uses code/data tags 1/2 <<28, allocates 8 MiB
-        // code / 4 MiB data and 128 SE slots, and returns zero on Sys81:39 success.
+        // code / 4 MiB data and 128 SE slots, returns zero on Sys81:39 success,
+        // and disables DCIPIconEx child drawing for item+0xC0 bit 0x40.
         (14320, 0xce17f41f47bd9ebd) => Some((
             13200, 0xe03d3384de352602,
             NativeRuntimeProfile {
                 archive_enumeration_success_status: Some(0),
+                extended_icon_item_draw_disable: Some(true),
                 se_channels: 128,
                 abi: ethornell_vm::NativeAbiProfile::Modern,
                 modern_gradient_blur: true,
@@ -1616,6 +1622,9 @@ struct RuntimeTraceApi {
     frame_yield_requested: bool,
     native_dialog_presentation: bool,
     modern_gradient_blur: bool,
+    /// Verified DCIPIconEx item+0xC0 bit 0x40 disables child-Sprite drawing.
+    /// None uses the default (draw enabled); compact DCIPIcon never consults it.
+    extended_icon_item_draw_disable: Option<bool>,
     native_additive_coverage: bool,
     pending_transition_destination: Option<i32>,
     portable_window_identity: u64,
@@ -2043,6 +2052,7 @@ impl RuntimeTraceApi {
             frame_yield_requested: false,
             native_dialog_presentation: false,
             modern_gradient_blur: false,
+            extended_icon_item_draw_disable: None,
             native_additive_coverage: false,
             pending_transition_destination: None,
             portable_window_identity: 0,
@@ -3826,6 +3836,7 @@ impl RuntimeTraceApi {
                 opacity: initial_opacity,
                 z: placement.z,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -7150,6 +7161,7 @@ impl RuntimeTraceApi {
                     .get(&target)
                     .copied()
                     .unwrap_or(true),
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -7712,7 +7724,7 @@ impl RuntimeTraceApi {
     fn scenario_overlay_active(&self) -> bool {
         self.graph_layers
             .get(&SCENARIO_OVERLAY_LAYER_ID)
-            .is_some_and(|layer| layer.enabled && layer.opacity > 0.001)
+            .is_some_and(|layer| layer.enabled && layer.draw_enabled && layer.opacity > 0.001)
     }
 
     fn clear_scenario_sprites(&mut self) {
@@ -8333,6 +8345,17 @@ impl RuntimeTraceApi {
                 .unwrap_or_default(),
             SurfaceControlOwner::Surface(_) => BTreeMap::new(),
         };
+        let interpret_extended_icon_flag = self
+            .extended_icon_item_draw_disable
+            .unwrap_or(false)
+            && matches!(
+                owner,
+                SurfaceControlOwner::InputObject(object)
+                    if self
+                        .graph_input_objects
+                        .get(&object)
+                        .is_some_and(|input| input.extended)
+            );
         let controls = descriptor
             .regions
             .iter()
@@ -8387,6 +8410,9 @@ impl RuntimeTraceApi {
                     height,
                     src_x: source.x,
                     src_y: source.y,
+                    // Verified DCIPIconEx item flag 0x40 clears the child
+                    // Sprite's draw gate (see NativeVersion's 1.680 evidence).
+                    // The hit Virtual and alpha/opacity stay independent.
                     opacity: 1.0,
                     z,
                     enabled: item_states
@@ -8394,6 +8420,7 @@ impl RuntimeTraceApi {
                         .copied()
                         .unwrap_or(1)
                         != 0,
+                    draw_enabled: !(interpret_extended_icon_flag && region.flags & 0x40 != 0),
                     transform_x: 0.0,
                     transform_y: 0.0,
                     transform_z: 0,
@@ -8951,6 +8978,7 @@ impl RuntimeTraceApi {
                 // to CDspObj enabled/draw-enabled state, not the compatibility
                 // graph-node table used by generic transition nodes.
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -9096,6 +9124,7 @@ impl RuntimeTraceApi {
                 opacity: 1.0,
                 z,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -9903,7 +9932,10 @@ impl RuntimeTraceApi {
     }
 
     fn should_draw_graph_layer(&self, layer_id: i32, layer: &RuntimeGraphLayer) -> bool {
-        if !layer.enabled || !self.object_enabled_for_layer(layer.owner_object) {
+        if !layer.draw_enabled
+            || !layer.enabled
+            || !self.object_enabled_for_layer(layer.owner_object)
+        {
             return false;
         }
         if let Some(object) = layer.owner_object {
@@ -10061,7 +10093,7 @@ impl RuntimeTraceApi {
         let native_title_layers = self
             .graph_layers
             .values()
-            .filter(|layer| layer.enabled && layer.opacity > 0.001)
+            .filter(|layer| layer.enabled && layer.draw_enabled && layer.opacity > 0.001)
             .map(|layer| layer.key.as_str())
             .collect::<BTreeSet<_>>();
         let title_surface_z = self
@@ -10680,6 +10712,7 @@ impl RuntimeEngine {
                 api.bp_profile=profile.abi;
                 api.getchar_layout = profile.getchar_layout();
                 api.modern_gradient_blur = profile.modern_gradient_blur;
+                api.extended_icon_item_draw_disable = profile.extended_icon_item_draw_disable;
                 if let Some(sizes)=profile.display_modes {api.display_mode_sizes=sizes.map(Some);api.display_mode_limit=16;}
                 api.native_dialog_presentation = native_dialog_presentation;
                 api
@@ -12671,6 +12704,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 0,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -12991,6 +13025,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 0,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -16081,6 +16116,7 @@ mod input_tests {
                     opacity: 1.0,
                     z,
                     enabled: true,
+                    draw_enabled: true,
                     transform_x: 0.0,
                     transform_y: 0.0,
                     transform_z: 0,
@@ -16125,6 +16161,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 0,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -16258,6 +16295,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 0,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -16343,6 +16381,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 0,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -16396,6 +16435,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 0,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -16445,6 +16485,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 0,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -16590,6 +16631,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 2176,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -16645,6 +16687,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 2176,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -16695,6 +16738,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 2176,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -17057,6 +17101,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 0,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -17137,6 +17182,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 0,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -17518,6 +17564,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 1872,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -18983,6 +19030,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 10,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -20608,6 +20656,272 @@ mod input_tests {
         assert!(api.graph_layers[&rebuilt_layer].enabled);
     }
 
+    fn icon_flag_test_api() -> (super::RuntimeTraceApi, i32, i32) {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let visible_bitmap = 1919;
+        let hidden_bitmap = 1920;
+        for (bitmap, key) in [
+            (visible_bitmap, "test:icon-normal"),
+            (hidden_bitmap, "test:icon-hit-map"),
+        ] {
+            api.store_graph_image(
+                key.to_string(),
+                DecodedImage {
+                    width: 40,
+                    height: 20,
+                    rgba: vec![255; 40 * 20 * 4],
+                },
+            );
+            api.graph_resources
+                .insert(bitmap, RuntimeGraphResource::whole(key.to_string()));
+        }
+        (api, visible_bitmap, hidden_bitmap)
+    }
+
+    fn test_icon_region(
+        index: i32,
+        x: i32,
+        normal_resource: i32,
+        flags: i32,
+    ) -> GraphInputRegion {
+        GraphInputRegion {
+            group: 0,
+            index,
+            ordinal: index,
+            enabled_depth: 1,
+            selected: false,
+            x,
+            y: 10,
+            width: 0,
+            height: 0,
+            normal_resource,
+            selected_resource: -1,
+            hover_resource: -1,
+            hover_selected_resource: -1,
+            mask_resource: -1,
+            current_selection_hit_excluded: false,
+            flags,
+        }
+    }
+
+    fn configure_test_icon_input(
+        api: &mut super::RuntimeTraceApi,
+        object: i32,
+        surface: i32,
+        extended: bool,
+        compact_uses_valid_region_origin: bool,
+        regions: Vec<GraphInputRegion>,
+    ) -> Vec<i32> {
+        api.graph_surfaces
+            .insert(surface, RuntimeSurface::display(surface, 400.0, 100.0));
+        api.graph_input_objects.insert(
+            object,
+            if extended {
+                super::graph_input::RuntimeGraphInputObject::new_extended(surface)
+            } else {
+                super::graph_input::RuntimeGraphInputObject::new(surface)
+            },
+        );
+        GraphApi::configure_graph_input_object(
+            api,
+            object,
+            GraphInputDescriptor {
+                groups: vec![Default::default()],
+                regions,
+                compact_uses_valid_region_origin,
+                ..GraphInputDescriptor::default()
+            },
+        );
+        let mut layers = api
+            .graph_layers
+            .iter()
+            .filter_map(|(id, layer)| {
+                api.surface_controls
+                    .contains_layer_for_owner(SurfaceControlOwner::InputObject(object), *id)
+                    .then_some((layer.hit_id, *id))
+            })
+            .collect::<Vec<_>>();
+        layers.sort_unstable();
+        layers.into_iter().map(|(_, id)| id).collect()
+    }
+
+    #[test]
+    fn extended_icon_item_flag_0x40_uses_independent_draw_gate() {
+        let (mut api, visible_bitmap, hidden_bitmap) = icon_flag_test_api();
+        api.extended_icon_item_draw_disable = Some(true);
+        let object = 95;
+        let layers = configure_test_icon_input(
+            &mut api,
+            object,
+            20_024,
+            true,
+            false,
+            vec![
+                test_icon_region(0, 10, visible_bitmap, 0),
+                test_icon_region(1, 100, hidden_bitmap, 0x40),
+            ],
+        );
+        let visible_layer = layers[0];
+        let hidden_layer = layers[1];
+        assert!(api.graph_layers[&visible_layer].enabled);
+        assert!(api.graph_layers[&visible_layer].draw_enabled);
+        assert_eq!(api.graph_layers[&visible_layer].opacity, 1.0);
+        assert!(api.should_draw_graph_layer(visible_layer, &api.graph_layers[&visible_layer]));
+        // The item record and its pointer Virtual survive; only the child
+        // Sprite's draw gate is disabled, like 46C760's recursive flag.
+        assert!(api.graph_layers[&hidden_layer].enabled);
+        assert!(!api.graph_layers[&hidden_layer].draw_enabled);
+        assert_eq!(api.graph_layers[&hidden_layer].opacity, 1.0);
+        assert!(!api.should_draw_graph_layer(hidden_layer, &api.graph_layers[&hidden_layer]));
+        assert!(
+            api.hit_test_graph_input_object(object, (120.0, 20.0))
+                .is_some()
+        );
+
+        let drawn = api.graph_output_draw_items();
+        assert!(
+            drawn
+                .iter()
+                .any(|draw| draw.key == "test:icon-normal")
+        );
+        assert!(
+            drawn
+                .iter()
+                .all(|draw| draw.key != "test:icon-hit-map"),
+            "the draw gate must keep the hit-map bitmap out of the framebuffer"
+        );
+
+        // Alpha is a separate property. Changing it must neither consume nor
+        // reveal the item whose native draw-enabled flag is clear.
+        api.apply_graph_layer_property(&[Value::Int(256), Value::Int(hidden_layer)]);
+        assert_eq!(api.graph_layers[&hidden_layer].opacity, 1.0);
+        assert!(
+            api.graph_output_draw_items()
+                .iter()
+                .all(|draw| draw.key != "test:icon-hit-map")
+        );
+
+        // CDspObj.enabled is another independent gate. Toggling item state
+        // must not rewrite the constructor's draw-disabled flag.
+        for state in [0, 1] {
+            assert_eq!(
+                GraphApi::set_graph_input_item_state(&mut api, object, 0, 1, state),
+                0
+            );
+            assert_eq!(api.graph_layers[&hidden_layer].enabled, state != 0);
+            assert!(!api.graph_layers[&hidden_layer].draw_enabled);
+            assert_eq!(api.graph_layers[&hidden_layer].opacity, 1.0);
+        }
+        assert!(
+            api.hit_test_graph_input_object(object, (120.0, 20.0))
+                .is_some()
+        );
+        assert!(
+            api.graph_output_draw_items()
+                .iter()
+                .all(|draw| draw.key != "test:icon-hit-map")
+        );
+    }
+
+    #[test]
+    fn hidden_extended_icon_does_not_draw_bitmap_text_after_hover() {
+        let (mut api, visible_bitmap, hidden_bitmap) = icon_flag_test_api();
+        api.extended_icon_item_draw_disable = Some(true);
+        for bitmap in [visible_bitmap, hidden_bitmap] {
+            api.bitmap_text_runs.insert(
+                bitmap,
+                vec![RuntimeTextNode {
+                    text: "Icon label".into(),
+                    enabled: true,
+                    owner_object: None,
+                    screen_attached: false,
+                    target_surface: None,
+                    x: 0.0,
+                    y: 0.0,
+                    size: 18.0,
+                    line_height: 24.0,
+                    formatted_layout: false,
+                    color: [1.0; 4],
+                    z: 0,
+                    ruby_spans: Vec::new(),
+                    style_spans: Vec::new(),
+                }],
+            );
+        }
+
+        let object = 95;
+        let mut hidden_region = test_icon_region(1, 100, hidden_bitmap, 0x40);
+        hidden_region.hover_resource = visible_bitmap;
+        let layers = configure_test_icon_input(
+            &mut api,
+            object,
+            20_024,
+            true,
+            false,
+            vec![test_icon_region(0, 10, visible_bitmap, 0), hidden_region],
+        );
+        let hidden_layer = layers[1];
+        assert!(api.should_draw_text_node(&api.text_nodes[&layers[0]]));
+        assert!(!api.text_nodes.contains_key(&hidden_layer));
+
+        api.graph_input_objects.get_mut(&object).unwrap().hovered = Some((0, 1));
+        api.refresh_graph_input_control_layers(object);
+        assert_eq!(api.graph_layers[&hidden_layer].key, "test:icon-normal");
+        assert!(!api.text_nodes.contains_key(&hidden_layer));
+        assert!(api.hit_test_graph_input_object(object, (120.0, 20.0)).is_some());
+    }
+
+    #[test]
+    fn extended_icon_item_flag_0x40_keeps_drawing_for_unaudited_engine() {
+        let (mut api, visible_bitmap, hidden_bitmap) = icon_flag_test_api();
+        assert_eq!(api.extended_icon_item_draw_disable, None);
+        let layers = configure_test_icon_input(
+            &mut api,
+            95,
+            20_024,
+            true,
+            false,
+            vec![
+                test_icon_region(0, 10, visible_bitmap, 0),
+                test_icon_region(1, 100, hidden_bitmap, 0x40),
+            ],
+        );
+        assert!(api.graph_layers[&layers[0]].draw_enabled);
+        assert!(api.graph_layers[&layers[1]].draw_enabled);
+        let drawn = api.graph_output_draw_items();
+        assert!(drawn.iter().any(|draw| draw.key == "test:icon-normal"));
+        assert!(
+            drawn.iter().any(|draw| draw.key == "test:icon-hit-map"),
+            "bit 0x40 must not hide an extended icon before its engine build is audited"
+        );
+    }
+
+    #[test]
+    fn compact_icon_key_descriptor_with_bit_0x40_keeps_drawing() {
+        let (mut api, _visible_bitmap, hit_map_bitmap) = icon_flag_test_api();
+        api.extended_icon_item_draw_disable = Some(true);
+        let layers = configure_test_icon_input(
+            &mut api,
+            96,
+            20_025,
+            false,
+            true,
+            vec![test_icon_region(0, 10, hit_map_bitmap, 96)],
+        );
+        let layer = &api.graph_layers[&layers[0]];
+        assert!(layer.enabled);
+        assert!(layer.draw_enabled);
+        assert_eq!(layer.opacity, 1.0);
+        assert!(
+            api.graph_output_draw_items()
+                .iter()
+                .any(|draw| draw.key == "test:icon-hit-map"),
+            "compact item+0x38 is a key descriptor; bit 0x40 is not draw-disable"
+        );
+    }
+
     #[test]
     fn processors_sharing_window_keep_independent_virtual_children() {
         let manager =
@@ -21672,6 +21986,7 @@ mod input_tests {
                     opacity: 1.0,
                     z: 100,
                     enabled: true,
+                    draw_enabled: true,
                     transform_x: 0.0,
                     transform_y: 0.0,
                     transform_z: 0,

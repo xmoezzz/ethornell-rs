@@ -303,6 +303,11 @@ pub(crate) struct RuntimeGraphLayer {
     pub(crate) opacity: f32,
     pub(crate) z: i32,
     pub(crate) enabled: bool,
+    /// Native child-Sprite draw switch (`sub_46C760`), independent from the
+    /// item's `enabled` state and from alpha/opacity. A layer with drawing
+    /// disabled stays live for pointer hit testing and state changes but emits
+    /// no draw or capture item.
+    pub(crate) draw_enabled: bool,
     pub(crate) transform_x: f32,
     pub(crate) transform_y: f32,
     pub(crate) transform_z: i32,

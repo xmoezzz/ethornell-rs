@@ -816,6 +816,7 @@ impl RuntimeTraceApi {
                 opacity: 1.0,
                 z: text::MESSAGE_TEXT_Z + 2 + slot as i32,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,

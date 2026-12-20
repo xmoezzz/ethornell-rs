@@ -317,6 +317,7 @@ impl RuntimeTraceApi {
                 opacity: 1.,
                 z,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.,
                 transform_y: 0.,
                 transform_z: 0,

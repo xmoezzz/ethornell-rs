@@ -755,6 +755,15 @@ impl RuntimeTraceApi {
         owner_object: Option<i32>,
     ) -> bool {
         self.release_screen_text_node(node);
+        // The compatibility text is part of the bitmap's visual output.
+        // Honor the draw gate on initial configuration and bitmap swaps.
+        if self
+            .graph_layers
+            .get(&node)
+            .is_some_and(|layer| !layer.draw_enabled)
+        {
+            return false;
+        }
         let runs = self
             .bitmap_text_runs
             .get(&bitmap)
@@ -2192,6 +2201,7 @@ impl RuntimeTraceApi {
                 opacity: 1.0,
                 z: MESSAGE_WINDOW_Z,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -2254,6 +2264,7 @@ impl RuntimeTraceApi {
                 opacity: 1.0,
                 z: MESSAGE_NAME_WINDOW_Z,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -2360,6 +2371,7 @@ impl RuntimeTraceApi {
                     opacity: 1.0,
                     z: template.layer_id,
                     enabled: true,
+                    draw_enabled: true,
                     transform_x: 0.0,
                     transform_y: 0.0,
                     transform_z: 0,

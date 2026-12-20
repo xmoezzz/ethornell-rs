@@ -1898,6 +1898,11 @@ pub struct GraphInputRegion {
     /// current selection when this value is nonzero. Compact DCIPIcon has no
     /// corresponding source field and stores false here.
     pub current_selection_hit_excluded: bool,
+    /// Legacy host field name. For DCIPIconEx this is source item +0xC0
+    /// flags: bit 0x20 defers activation to MouseRelease, and on audited
+    /// 1.680 builds bit 0x40 creates the child Sprite with drawing disabled
+    /// (the hit-test Virtual remains independent). Compact DCIPIcon item
+    /// +0x38 is a direct key descriptor, not a flag word.
     pub flags: i32,
 }
 
