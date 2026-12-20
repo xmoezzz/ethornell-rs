@@ -34,7 +34,7 @@ struct WindowApp {
     hidpi_text: bool,
     startup: Option<WindowStartup>,
     graphics: Option<Graphics>,
-    audio: AudioSystem,
+    audio: Option<AudioSystem>,
     cursor_surface_pos: Option<(f32, f32)>,
     pending_input_events: VecDeque<RuntimeInputEvent>,
     pending_drop: Option<winit::event_loop::AsyncRequestSerial>,
@@ -553,7 +553,7 @@ impl ApplicationHandler for WindowApp {
                         // section that froze the clock.
                         if runtime.api.engine_clock_frozen { 0 } else { elapsed_ms },
                         audio_elapsed_ms,
-                        Some(audio),
+                        audio.as_mut(),
                         "window",
                     );
                     let raster_error = snapshot::take_raster_error().or_else(|| {
@@ -859,6 +859,7 @@ impl ApplicationHandler for WindowApp {
 
 impl WindowApp {
     fn apply_launch(&mut self, launch: WindowLaunch) -> Result<()> {
+        let mut audio = AudioSystem::new()?;
         self.title = launch.title;
         self.image_size = launch.image.as_ref().map(|image| (image.width, image.height));
         self.image = launch.image;
@@ -872,11 +873,12 @@ impl WindowApp {
         if self.runtime.is_none()
             && let Some(bgm) = launch.bgm
         {
-            match self.audio.play_from_bytes(&bgm) {
+            match audio.play_from_bytes(&bgm) {
                 Ok(()) => tracing::info!("title BGM playback started"),
                 Err(err) => tracing::warn!(%err, "title BGM playback failed"),
             }
         }
+        self.audio = Some(audio);
         Ok(())
     }
 
@@ -1011,7 +1013,6 @@ where
 {
     let event_loop =
         EventLoop::new().map_err(|err| EthornellError::Other(format!("event loop: {err}")))?;
-    let mut audio = AudioSystem::new()?;
     let failure = Arc::new(Mutex::new(None));
     let app = WindowApp {
         title: String::new(),
@@ -1021,7 +1022,7 @@ where
         runtime: None,
         hidpi_text: false,
         startup: Some(Box::new(startup)),
-        audio,
+        audio: None,
         graphics: None,
         cursor_surface_pos: None,
         pending_input_events: VecDeque::new(),
