@@ -20826,6 +20826,54 @@ mod input_tests {
     }
 
     #[test]
+    fn hidden_extended_icon_does_not_draw_bitmap_text_after_hover() {
+        let (mut api, visible_bitmap, hidden_bitmap) = icon_flag_test_api();
+        api.extended_icon_item_draw_disable = Some(true);
+        for bitmap in [visible_bitmap, hidden_bitmap] {
+            api.bitmap_text_runs.insert(
+                bitmap,
+                vec![RuntimeTextNode {
+                    text: "Icon label".into(),
+                    enabled: true,
+                    owner_object: None,
+                    screen_attached: false,
+                    target_surface: None,
+                    x: 0.0,
+                    y: 0.0,
+                    size: 18.0,
+                    line_height: 24.0,
+                    formatted_layout: false,
+                    color: [1.0; 4],
+                    z: 0,
+                    ruby_spans: Vec::new(),
+                    style_spans: Vec::new(),
+                }],
+            );
+        }
+
+        let object = 95;
+        let mut hidden_region = test_icon_region(1, 100, hidden_bitmap, 0x40);
+        hidden_region.hover_resource = visible_bitmap;
+        let layers = configure_test_icon_input(
+            &mut api,
+            object,
+            20_024,
+            true,
+            false,
+            vec![test_icon_region(0, 10, visible_bitmap, 0), hidden_region],
+        );
+        let hidden_layer = layers[1];
+        assert!(api.should_draw_text_node(&api.text_nodes[&layers[0]]));
+        assert!(!api.text_nodes.contains_key(&hidden_layer));
+
+        api.graph_input_objects.get_mut(&object).unwrap().hovered = Some((0, 1));
+        api.refresh_graph_input_control_layers(object);
+        assert_eq!(api.graph_layers[&hidden_layer].key, "test:icon-normal");
+        assert!(!api.text_nodes.contains_key(&hidden_layer));
+        assert!(api.hit_test_graph_input_object(object, (120.0, 20.0)).is_some());
+    }
+
+    #[test]
     fn extended_icon_item_flag_0x40_keeps_drawing_for_unaudited_engine() {
         let (mut api, visible_bitmap, hidden_bitmap) = icon_flag_test_api();
         assert_eq!(api.extended_icon_item_draw_disable, None);

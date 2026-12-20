@@ -755,6 +755,15 @@ impl RuntimeTraceApi {
         owner_object: Option<i32>,
     ) -> bool {
         self.release_screen_text_node(node);
+        // The compatibility text is part of the bitmap's visual output.
+        // Honor the draw gate on initial configuration and bitmap swaps.
+        if self
+            .graph_layers
+            .get(&node)
+            .is_some_and(|layer| !layer.draw_enabled)
+        {
+            return false;
+        }
         let runs = self
             .bitmap_text_runs
             .get(&bitmap)
