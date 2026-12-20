@@ -61,6 +61,8 @@ mod host_installer;
 pub mod host_runtime;
 mod input_state;
 pub mod launcher_settings;
+#[cfg(all(target_os = "macos", feature = "desktop-window"))]
+mod macos_launcher;
 mod mp4_movie;
 mod native_background;
 mod native_background_effect;
@@ -179,15 +181,47 @@ mod window_icon;
 #[cfg(feature = "desktop-window")]
 use window::run_window;
 
+/// The selected font and its rendering fallback for a desktop window. The
+/// font session stays active until the window has closed.
+struct WindowFonts {
+    face: ab_glyph::FontArc,
+    fallback: ethornell_render::FontFallback,
+    _session: snapshot::FontSessionGuard,
+}
+
+impl WindowFonts {
+    fn from_face(face: ab_glyph::FontArc) -> Self {
+        let fallback = ethornell_render::FontFallback::system(&face);
+        let session = snapshot::enter_font_session_with_fallback(&face, Some(fallback.clone()));
+        Self {
+            face,
+            fallback,
+            _session: session,
+        }
+    }
+
+    #[cfg(feature = "desktop-window")]
+    fn default_face() -> Result<Self> {
+        Ok(Self::from_face(snapshot::load_default_font()?))
+    }
+}
+
+/// Everything a desktop window needs once game loading (or image decoding)
+/// has produced its content. Game launches carry the font selected with the
+/// game; display-only views load the default face when the window opens.
+#[cfg_attr(not(feature = "desktop-window"), allow(dead_code))]
+struct WindowLaunch {
+    title: String,
+    image: Option<DecodedImage>,
+    text: Option<String>,
+    bgm: Option<Vec<u8>>,
+    runtime: Option<RuntimeEngine>,
+    hidpi_text: bool,
+    fonts: Option<WindowFonts>,
+}
+
 #[cfg(not(feature = "desktop-window"))]
-fn run_window(
-    _: &str,
-    _: Option<DecodedImage>,
-    _: Option<String>,
-    _: Option<Vec<u8>>,
-    _: Option<RuntimeEngine>,
-    _: bool,
-) -> Result<()> {
+fn run_window(_: WindowLaunch) -> Result<()> {
     Err(EthornellError::Other(
         "desktop frontend disabled; use HostRuntime".into(),
     ))
@@ -542,6 +576,67 @@ pub fn show_error(title: &str, text: &str) {
 }
 
 pub fn run(config: AppConfig) -> Result<()> {
+    let prepared = prepare_game(&config)?;
+    if prepared.headless {
+        run_headless_prepared(prepared)
+    } else {
+        run_window(prepared_window_launch(&config, prepared))
+    }
+}
+
+/// The saved HiDPI text preference, or the bundled launcher default.
+#[cfg(all(target_os = "macos", feature = "desktop-window"))]
+pub fn default_hidpi_text() -> Result<bool> {
+    macos_launcher::default_hidpi_text()
+}
+
+/// The macOS app launcher: winit owns the event loop and application object
+/// before the folder dialog runs, and the game is loaded only after a folder
+/// has been chosen.
+#[cfg(all(target_os = "macos", feature = "desktop-window"))]
+pub fn run_macos_launcher(
+    text_encoding: Option<TextEncoding>,
+    hidpi_text: Option<bool>,
+) -> Result<()> {
+    window::run_window_with_startup(move || {
+        let editable = hidpi_text.is_none();
+        let initial_hidpi_text = match hidpi_text {
+            Some(value) => value,
+            None => default_hidpi_text()?,
+        };
+        let Some((game, selected_hidpi_text)) =
+            macos_launcher::choose_game_folder(initial_hidpi_text, editable)
+        else {
+            return Ok(None);
+        };
+        let config = AppConfig {
+            text_encoding,
+            hidpi_text: selected_hidpi_text,
+            game_root: GameRoot::new(game)?,
+            trace: false,
+            fail_on_stub: false,
+            force_text_test: false,
+            headless: false,
+            script: None,
+        };
+        let prepared = prepare_game(&config)?;
+        if prepared.headless {
+            run_headless_prepared(prepared)?;
+            return Ok(None);
+        }
+        Ok(Some(prepared_window_launch(&config, prepared)))
+    })
+}
+
+struct PreparedGame {
+    headless: bool,
+    runtime: Option<RuntimeEngine>,
+    text: Option<String>,
+    bgm: Option<Vec<u8>>,
+    fonts: WindowFonts,
+}
+
+fn prepare_game(config: &AppConfig) -> Result<PreparedGame> {
     let headless = config.headless || std::env::var_os("ETHORNELL_GUI_HEADLESS").is_some();
     // A full recursive magic probe opens every loose file in the game tree and
     // is diagnostic work, not runtime initialization. Keep it behind --trace;
@@ -568,8 +663,8 @@ pub fn run(config: AppConfig) -> Result<()> {
     );
 
     let font = snapshot::load_game_font(config.game_root.path(), encoding.use_cjk_font())?;
-    let _font_session = snapshot::enter_font_session(&font);
-    let bgm = load_runtime_bgm(&manager);
+    let fonts = WindowFonts::from_face(font);
+    let bgm = load_runtime_bgm(&manager).ok();
     let native_root = game_root_path(&manager);
     tracing::info!(
         root = %native_root.display(),
@@ -601,50 +696,59 @@ pub fn run(config: AppConfig) -> Result<()> {
         !headless,
         encoding,
     )?);
-    let image: Option<DecodedImage> = None;
-    if config.trace
-        && let Some(image) = image.as_ref()
-    {
-        tracing::info!(
-            width = image.width,
-            height = image.height,
-            "runtime reached resource image decode stage"
-        );
-    }
     let text = config
         .force_text_test
         .then(|| "こんにちは\nHello Ethornell".to_string());
-    if headless {
-        snapshot::with_font_fallback(&font, &ethornell_render::FontFallback::system(&font), || {
-            run_headless("ethornell-rs runtime", image, text, bgm.ok(), runtime)
-        })
-    } else {
-        let mut runtime = runtime;
-        if let Some(runtime) = runtime.as_mut() {
-            runtime.use_host_clock();
-        }
-        run_window(
-            "ethornell-rs runtime",
-            image,
-            text,
-            bgm.ok(),
-            runtime,
-            config.hidpi_text,
-        )
+    Ok(PreparedGame {
+        headless,
+        runtime,
+        text,
+        bgm,
+        fonts,
+    })
+}
+
+fn run_headless_prepared(prepared: PreparedGame) -> Result<()> {
+    let PreparedGame {
+        runtime,
+        text,
+        bgm,
+        fonts,
+        ..
+    } = prepared;
+    snapshot::with_font_fallback(&fonts.face, &fonts.fallback, || {
+        run_headless("ethornell-rs runtime", None, text, bgm, runtime)
+    })
+}
+
+fn prepared_window_launch(config: &AppConfig, prepared: PreparedGame) -> WindowLaunch {
+    let mut runtime = prepared.runtime;
+    if let Some(runtime) = runtime.as_mut() {
+        runtime.use_host_clock();
+    }
+    WindowLaunch {
+        title: "ethornell-rs runtime".to_owned(),
+        image: None,
+        text: prepared.text,
+        bgm: prepared.bgm,
+        runtime,
+        hidpi_text: config.hidpi_text,
+        fonts: Some(prepared.fonts),
     }
 }
 
 pub fn view_image_file(path: &Path) -> Result<()> {
     let bytes = std::fs::read(path)?;
     let image = decode_image(&bytes)?;
-    run_window(
-        &format!("ethornell-rs: {}", path.display()),
-        Some(image),
-        None,
-        None,
-        None,
-        false,
-    )
+    run_window(WindowLaunch {
+        title: format!("ethornell-rs: {}", path.display()),
+        image: Some(image),
+        text: None,
+        bgm: None,
+        runtime: None,
+        hidpi_text: false,
+        fonts: None,
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -32257,18 +32361,27 @@ pub fn view_resource_image(game_root: GameRoot, name: String) -> Result<()> {
     let manager = GameEncodings::read(game_root.path())?.open_game(game_root.path())?;
     let bytes = manager.read_decoded(&name)?;
     let image = decode_image(&bytes)?;
-    run_window(
-        &format!("ethornell-rs: {name}"),
-        Some(image),
-        Some(name),
-        None,
-        None,
-        false,
-    )
+    run_window(WindowLaunch {
+        title: format!("ethornell-rs: {name}"),
+        image: Some(image),
+        text: Some(name),
+        bgm: None,
+        runtime: None,
+        hidpi_text: false,
+        fonts: None,
+    })
 }
 
 pub fn run_text_test(text: String) -> Result<()> {
-    run_window("ethornell-rs text-test", None, Some(text), None, None, false)
+    run_window(WindowLaunch {
+        title: "ethornell-rs text-test".to_owned(),
+        image: None,
+        text: Some(text),
+        bgm: None,
+        runtime: None,
+        hidpi_text: false,
+        fonts: None,
+    })
 }
 
 fn load_runtime_image(manager: &ResourceManager) -> Result<DecodedImage> {

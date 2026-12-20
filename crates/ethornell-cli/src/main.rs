@@ -22,9 +22,6 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-#[cfg(target_os = "macos")]
-mod macos_launcher;
-
 #[derive(Debug, Parser)]
 #[command(name = "ethornell")]
 #[command(about = "Rust Ethornell / BURIKO General Interpreter runtime tools")]
@@ -328,18 +325,18 @@ fn play(
     hidpi_text: Option<bool>,
 ) -> anyhow::Result<()> {
     let result = (|| {
+        #[cfg(target_os = "macos")]
+        if game.is_none() {
+            return ethornell_app::run_macos_launcher(text_encoding, hidpi_text)
+                .map_err(anyhow::Error::from);
+        }
         let default_hidpi_text = resolve_hidpi_text(hidpi_text)?;
+        #[cfg(target_os = "macos")]
+        let selected = game.map(|game| (game, default_hidpi_text));
+        #[cfg(not(target_os = "macos"))]
         let selected = match game {
             Some(game) => Some((game, default_hidpi_text)),
-            None => {
-                #[cfg(target_os = "macos")]
-                let choice =
-                    macos_launcher::choose_game_folder(default_hidpi_text, hidpi_text.is_none());
-                #[cfg(not(target_os = "macos"))]
-                let choice =
-                    ethornell_app::choose_game_folder().map(|game| (game, default_hidpi_text));
-                choice
-            }
+            None => ethornell_app::choose_game_folder().map(|game| (game, default_hidpi_text)),
         };
         let Some((game, hidpi_text)) = selected else {
             return Ok(());
@@ -368,26 +365,12 @@ fn resolve_hidpi_text(override_value: Option<bool>) -> anyhow::Result<bool> {
     }
     #[cfg(target_os = "macos")]
     {
-        use ethornell_app::launcher_settings::LauncherSettings;
-
-        if let Some(saved) = macos_launcher::saved_hidpi_text() {
-            return Ok(saved);
-        }
-        let exe = std::env::current_exe()?;
-        if let Some(macos) = exe.parent()
-            && macos.ends_with("MacOS")
-            && let Some(contents) = macos.parent()
-            && contents.ends_with("Contents")
-            && contents
-                .parent()
-                .and_then(Path::extension)
-                .is_some_and(|ext| ext == "app")
-        {
-            let settings = LauncherSettings::read(&contents.join("Resources/launcher.toml"))?;
-            return Ok(settings.hidpi_text);
-        }
+        return Ok(ethornell_app::default_hidpi_text()?);
     }
-    Ok(false)
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(false)
+    }
 }
 
 fn main() -> anyhow::Result<()> {

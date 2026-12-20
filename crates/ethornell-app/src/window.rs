@@ -32,8 +32,9 @@ struct WindowApp {
     image_size: Option<(u32, u32)>,
     runtime: Option<RuntimeEngine>,
     hidpi_text: bool,
+    startup: Option<WindowStartup>,
     graphics: Option<Graphics>,
-    audio: AudioSystem,
+    audio: Option<AudioSystem>,
     cursor_surface_pos: Option<(f32, f32)>,
     pending_input_events: VecDeque<RuntimeInputEvent>,
     pending_drop: Option<winit::event_loop::AsyncRequestSerial>,
@@ -48,9 +49,10 @@ struct WindowApp {
     /// Alt is held: keys go out as WM_SYSKEYDOWN/WM_SYSKEYUP.
     alt_held: bool,
     failure: Arc<Mutex<Option<String>>>,
-    font: ab_glyph::FontArc,
-    font_fallback: ethornell_render::FontFallback,
+    fonts: Option<WindowFonts>,
 }
+
+type WindowStartup = Box<dyn FnOnce() -> Result<Option<WindowLaunch>>>;
 
 /// Logical points of trackpad travel that make one wheel notch.
 const TRACKPAD_POINTS_PER_NOTCH: f64 = 32.0;
@@ -108,6 +110,26 @@ impl ApplicationHandler for WindowApp {
     fn can_create_surfaces(&mut self, target: &dyn ActiveEventLoop) {
         if self.graphics.is_some() {
             return;
+        }
+        if let Some(startup) = self.startup.take() {
+            match startup() {
+                Ok(Some(launch)) => {
+                    if let Err(error) = self.apply_launch(launch) {
+                        *self.failure.lock().unwrap() = Some(error.to_string());
+                        target.exit();
+                        return;
+                    }
+                }
+                Ok(None) => {
+                    target.exit();
+                    return;
+                }
+                Err(error) => {
+                    *self.failure.lock().unwrap() = Some(error.to_string());
+                    target.exit();
+                    return;
+                }
+            }
         }
         match self.create_graphics(target) {
             Ok(graphics) => self.graphics = Some(graphics),
@@ -531,7 +553,7 @@ impl ApplicationHandler for WindowApp {
                         // section that froze the clock.
                         if runtime.api.engine_clock_frozen { 0 } else { elapsed_ms },
                         audio_elapsed_ms,
-                        Some(audio),
+                        audio.as_mut(),
                         "window",
                     );
                     let raster_error = snapshot::take_raster_error().or_else(|| {
@@ -836,6 +858,30 @@ impl ApplicationHandler for WindowApp {
 }
 
 impl WindowApp {
+    fn apply_launch(&mut self, launch: WindowLaunch) -> Result<()> {
+        let mut audio = AudioSystem::new()?;
+        self.title = launch.title;
+        self.image_size = launch.image.as_ref().map(|image| (image.width, image.height));
+        self.image = launch.image;
+        self.text = launch.text;
+        self.runtime = launch.runtime;
+        self.hidpi_text = launch.hidpi_text;
+        self.fonts = Some(match launch.fonts {
+            Some(fonts) => fonts,
+            None => WindowFonts::default_face()?,
+        });
+        if self.runtime.is_none()
+            && let Some(bgm) = launch.bgm
+        {
+            match audio.play_from_bytes(&bgm) {
+                Ok(()) => tracing::info!("title BGM playback started"),
+                Err(err) => tracing::warn!(%err, "title BGM playback failed"),
+            }
+        }
+        self.audio = Some(audio);
+        Ok(())
+    }
+
     fn create_graphics(&mut self, target: &dyn ActiveEventLoop) -> Result<Graphics> {
         let attributes = WindowAttributes::default()
             .with_title(&self.title)
@@ -849,10 +895,16 @@ impl WindowApp {
             .create_window(attributes)
             .map_err(|err| EthornellError::Other(format!("window init failed: {err}")))?
             .into();
+        let fonts = self
+            .fonts
+            .as_ref()
+            .ok_or_else(|| {
+                EthornellError::Other("window fonts missing before surface creation".into())
+            })?;
         let mut renderer = pollster::block_on(Renderer::new_with_font_fallback(
             window.clone(),
-            self.font.clone(),
-            self.font_fallback.clone(),
+            fonts.face.clone(),
+            fonts.fallback.clone(),
         ))?;
         if let Some(runtime) = self.runtime.as_mut() {
             runtime.api.display_adapter_description = renderer.adapter_name().to_owned();
@@ -865,6 +917,13 @@ impl WindowApp {
             .as_ref()
             .map(|image| renderer.insert_rgba(image))
             .transpose()?;
+        #[cfg(target_os = "macos")]
+        {
+            // Winit activates the application at launch. Reassert key-window
+            // focus once the visible game window exists, after any startup
+            // dialog and game loading, so its first frame is presented in front.
+            window.focus_window();
+        }
         self.next_frame = Instant::now();
         Ok(Graphics {
             renderer,
@@ -941,37 +1000,29 @@ impl Drop for WindowApp {
     }
 }
 
-pub(super) fn run_window(
-    title: &str,
-    image: Option<DecodedImage>,
-    text: Option<String>,
-    bgm: Option<Vec<u8>>,
-    runtime: Option<RuntimeEngine>,
-    hidpi_text: bool,
-) -> Result<()> {
-    let font = snapshot::load_default_font()?;
-    let font_fallback = ethornell_render::FontFallback::system(&font);
-    let _font_session = snapshot::enter_font_session_with_fallback(&font, Some(font_fallback.clone()));
+pub(super) fn run_window(launch: WindowLaunch) -> Result<()> {
+    run_window_with_startup(move || Ok(Some(launch)))
+}
+
+/// Starts winit's event loop, resolves its content from inside the running
+/// handler, and then creates the window. Returning `Ok(None)` cancels startup
+/// without creating a window; an error is reported after the loop exits.
+pub(super) fn run_window_with_startup<F>(startup: F) -> Result<()>
+where
+    F: FnOnce() -> Result<Option<WindowLaunch>> + 'static,
+{
     let event_loop =
         EventLoop::new().map_err(|err| EthornellError::Other(format!("event loop: {err}")))?;
-    let mut audio = AudioSystem::new()?;
-    if runtime.is_none()
-        && let Some(bgm) = bgm
-    {
-        match audio.play_from_bytes(&bgm) {
-            Ok(()) => tracing::info!("title BGM playback started"),
-            Err(err) => tracing::warn!(%err, "title BGM playback failed"),
-        }
-    }
     let failure = Arc::new(Mutex::new(None));
     let app = WindowApp {
-        title: title.to_owned(),
-        image_size: image.as_ref().map(|image| (image.width, image.height)),
-        image,
-        text,
-        runtime,
-        hidpi_text,
-        audio,
+        title: String::new(),
+        image: None,
+        text: None,
+        image_size: None,
+        runtime: None,
+        hidpi_text: false,
+        startup: Some(Box::new(startup)),
+        audio: None,
         graphics: None,
         cursor_surface_pos: None,
         pending_input_events: VecDeque::new(),
@@ -986,8 +1037,7 @@ pub(super) fn run_window(
         trackpad_scroll: TrackpadScroll::default(),
         alt_held: false,
         failure: failure.clone(),
-        font,
-        font_fallback,
+        fonts: None,
     };
     event_loop
         .run_app(app)
