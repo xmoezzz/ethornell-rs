@@ -38,6 +38,29 @@ impl Vm {
         id: u16,
         trace_events: bool,
     ) -> VmResult<Option<Value>> {
+        if self.native_abi_profile == NativeAbiProfile::WaveMaster {
+            // These WaveMaster calls have equivalents under later selectors.
+            let equivalent = match (code, id) {
+                (0x90, 0x19) => Some((0x92, 0x1c)),
+                (0x90, 0x44) => Some((0x90, 0x4c)),
+                (0x90, 0x55) => Some((0x90, 0x56)),
+                (0x90, 0x56) => Some((0x90, 0x57)),
+                (0x90, 0x87) => Some((0x91, 0x88)),
+                (0x90, 0x8a) => Some((0x91, 0x89)),
+                (0x90, 0x8c) => Some((0x92, 0x8e)),
+                _ => None,
+            };
+            if let Some((group, target)) = equivalent {
+                let mut args = self.take_dispatch_call_frame(code, id)?;
+                if (code, id) == (0x90, 0x19) {
+                    // 418640 -> 410860 reads the text through the guest
+                    // string resolver before drawing into the bitmap.
+                    args[3] = Value::Str(self.value_as_string_lossy(args[3].clone())?);
+                }
+                let mut call = NativeCallFrame::new(NativeOpcode { group, id: target }, args);
+                return api.call_graph(&mut call).map(Some);
+            }
+        }
         Ok(match (code, id) {
             (0x91, 0x04) if self.native_abi_profile == NativeAbiProfile::ModernFused => {
                 // 1400E30B0 -> DCProcRegisterBmp -> DCProcDecodeData.

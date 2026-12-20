@@ -12,6 +12,7 @@ mod mobile_output;
 #[cfg(any(target_arch = "wasm32", target_os = "vita", target_os = "horizon"))]
 pub mod pump;
 mod resample;
+mod wave_master;
 #[cfg(not(target_arch = "wasm32"))]
 mod streamed;
 /// Desktop/mobile use cpal; web and native consoles pull the shared mixer.
@@ -59,6 +60,7 @@ pub enum AudioKind {
     Ogg,
     RiffWave,
     BurikoWaveBoxOgg,
+    BurikoWaveBoxWaveMaster,
     BurikoWaveBoxUnknown,
     Unknown,
 }
@@ -88,6 +90,8 @@ pub fn probe_audio(data: &[u8]) -> AudioInfo {
         return AudioInfo {
             kind: if payload_kind == AudioKind::Ogg {
                 AudioKind::BurikoWaveBoxOgg
+            } else if wave_master::matches(data) {
+                AudioKind::BurikoWaveBoxWaveMaster
             } else {
                 AudioKind::BurikoWaveBoxUnknown
             },
@@ -365,7 +369,15 @@ impl<B: Backend> AudioSystem<B> {
         let loop_start = buriko_wave_loop_start(bytes).min(i64::MAX as u64) as i64;
         #[cfg(not(target_arch = "wasm32"))]
         if declared_frame_count(bytes).is_some_and(|frames| frames > STREAMED_FRAMES) {
-            let settings = streaming_settings(volume, playback_rate, panning, fade_in_ms);
+            let mut settings = streaming_settings(volume, playback_rate, panning, fade_in_ms);
+            if wave_master::matches(bytes) {
+                let mut decoder = wave_master::WaveMasterDecoder::new(bytes.to_vec())?;
+                decoder.gain = decode_gain.max(0.0) as f32;
+                if looped {
+                    settings = settings.loop_region(PlaybackPosition::Samples(loop_start)..);
+                }
+                return self.start_stream_decoder(channel, decoder, settings);
+            }
             let loop_start = looped.then_some(loop_start as usize);
             return self.start_streamed(channel, None, bytes, loop_start, decode_gain, settings);
         }
@@ -409,6 +421,16 @@ impl<B: Backend> AudioSystem<B> {
             settings = settings
                 .loop_region(PlaybackPosition::Samples(loop_start.min(i64::MAX as usize) as i64)..);
         }
+        self.start_stream_decoder(channel, decoder, settings)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_stream_decoder(
+        &mut self,
+        channel: i32,
+        decoder: impl kira::sound::streaming::Decoder<Error = FromFileError> + 'static,
+        settings: StreamingSoundSettings,
+    ) -> Result<bool> {
         self.stop_channel_now(channel)?;
         let handle = self
             .manager
@@ -681,7 +703,7 @@ fn validate_playback_parameters(volume: f64, gain: f64, rate: f64, panning: f64)
 /// (`declared_frame_count`).
 /// BURIKO wave box header +0x1C: the sample a looping stream returns to.
 fn buriko_wave_loop_start(bytes: &[u8]) -> u64 {
-    if probe_audio(bytes).kind == AudioKind::BurikoWaveBoxOgg {
+    if matches!(probe_audio(bytes).kind, AudioKind::BurikoWaveBoxOgg | AudioKind::BurikoWaveBoxWaveMaster) {
         read_u32(bytes, 0x1C).map_or(0, u64::from)
     } else {
         0
@@ -689,6 +711,14 @@ fn buriko_wave_loop_start(bytes: &[u8]) -> u64 {
 }
 
 fn decode_static_sound(bytes: &[u8], settings: StaticSoundSettings) -> Result<StaticSoundData> {
+    if wave_master::matches(bytes) {
+        let decoder = wave_master::WaveMasterDecoder::new(bytes)?;
+        return Ok(StaticSoundData {
+            sample_rate: decoder.sample_rate,
+            frames: decoder.decode_all()?.into(),
+            settings,
+        });
+    }
     let payload = unwrap_buriko_wave_ogg(bytes).unwrap_or(bytes);
     let mut data = StaticSoundData::from_cursor(Cursor::new(payload.to_vec()), settings)
         .map_err(|err| EthornellError::Other(format!("load audio bytes failed: {err}")))?;
@@ -712,7 +742,9 @@ fn decode_static_sound(bytes: &[u8], settings: StaticSoundSettings) -> Result<St
 fn declared_frame_count(bytes: &[u8]) -> Option<usize> {
     let info = probe_audio(bytes);
     let frames = match info.kind {
-        AudioKind::BurikoWaveBoxOgg => u64::from(info.sample_len?),
+        AudioKind::BurikoWaveBoxOgg | AudioKind::BurikoWaveBoxWaveMaster => {
+            u64::from(info.sample_len?)
+        }
         AudioKind::Ogg => ogg_end_position(bytes)?,
         _ => return None,
     };

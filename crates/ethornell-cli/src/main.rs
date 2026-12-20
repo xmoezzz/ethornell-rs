@@ -1071,6 +1071,7 @@ fn run_audio_scan(
                 if matches!(
                     audio.kind,
                     ethornell_audio::AudioKind::BurikoWaveBoxOgg
+                        | ethornell_audio::AudioKind::BurikoWaveBoxWaveMaster
                         | ethornell_audio::AudioKind::BurikoWaveBoxUnknown
                 ) && bw_samples.len() < 20
                 {

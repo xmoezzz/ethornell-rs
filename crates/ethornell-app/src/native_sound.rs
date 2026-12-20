@@ -30,6 +30,10 @@ impl RuntimeTraceApi {
         if group != 0xA0 {
             return None;
         }
+        // 41AC70 -> 420930 controls the already loaded WaveMaster BGM.
+        let wave_master_bgm_control =
+            self.bp_profile == ethornell_vm::NativeAbiProfile::WaveMaster && id == 0x11;
+        let id = if wave_master_bgm_control { 0x14 } else { id };
 
         // BGI 1.622 sub_4984C0/498510/498560/4985B0 validate as
         // unsigned, even when no buffer is loaded. Parameter checks precede
@@ -37,6 +41,7 @@ impl RuntimeTraceApi {
         // Houkago FD sub_4A6C30 raises the SE limit to 128; all SE banks
         // are sized together from the verified session profile.
         let channel_limit = match id {
+            0x14 if wave_master_bgm_control => Some(8),
             0x08 | 0x14 | 0x16 | 0x17 | 0x18 | 0x19 | 0x1C => Some(16),
             0x09 | 0x22 | 0x24 | 0x25 | 0x26 | 0x2C | 0x2F => {
                 Some(self.sound_primary_volumes.len())
@@ -66,7 +71,7 @@ impl RuntimeTraceApi {
             }
             if channel as u32 as usize >= limit {
                 // sub_4985B0 (BGM, 16) / sub_4984C0 (SE, 64).
-                let message = if limit == 16 {
+                let message = if wave_master_bgm_control || limit == 16 {
                     format!("無効な音楽チャンネル番号 [ {channel} ] が指定されました")
                 } else {
                     format!("無効な効果音番号 [ {channel} ] が指定されました")
@@ -98,6 +103,36 @@ impl RuntimeTraceApi {
                 let volume = pop_int_value(stack).unwrap_or(128);
                 let file = pop_string_value(stack).unwrap_or_default();
                 let channel = pop_int_value(stack).unwrap_or_default();
+                if self.bp_profile == ethornell_vm::NativeAbiProfile::WaveMaster {
+                    if let Err(error) = target_checks::volume(volume) {
+                        return Some(Err(error));
+                    }
+                    // 41EEF0 validates the original eight-channel BGM bank.
+                    if channel as u32 >= 8 {
+                        return Some(Err(ethornell_vm::VmError::Runtime(format!(
+                            "Invalid WaveMaster BGM channel {channel}"
+                        ))));
+                    }
+                    let Some(bytes) = read_runtime_bytes(&self.manager, "", &file) else {
+                        return Some(Err(ethornell_vm::VmError::Runtime(format!(
+                            "Missing WaveMaster BGM file {file}"
+                        ))));
+                    };
+                    let info = ethornell_audio::probe_audio(&bytes);
+                    if info.kind != ethornell_audio::AudioKind::BurikoWaveBoxWaveMaster {
+                        return Some(Err(ethornell_vm::VmError::Runtime(format!(
+                            "Unsupported WaveMaster BGM format in {file}"
+                        ))));
+                    }
+                    let looped = bytes[0x18..0x1c] != [0; 4];
+                    self.install_native_bgm_asset(
+                        channel,
+                        AudioAsset { archive: String::new(), file, bytes },
+                        looped,
+                    );
+                    self.set_native_bgm_play_volume(channel, volume);
+                    return Some(Ok(ethornell_vm::Value::None));
+                }
                 // sub_487BB0: volume, channel, then sub_4946F0's 12/14.
                 if let Err(error) = target_checks::volume(volume)
                     .and_then(|()| target_checks::bgm_channel(channel))
@@ -696,34 +731,21 @@ impl RuntimeTraceApi {
         file: &str,
         looped: bool,
     ) -> bool {
-        let entry = if archive.is_empty() {
-            self.manager.find(file)
-        } else {
-            find_runtime_resource(&self.manager, archive, file)
-        };
-        let Some(entry) = entry else {
+        let Some(asset) = self.load_native_audio_asset(archive, file) else {
             return false;
         };
-        let Ok(bytes) = self.manager.read_by_entry_decoded(&entry) else {
-            return false;
-        };
-        let resolved_archive = entry
-            .archive_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(archive)
-            .to_string();
+        self.install_native_bgm_asset(channel, asset, looped);
+        true
+    }
+
+    fn install_native_bgm_asset(&mut self, channel: i32, asset: AudioAsset, looped: bool) {
         if self.is_music_room_bgm_channel(channel) {
             self.stop_music_room_other_channels(channel);
         }
         self.bgm_slots.insert(
             channel,
             SoundSlot {
-                asset: AudioAsset {
-                    archive: resolved_archive,
-                    file: file.to_string(),
-                    bytes,
-                },
+                asset,
                 loop_asset: None,
                 looped,
                 decode_gain: 1.0,
@@ -739,7 +761,6 @@ impl RuntimeTraceApi {
         });
         set_bgm_channel_active(&mut self.bgm_channel_active, channel, false);
         self.set_native_bgm_fade_volume(channel, 128);
-        true
     }
 
     fn is_music_room_bgm_channel(&self, channel: i32) -> bool {

@@ -24,6 +24,8 @@ pub struct NativeCallAbi {
 pub enum NativeAbiProfile {
     #[default]
     Tayutama,
+    /// Early BGI 1.00 runtime with the WaveMaster sound engine.
+    WaveMaster,
     Amachoco,
     Anipani,
     HoukagoFd,
@@ -69,7 +71,7 @@ impl NativeAbiProfile {
     }
 
     pub fn supports_graph91_resource_mode(self) -> bool {
-        self != Self::Tayutama
+        !matches!(self, Self::Tayutama | Self::WaveMaster)
     }
 
     pub fn supports_charset_font_enumeration(self) -> bool {
@@ -86,6 +88,28 @@ impl NativeAbiProfile {
 }
 
 pub fn lookup_profile(profile: NativeAbiProfile, group:u8, id:u16)->Option<NativeCallAbi> {
+    if profile == NativeAbiProfile::WaveMaster {
+        let (argc, stack_outputs) = match (group, id) {
+            (0x80, 0x1a) => (2, 1),
+            (0x80, 0x1b | 0x1c) => (1, 1),
+            (0x80, 0x62 | 0x64) => (1, 0),
+            (0x80, 0x70) => (0, 0),
+            (0x80, 0xfc) => (0, 1),
+            (0x90, 0x19) => (10, 1),
+            (0x90, 0x43) => (8, 0),
+            (0x90, 0x44 | 0x56 | 0x8a) | (0xa0, 0x11) => (2, 0),
+            (0x90, 0x8c) => (1, 0),
+            (0x90, 0xb1) => (3, 0),
+            (0x90, 0x55 | 0x87) => (7, 0),
+            _ => return lookup_profile(NativeAbiProfile::Tayutama, group, id),
+        };
+        return Some(NativeCallAbi {
+            argc,
+            stack_outputs,
+            installs_procedure: false,
+            raw_descriptor_bit8: stack_outputs != 0,
+        });
+    }
     if matches!(profile, NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused) {
         let extension = match (group,id) {
             (0x80,0x03|0x9f|0xec) => Some((2,1)),

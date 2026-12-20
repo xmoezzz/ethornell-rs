@@ -273,6 +273,42 @@ impl Vm {
         group: u8,
         id: u16,
     ) -> VmResult<Option<Value>> {
+        if self.native_abi_profile == NativeAbiProfile::WaveMaster && group == 0x80 {
+            let result = match id {
+                // 41BA70 accepts the five cursors supplied by the engine.
+                0x62 => {
+                    let cursor = self.pop_int()?;
+                    if !(0..=4).contains(&cursor) {
+                        return Err(VmError::Runtime(format!("Invalid WaveMaster cursor {cursor}")));
+                    }
+                    let mut call = NativeCallFrame::new(
+                        NativeOpcode { group, id: 0x67 },
+                        vec![Value::Int(cursor)],
+                    );
+                    Some(api.call_sys(&mut call)?)
+                }
+                // 41BAC0 calls SetWindowTextA.
+                0x64 => {
+                    let title = self.pop_string_lossy()?;
+                    let mut call = NativeCallFrame::new(
+                        NativeOpcode { group, id: 0x66 },
+                        vec![Value::Str(title)],
+                    );
+                    Some(api.call_sys(&mut call)?)
+                }
+                // 41BB80 clears the engine's fixed 64 KiB global-data region.
+                0x70 => {
+                    self.allocate_global_config(4);
+                    Some(Value::None)
+                }
+                // 41CBA0 pushes the constant zero returned by 421E80.
+                0xfc => Some(Value::Int(0)),
+                _ => None,
+            };
+            if result.is_some() {
+                return Ok(result);
+            }
+        }
         if self.native_abi_profile == NativeAbiProfile::HaremKingdom && (group, id) == (0x81, 0xb8) {
             // BGI 1.656.3 4971F0 reads six operands and returns the first matching index.
             return Ok(Some(Value::Int(self.search_native_records(false)?)));

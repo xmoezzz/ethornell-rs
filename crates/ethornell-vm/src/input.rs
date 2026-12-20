@@ -1,5 +1,5 @@
 use crate::{
-    NativeCallFrame, NativeOpcode, SysApi, Value, Vm, VmError, VmResult, native_call::opcodes,
+    NativeAbiProfile, NativeCallFrame, NativeOpcode, SysApi, Value, Vm, VmError, VmResult, native_call::opcodes,
 };
 
 
@@ -15,6 +15,28 @@ impl Vm {
         api: &mut A,
         opcode: NativeOpcode,
     ) -> VmResult<Option<Value>> {
+        if self.native_abi_profile == NativeAbiProfile::WaveMaster && opcode.group == 0x80 {
+            // Build 265.5 at 41B1D0, 41B230 and 41B260 respectively.
+            let result = match opcode.id {
+                0x1a => {
+                    let descriptor = self.pop_int()?;
+                    let scope = self.pop_int()?;
+                    Some(api.query_scoped_input_event(descriptor, scope))
+                }
+                0x1b => {
+                    let scope = self.pop_int()?;
+                    Some(api.query_input_event_bits(scope))
+                }
+                0x1c => {
+                    let key = self.pop_int()?;
+                    Some(i32::from(api.query_key_held(key)))
+                }
+                _ => None,
+            };
+            if let Some(value) = result {
+                return Ok(Some(Value::Int(value)));
+            }
+        }
         match opcode {
             opcodes::SYS_RESET_INPUT_CONFIGURATION => {
                 let mut call = self.input_call_frame(opcode)?;

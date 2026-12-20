@@ -4618,6 +4618,8 @@ impl Vm {
                     self.note_stub("graph", code, id);
                     return Err(VmError::UnknownDispatch { group: code, id });
                 }
+                let wave_master_icon_batch = (code, id) == (0x90, 0xb1)
+                    && self.native_abi_profile == NativeAbiProfile::WaveMaster;
                 let direct_version_result = self.try_version_graph(api,code,id,trace_events)?;
                 let result = if let Some(result) = direct_version_result { result } else if (code, id) == (0x92, 0x0e) && matches!(self.native_abi_profile, NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern | NativeAbiProfile::ModernFused) {
                     let pointer = self.pop_ptr()?;
@@ -4703,7 +4705,10 @@ impl Vm {
                     for index in 0..count {frames.push(self.read_int(table.wrapping_add(index as u32*4),2)? as i32);}
                     api.configure_background_frames(&frames,alpha)?;
                     Value::None
-                } else if code == 0x90 && matches!(id, 0xA0 | 0xA2 | 0xA3 | 0xB0 | 0xB1) {
+                } else if code == 0x90
+                    && matches!(id, 0xA0 | 0xA2 | 0xA3 | 0xB0 | 0xB1)
+                    && !wave_master_icon_batch
+                {
                     let opcode = NativeOpcode { group: code, id };
                     let args = self.take_dispatch_call_frame(code, id)?;
                     let request = self.decode_native_selection(api, opcode, &args)?;
@@ -5457,7 +5462,8 @@ impl Vm {
                         ));
                     }
                     Value::None
-                } else if matches!((code, id), (0x90, 0xb4) | (0x90, 0xb5)) {
+                } else if wave_master_icon_batch || matches!((code, id), (0x90, 0xb4) | (0x90, 0xb5)) {
+                    // WaveMaster 41A2D0 -> 41DDA0 draws the same 16-byte icon list.
                     // sub_47EC60/sub_47ECF0 pop records, count, then window.
                     // B4 consumes 16-byte records directly. B5 walks 64-byte
                     // extended records and projects DWORDs 0/4/8 plus -1 into
@@ -5475,7 +5481,8 @@ impl Vm {
                             "無効なウィンドウハンドルが指定されました".into(),
                         ));
                     }
-                    let stride = if id == 0xb4 { 16 } else { 64 };
+                    let extended = id == 0xb5;
+                    let stride = if extended { 64 } else { 16 };
                     let byte_len = count as usize * stride;
                     let _ = self.resolve_range(records_ptr, byte_len)?;
                     let mut records = Vec::with_capacity(count as usize);
@@ -5485,7 +5492,7 @@ impl Vm {
                             x: self.read_int(base, 2)? as i32,
                             y: self.read_int(base.wrapping_add(4), 2)? as i32,
                             bitmap: self.read_int(base.wrapping_add(8), 2)? as i32,
-                            parameter: if id == 0xb4 {
+                            parameter: if !extended {
                                 self.read_int(base.wrapping_add(12), 2)? as i32
                             } else {
                                 -1
@@ -6905,7 +6912,17 @@ impl Vm {
                             // not a base cancellation. Item procedures ignore it.
                             let completion = api.poll_native_selection(selection_id, &callbacks, !self.procedure_alive(terminal));
                             let Some(completion) = completion else { return Some(VmStopReason::WaitingForProcedure); };
-                            for value in &completion.values[..completion.count] { self.push_value(Value::Int(*value)); }
+                            let mut values = completion.values;
+                            if self.native_abi_profile == NativeAbiProfile::WaveMaster
+                                && installed.source_opcode == (NativeOpcode { group: 0x90, id: 0xb0 })
+                                && completion.count == 3
+                            {
+                                // 40C464 pushes selected index, then pointer X and Y.
+                                values.rotate_right(1);
+                            }
+                            for value in &values[..completion.count] {
+                                self.push_value(Value::Int(*value));
+                            }
                             self.thread.clear_current_procedure();
                             return None;
                         }
@@ -7052,6 +7069,10 @@ impl Vm {
             args.push(self.pop_value()?);
         }
         args.reverse();
+        if self.native_abi_profile == NativeAbiProfile::WaveMaster && (group, id) == (0xa0, 0x11) {
+            // WaveMaster takes a channel and an integer playback flag here.
+            return Ok(args);
+        }
         // The handlers' `char *` arguments (sub_48EA40) reach the host as
         // text whatever produced the pointer.
         let encoding = if matches!(group, 0x90..=0x92) {
@@ -12104,6 +12125,7 @@ impl Vm {
 
     fn normalize_sound_string_args(&mut self, group: u8, id: u16) -> VmResult<()> {
         let positions_from_top: &[usize] = match (group, id) {
+            (0xa0, 0x11) if self.native_abi_profile == NativeAbiProfile::WaveMaster => &[],
             (0xa0, 0x11) => &[2, 3],
             // funcs_487CFE[0x12] -> sub_487280 converts source arguments
             // 2/3/4 through sub_48DF50. They are archive, diagnostic name,
@@ -18437,6 +18459,18 @@ mod tests {
         assert_eq!(report.stop_reason, VmStopReason::Completed);
         assert_eq!(vm.stack, [Value::Int(0)]);
         assert_eq!(vm.read_int(destination, 2).unwrap(), 9);
+    }
+
+    #[test]
+    fn wave_master_bgm_control_preserves_integer_arguments() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::WaveMaster);
+        vm.stack.extend([Value::Int(2), Value::Int(1)]);
+
+        vm.normalize_sound_string_args(0xa0, 0x11).unwrap();
+        let args = vm.take_dispatch_call_frame(0xa0, 0x11).unwrap();
+
+        assert_eq!(args, [Value::Int(2), Value::Int(1)]);
     }
 
     #[test]

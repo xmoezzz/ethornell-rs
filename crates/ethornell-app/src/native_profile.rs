@@ -11,6 +11,7 @@ struct Capabilities {
     sound: Option<usize>,
     display_modes: Option<[(i32,i32);16]>,
     modern_tags: bool,
+    wave_master: bool,
     fused_bp: bool,
     legacy_dispatch_with_bp76: bool,
     legacy_graph_extensions: bool,
@@ -430,6 +431,46 @@ fn versions_compatible(detected: NativeVersion, companion: NativeVersion) -> boo
     engine_ok && compat_ok
 }
 
+fn inspect_wave_master(exe: &Executable<'_>) -> Option<Capabilities> {
+    // Build 265.5 predates the Ethornell VERSIONINFO identity. Its ASCII
+    // banner and sparse x86 dispatch table identify the runtime together.
+    const BANNER: &[u8] =
+        b"Ethornell with WaveMaster - Buriko General Interpreter ver 1.00 ( build : 265.5 )\0";
+    if exe.width != 4
+        || !exe.pe.section_headers().iter().any(|section| {
+            section.Characteristics & 0x20000000 == 0
+                && exe.pe.get_section_bytes(section).is_ok_and(|data| {
+                    data.windows(BANNER.len()).any(|window| window == BANNER)
+                })
+        })
+    {
+        return None;
+    }
+    let tables = exe.tables(
+        &[0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 12, 0x40, 0x41, 0x70, 0x71, 0x80, 0x90, 0xa0],
+        &[7, 0x3d, 0x76, 0x81, 0x91, 0x92, 0xb0, 0xc0, 0xff],
+    );
+    let [table] = tables.as_slice() else { return None };
+    // BP04 at 416FA0 tags frame-relative addresses with 0x10000000.
+    let push_frame = exe.code(table[4])?.get(..40)?;
+    if !push_frame.windows(5).any(|bytes| bytes == [0x0d, 0, 0, 0, 0x10]) {
+        return None;
+    }
+    Some(Capabilities {
+        version: NativeVersion { engine: Some([1, 0, 265, 5]), compatibility: None },
+        regions: None,
+        // A0:20 calls the SE channel validator at 41EE10, which accepts 0..15.
+        sound: Some(16),
+        display_modes: None,
+        modern_tags: false,
+        wave_master: true,
+        fused_bp: false,
+        legacy_dispatch_with_bp76: false,
+        legacy_graph_extensions: false,
+        legacy_utf8_strings: false,
+    })
+}
+
 fn inspect_image(bytes: &[u8]) -> Result<InspectOutcome> {
     let Ok(pe) = pelite::PeFile::from_bytes(bytes) else { return Ok(InspectOutcome::Ignored) };
     if pe.section_headers().as_slice().len() > 96
@@ -441,6 +482,15 @@ fn inspect_image(bytes: &[u8]) -> Result<InspectOutcome> {
             > bytes.len() as u64 * 2
     {
         return Ok(InspectOutcome::Ignored);
+    }
+    if let pelite::Wrap::T32(header) = pe.optional_header()
+        && let Some(caps) = inspect_wave_master(&Executable {
+            pe,
+            base: u64::from(header.ImageBase),
+            width: 4,
+        })
+    {
+        return Ok(InspectOutcome::Detected(caps));
     }
     let Ok(resources) = pe.resources() else { return Ok(InspectOutcome::Ignored) };
     let Ok(version) = resources.version_info() else { return Ok(InspectOutcome::Ignored) };
@@ -556,6 +606,7 @@ fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Insp
         sound: bound,
         display_modes: exe.display_modes(),
         modern_tags,
+        wave_master: false,
         fused_bp,
         legacy_dispatch_with_bp76: !modern_tags && has_bp76,
         legacy_graph_extensions: exe.legacy_graph_extensions(),
@@ -809,6 +860,9 @@ pub(super) fn apply(
     if let Some(channels) = caps.sound {
         profile.se_channels = channels;
     }
+    if caps.wave_master {
+        profile.abi = ethornell_vm::NativeAbiProfile::WaveMaster;
+    }
     profile.modern_pointer_tags = caps.modern_tags;
     if caps.legacy_graph_extensions && profile.abi == ethornell_vm::NativeAbiProfile::Tayutama {
         profile.abi = ethornell_vm::NativeAbiProfile::Anipani;
@@ -865,6 +919,7 @@ mod tests {
             sound: None,
             display_modes: None,
             modern_tags: false,
+            wave_master: false,
             fused_bp: false,
             legacy_dispatch_with_bp76: false,
             legacy_graph_extensions: false,

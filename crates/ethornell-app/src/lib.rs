@@ -10814,6 +10814,11 @@ impl RuntimeEngine {
                 let mut api = RuntimeTraceApi::new_with_native_root(manager, native_root);
                 api.configure_native_sound_channels(profile.se_channels);
                 api.bp_profile=profile.abi;
+                if profile.abi == ethornell_vm::NativeAbiProfile::WaveMaster {
+                    // BGI 1.00 build 265.5 creates an 800x600 client at 413B48.
+                    (api.screen_width, api.screen_height) = (800, 600);
+                    api.apply_windowed_client_size();
+                }
                 api.getchar_layout = profile.getchar_layout();
                 api.modern_gradient_blur = profile.modern_gradient_blur;
                 api.extended_icon_item_draw_disable = profile.extended_icon_item_draw_disable;
@@ -28684,32 +28689,31 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 // (unsigned) or the size is fatal.
                 let height = pop_int_value(stack).unwrap_or_default();
                 let width = pop_int_value(stack).unwrap_or_default();
+                let wave_master = self.bp_profile == ethornell_vm::NativeAbiProfile::WaveMaster;
+                let window_slots = if wave_master { 8 } else { 16 };
                 if self
                     .graph_surfaces
                     .keys()
                     .filter(|handle| Self::is_window_surface_handle(**handle))
                     .count()
-                    >= 16
+                    >= window_slots
                 {
                     return Err(ethornell_vm::VmError::Runtime(
                         "これ以上、ウィンドウオブジェクトを生成することはできません".into(),
                     ));
                 }
-                let native_width = if (width as u32) < 32 {
-                    (width as u32).wrapping_mul(32)
+                let dimensions = if wave_master {
+                    // 40E4B0 -> 407860 takes both dimensions in 32-pixel tiles.
+                    ((1..=32).contains(&width) && (1..=24).contains(&height))
+                        .then(|| (width * 32, height * 32))
                 } else {
-                    width as u32
+                    let native_width = if (width as u32) < 32 { width * 32 } else { width };
+                    let native_height = if (height as u32) < 20 { height * 32 } else { height };
+                    ((1..=1920).contains(&native_width) && (1..=32768).contains(&native_height))
+                        .then_some((native_width, native_height))
                 };
-                let native_height = if (height as u32) < 20 {
-                    (height as u32).wrapping_mul(32)
-                } else {
-                    height as u32
-                };
-                let valid = native_width.wrapping_sub(1) <= 0x77F
-                    && native_height.wrapping_sub(1) <= 0x7FFF;
-                let handle = valid
-                    .then(|| self.alloc_window_surface(native_width as i32, native_height as i32))
-                    .flatten();
+                let handle = dimensions
+                    .and_then(|(width, height)| self.alloc_window_surface(width, height));
                 let Some(handle) = handle else {
                     return Err(ethornell_vm::VmError::Runtime(format!(
                         "無効なウィンドウ幅 [ {width} , {height} ] が指定されました"
