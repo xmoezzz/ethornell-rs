@@ -284,11 +284,15 @@ impl HostRuntime {
         if config.gbk && encoding.nls.is_none() {
             encoding.nls = Some(TextEncoding::Gbk);
         }
+        let manager = policy.open_manager_with_encoding(encoding.system())?;
+        let (manager, scenario_encoding) = file_policy::scope(&policy, || {
+            super::native_profile::select_native_bootstrap(&manager)
+        })?;
+        encoding.apply_native_locale(scenario_encoding);
         #[cfg(target_os = "ios")]
         let font_fallback = FontFallback::ios(encoding.scenario() == encoding_rs::GBK, config.strict);
         #[cfg(not(target_os = "ios"))]
         let font_fallback = FontFallback::default();
-        let manager = policy.open_manager_with_encoding(encoding.system())?.for_native_bootstrap(None)?;
         let font = match (config.font_data, config.font_path.as_deref()) {
             (Some(bytes), _) => {
                 ethornell_render::FontProvider::load_bytes(bytes, config.font_face_index)?

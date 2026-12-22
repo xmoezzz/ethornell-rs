@@ -27,9 +27,16 @@ nls = "gbk"
   choices, and resource references stored there. It inherits `system_nls`
   when omitted.
 
-Supported code pages are `sjis`, `gbk`, and `utf8`. The engine reads the
+Supported code pages are `sjis`, `gbk`, `big5`, and `utf8`. The engine reads the
 configured code page directly. A missing file uses the defaults. A malformed
 configuration or unsupported code page is a startup error.
+
+The localized LOVEPICAL-POPPY! launchers declare their edition through the
+`InitUtility_*` import from `util.dll`. The CN and TC editions use CP936 and
+CP950 for graph text and as the fallback for `nls`. The runtime exposes the
+selected archives under their untagged names when the script enumerates and
+registers composite archives. BP control strings and ARC entry names retain
+the configured `system_nls`.
 
 Native execution retains BCS bytes at their original offsets. Typed reads
 decode those bytes with `nls`, and guest string and block copies carry the

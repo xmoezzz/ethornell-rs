@@ -183,6 +183,19 @@ impl ResourceManager {
         self.view.as_ref().map(|view| view.language)
     }
 
+    /// Return the untagged name exposed by the selected language view.
+    pub fn localized_archive_alias(&self, name: &str) -> Option<String> {
+        let view = self.view.as_ref()?;
+        let key = archive_name_key(name);
+        let (family, _, _) = tagged(&key)?;
+        let index = self.inner.archive_by_name.get(&key)?;
+        (view.aliases.get(&family)?.first()? == index).then_some(family)
+    }
+
+    pub fn is_language_tagged_archive(name: &str) -> bool {
+        tagged(&archive_name_key(name)).is_some()
+    }
+
     pub(super) fn in_archive_family<T>(
         &self,
         name: &str,

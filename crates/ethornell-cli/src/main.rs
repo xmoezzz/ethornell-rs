@@ -32,7 +32,7 @@ struct Cli {
     /// the program), a folder dialog asks for one; a folder dropped on the
     /// program arrives here.
     game: Option<PathBuf>,
-    /// BCS text encoding: sjis, gbk, or utf8. Overrides config.toml and ETHORNELL_TEXT_ENCODING.
+    /// BCS text encoding: sjis, gbk, big5, or utf8. Overrides config.toml and ETHORNELL_TEXT_ENCODING.
     #[arg(long, global = true)]
     text_encoding: Option<ethornell_app::TextEncoding>,
     /// Rasterize game text at high resolution. Overrides the macOS launcher setting.

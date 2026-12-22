@@ -350,9 +350,9 @@ impl NativeProfileResolution {
 pub fn game_bp_profile(manager: &ResourceManager) -> Result<NativeProfileResolution> {
     // Inspection also accepts archive sets without an IPL. Use the same
     // language view as startup whenever the set does provide one.
-    let view = manager
-        .for_native_bootstrap(manager.archive_language())
-        .ok();
+    let view = native_profile::select_native_bootstrap(manager)
+        .ok()
+        .map(|(manager, _)| manager);
     let manager = view.as_ref().unwrap_or(manager);
     let bootstrap = manager
         .find_in_archive("system.arc", "ipl._bp")
@@ -652,10 +652,16 @@ fn prepare_game(config: &AppConfig) -> Result<PreparedGame> {
             "game resource scan complete"
         );
     }
-    let encoding = GameEncodings::read(config.game_root.path())?
+    let mut encoding = GameEncodings::read(config.game_root.path())?
         .with_desktop_override(config.text_encoding)?;
     let manager = encoding.open_game(config.game_root.path())?;
-    let manager = if config.script.is_none() { manager.for_native_bootstrap(None)? } else { manager };
+    let manager = if config.script.is_none() {
+        let (manager, scenario_encoding) = native_profile::select_native_bootstrap(&manager)?;
+        encoding.apply_native_locale(scenario_encoding);
+        manager
+    } else {
+        manager
+    };
     tracing::info!(
         archives = manager.archives().archives.len(),
         resources = manager.resource_count(),
@@ -24907,9 +24913,28 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
         max_count: usize,
     ) -> Vec<String> {
         if let Some(policy) = file_policy::active() {
-            return policy
-                .enumerate_user(&user_files::native_enumeration_pattern(pattern), recursive, max_count, false)
-                .unwrap_or_default();
+            let scoped = user_files::native_enumeration_pattern(pattern);
+            let Ok(mut files) = policy.enumerate_user(&scoped, recursive, max_count, false) else {
+                return Vec::new();
+            };
+            if let Some(relative) = scoped.strip_prefix("bgi-resource/") {
+                let path = Path::new(relative);
+                if let Some(file_pattern) = path.file_name().and_then(|name| name.to_str()) {
+                    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+                    let directory = self.manager.archives().root.join(parent);
+                    merge_localized_archive_names(
+                        &self.manager,
+                        &directory,
+                        file_pattern,
+                        recursive,
+                        &mut files,
+                    );
+                    if max_count != 0 {
+                        files.truncate(max_count);
+                    }
+                }
+            }
+            return files;
         }
         let normalized = pattern.replace('\\', "/");
         let pattern_path = Path::new(&normalized);
@@ -24930,6 +24955,7 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
         };
         let mut files = Vec::new();
         enumerate_matching_files(&root, &root, file_pattern, recursive, max_count, &mut files);
+        merge_localized_archive_names(&self.manager, &root, file_pattern, recursive, &mut files);
         files.sort_by_key(|name| name.to_ascii_lowercase());
         if max_count != 0 {
             files.truncate(max_count);
@@ -32129,14 +32155,9 @@ fn find_runtime_resource(
         // Target sub_406AF0 accepts an empty entry name and resolves the first
         // entry in the named archive. Small data archives such as
         // data10000.arc rely on this to expose their sole SDC payload.
-        manager.first_in_archive(archive).or_else(|| {
-            manager.archives().archives.iter().find_map(|candidate| {
-                let name = candidate.path.file_name()?.to_str()?;
-                bgi_xxx_pattern_matches(archive, name)
-                    .then(|| manager.first_in_archive(name))
-                    .flatten()
-            })
-        })
+        manager
+            .first_in_archive(archive)
+            .or_else(|| find_wildcard_archive_resource(manager, archive, file))
     } else {
         manager
             .find_in_archive(archive, file)
@@ -32152,12 +32173,60 @@ fn find_wildcard_archive_resource(
     if !archive.to_ascii_lowercase().contains("xxx") {
         return None;
     }
+    let explicit = ResourceManager::is_language_tagged_archive(archive);
     manager.archives().archives.iter().find_map(|candidate| {
         let name = candidate.path.file_name()?.to_str()?;
-        bgi_xxx_pattern_matches(archive, name)
-            .then(|| manager.find_in_archive(name, file))
-            .flatten()
+        let alias = manager.localized_archive_alias(name);
+        let lookup = alias
+            .as_deref()
+            .filter(|alias| bgi_xxx_pattern_matches(archive, alias));
+        let name = lookup.or_else(|| {
+            (manager.archive_language().is_none()
+                || explicit
+                || !ResourceManager::is_language_tagged_archive(name))
+                .then_some(name)
+                .filter(|name| bgi_xxx_pattern_matches(archive, name))
+        })?;
+        if file.trim().is_empty() {
+            manager.first_in_archive(name)
+        } else {
+            manager.find_in_archive(name, file)
+        }
     })
+}
+
+fn merge_localized_archive_names(
+    manager: &ResourceManager,
+    directory: &Path,
+    pattern: &str,
+    recursive: bool,
+    files: &mut Vec<String>,
+) {
+    if manager.archive_language().is_none() || ResourceManager::is_language_tagged_archive(pattern) {
+        return;
+    }
+    let mut aliases = manager
+        .archives()
+        .archives
+        .iter()
+        .filter_map(|archive| {
+            let relative = archive.path.strip_prefix(directory).ok()?;
+            let parent = relative.parent()?;
+            if !recursive && !parent.as_os_str().is_empty() {
+                return None;
+            }
+            let name = relative.file_name()?.to_str()?;
+            let alias = manager.localized_archive_alias(name)?;
+            windows_wildcard_matches(pattern, &alias)
+                .then(|| parent.join(alias).to_string_lossy().replace('/', "\\"))
+        })
+        .peekable();
+    if aliases.peek().is_none() {
+        return;
+    }
+    files.extend(aliases);
+    files.sort_by_key(|name| name.to_ascii_lowercase());
+    files.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
 }
 
 fn enumerate_matching_files(

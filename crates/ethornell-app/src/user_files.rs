@@ -20,6 +20,19 @@ pub(crate) fn indexed_archive_entry(
     if normalized.starts_with("bgi-resource/") && named_archive(relative) {
         return find_runtime_resource(manager, relative, entry);
     }
+    if manager.archive_language().is_some()
+        && let Some(found) = manager.archives().archives.iter().find_map(|index| {
+            let path = index.path.strip_prefix(&manager.archives().root).ok()?;
+            let alias = manager.localized_archive_alias(path.file_name()?.to_str()?)?;
+            let virtual_path = path.with_file_name(alias);
+            if !virtual_path.to_string_lossy().replace('\\', "/").eq_ignore_ascii_case(relative) {
+                return None;
+            }
+            manager.find_in_archive_path(&index.path, entry)
+        })
+    {
+        return Some(found);
+    }
     let index = manager.archives().archives.iter().find(|index| {
         index.path.strip_prefix(&manager.archives().root).is_ok_and(|path| {
             path.to_string_lossy().replace('\\', "/").eq_ignore_ascii_case(relative)
@@ -880,6 +893,68 @@ mod tests {
         assert!(runtime_file_exists(&manager, "", "loose-marker"));
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn wildcard_archive_uses_the_selected_language_family() {
+        use ethornell_archive::ArchiveLanguage;
+
+        let root = temporary_root("localized-wildcard-archive");
+        let write_archive = |path: &str, name: &str, payload: &[u8]| {
+            let mut bytes = b"BURIKO ARC20".to_vec();
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            let mut entry = [0; 0x80];
+            entry[..name.len()].copy_from_slice(name.as_bytes());
+            entry[0x64..0x68].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&entry);
+            bytes.extend_from_slice(payload);
+            std::fs::write(root.join(path), bytes).unwrap();
+        };
+        write_archive("system.cn.arc", "ipl._bp", b"bootstrap");
+        write_archive("system.en.arc", "ipl._bp", b"bootstrap");
+        std::fs::create_dir(root.join("Archive")).unwrap();
+        write_archive("Archive/data01250.cn.arc", "MakerLogo", b"selected");
+        write_archive("Archive/data01250.en.arc", "MakerLogo", b"other");
+        write_archive("Archive/data01450.arc", "SharedResource", b"shared");
+        let manager = ResourceManager::open_game(&root)
+            .unwrap()
+            .for_native_bootstrap(Some(ArchiveLanguage::SimplifiedChinese))
+            .unwrap();
+
+        assert!(runtime_file_exists(&manager, "data01xxx.arc", "MakerLogo"));
+        for entry in ["MakerLogo", ""] {
+            assert_eq!(
+                read_runtime_bytes(&manager, "data01xxx.arc", entry).as_deref(),
+                Some(b"selected".as_slice())
+            );
+        }
+        assert_eq!(
+            read_runtime_bytes(&manager, "data01xxx.arc", "SharedResource").as_deref(),
+            Some(b"shared".as_slice())
+        );
+        assert_eq!(
+            read_runtime_bytes(&manager, "data01xxx.en.arc", "MakerLogo").as_deref(),
+            Some(b"other".as_slice())
+        );
+        let entry = indexed_archive_entry(&manager, "Archive\\data01250.arc", "MakerLogo").unwrap();
+        assert_eq!(manager.read_by_entry_raw(&entry).unwrap(), b"selected");
+        assert!(
+            indexed_archive_entry(&manager, "Other\\data01250.arc", "MakerLogo").is_none()
+        );
+        let mut api = crate::RuntimeTraceApi::new(manager.clone());
+        assert_eq!(
+            ethornell_vm::SysApi::enumerate_user_files(&mut api, "Archive\\data0????.arc", false, 10),
+            ["data01250.arc", "data01450.arc"]
+        );
+        let english = manager.for_native_bootstrap(Some(ArchiveLanguage::English)).unwrap();
+        assert_eq!(
+            read_runtime_bytes(&english, "data01xxx.arc", "MakerLogo").as_deref(),
+            Some(b"other".as_slice())
+        );
+        drop(api);
+        drop(english);
+        drop(manager);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

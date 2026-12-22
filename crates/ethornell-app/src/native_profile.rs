@@ -783,17 +783,13 @@ fn read_executable(
     (bytes.len() as u64 <= remaining).then_some(bytes)
 }
 
-pub(super) fn apply(
-    manager: &ResourceManager,
-    profile: &mut NativeRuntimeProfile,
-) -> Result<ProfileInspection> {
-    let policy = file_policy::active();
-    let mut names = if let Some(policy) = &policy {
+fn executable_names(root: &Path, policy: Option<&file_policy::FilePolicy>) -> Vec<String> {
+    let mut names = if let Some(policy) = policy {
         policy
             .enumerate("bgi-resource/*.exe", false, 16, false)
             .unwrap_or_default()
     } else {
-        std::fs::read_dir(&manager.archives().root)
+        std::fs::read_dir(root)
             .into_iter()
             .flatten()
             .flatten()
@@ -810,6 +806,90 @@ pub(super) fn apply(
             || name == "bgiforinstalling.exe")
     });
     names.sort();
+    names
+}
+
+fn imported_archive_language(bytes: &[u8]) -> Option<ethornell_archive::ArchiveLanguage> {
+    use pelite::pe32::{Pe, imports::Import};
+
+    let pelite::Wrap::T32(exe) = pelite::PeFile::from_bytes(bytes).ok()? else {
+        return None;
+    };
+    let mut languages = exe
+        .imports()
+        .ok()?
+        .into_iter()
+        .filter(|library| {
+            library
+                .dll_name()
+                .is_ok_and(|name| name.as_ref().eq_ignore_ascii_case(b"util.dll"))
+        })
+        .filter_map(|library| library.int().ok())
+        .flatten()
+        .filter_map(|import| {
+            let Import::ByName { name, .. } = import.ok()? else {
+                return None;
+            };
+            let symbol = std::str::from_utf8(name.as_ref()).ok()?;
+            let tag = symbol.strip_prefix("InitUtility_")?.strip_suffix('_')?;
+            ethornell_archive::ArchiveLanguage::from_tag(tag)
+        });
+    let first = languages.next()?;
+    languages.all(|language| language == first).then_some(first)
+}
+
+pub(super) fn select_native_bootstrap(
+    manager: &ResourceManager,
+) -> Result<(ResourceManager, Option<TextEncoding>)> {
+    use ethornell_archive::ArchiveLanguage;
+
+    let fallback = manager.for_native_bootstrap(manager.archive_language())?;
+    if manager.archive_language().is_some() || fallback.archive_language().is_none() {
+        return Ok((fallback, None));
+    }
+    // The publisher's regional launchers import a locale-specific entry from
+    // util.dll. All editions can ship the same tagged archives.
+    let root = &manager.archives().root;
+    let policy = file_policy::active();
+    let mut remaining = EXECUTABLE_INSPECTION_BUDGET;
+    let mut languages = executable_names(root, policy.as_ref())
+        .into_iter()
+        .filter_map(|name| {
+            let bytes = read_executable(root, policy.as_ref(), &name, remaining)?;
+            remaining = remaining.saturating_sub(bytes.len() as u64);
+            imported_archive_language(&bytes)
+        });
+    let Some(language) = languages.next() else {
+        return Ok((fallback, None));
+    };
+    if languages.any(|other| other != language) {
+        return Ok((fallback, None));
+    }
+    match manager.for_native_bootstrap(Some(language)) {
+        Ok(selected) => {
+            // The CN and TC publisher builds use CP936 and CP950 respectively
+            // for localized scenario strings. BP control strings retain CP932.
+            let scenario_encoding = match language {
+                ArchiveLanguage::SimplifiedChinese => Some(TextEncoding::Gbk),
+                ArchiveLanguage::TraditionalChinese => Some(TextEncoding::Big5),
+                _ => None,
+            };
+            tracing::info!(?language, ?scenario_encoding, "selected the archive language declared by the executable");
+            Ok((selected, scenario_encoding))
+        }
+        Err(error) => {
+            tracing::warn!(?language, %error, "executable archive language is unavailable");
+            Ok((fallback, None))
+        }
+    }
+}
+
+pub(super) fn apply(
+    manager: &ResourceManager,
+    profile: &mut NativeRuntimeProfile,
+) -> Result<ProfileInspection> {
+    let policy = file_policy::active();
+    let names = executable_names(&manager.archives().root, policy.as_ref());
     let mut remaining = EXECUTABLE_INSPECTION_BUDGET;
     let detected = resolve_capabilities(names, |name| {
         let Some(bytes) = read_executable(&manager.archives().root, policy.as_ref(), name, remaining)
