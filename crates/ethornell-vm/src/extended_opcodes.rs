@@ -185,7 +185,7 @@ impl Vm {
 
     pub(super) fn execute_legacy_3d(&mut self, id: u8) -> VmResult<Option<Value>> {
         if let Some(result) = self.execute_network(id)? { return Ok(Some(result)); }
-        if matches!(id,0x62|0x63|0x71|0x7b) && !matches!(self.native_abi_profile,
+        if matches!(id,0x62|0x63|0x71|0x7b) && !matches!(self.native_abi.logic,
             crate::NativeAbiProfile::Anipani | crate::NativeAbiProfile::ModernFused) {
             return Err(VmError::UnknownDispatch {group:0xd0,id:id as u16});
         }

@@ -18,8 +18,7 @@ pub struct NativeCallAbi {
     pub raw_descriptor_bit8: bool,
 }
 
-/// Runtime dispatch profile. The default is the recovered 695-handler table;
-/// later profiles are explicit session configuration, not encoding selection.
+/// Named API preset or source table for one dispatch group.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NativeAbiProfile {
     #[default]
@@ -35,6 +34,64 @@ pub enum NativeAbiProfile {
     /// version resource's Compatibility 1.72 alone does not select this
     /// profile.
     ModernFused,
+}
+
+/// Session dispatch tables. A named API set initializes all groups, then
+/// independently verified tables can be replaced without changing BP decoding.
+/// The 0x92 window/text table is distinct from the 0x90/0x91 drawing tables.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NativeAbi {
+    pub bp: NativeAbiProfile,
+    pub system: NativeAbiProfile,
+    pub graph90: NativeAbiProfile,
+    pub graph91: NativeAbiProfile,
+    pub text: NativeAbiProfile,
+    pub sound: NativeAbiProfile,
+    pub user: NativeAbiProfile,
+    pub logic: NativeAbiProfile,
+    pub debug: NativeAbiProfile,
+}
+
+impl From<NativeAbiProfile> for NativeAbi {
+    fn from(profile: NativeAbiProfile) -> Self {
+        Self {
+            bp: profile,
+            system: profile,
+            graph90: profile,
+            graph91: profile,
+            text: profile,
+            sound: profile,
+            user: profile,
+            logic: profile,
+            debug: profile,
+        }
+    }
+}
+
+impl NativeAbi {
+    pub const fn for_group(self, group: u8) -> NativeAbiProfile {
+        match group {
+            0x80 | 0x81 => self.system,
+            0x90 => self.graph90,
+            0x91 => self.graph91,
+            0x92 => self.text,
+            0xa0 => self.sound,
+            0xb0 | 0xc0 => self.user,
+            0xd0 => self.logic,
+            0xe0 => self.debug,
+            _ => self.bp,
+        }
+    }
+
+    pub fn lookup(self, group: u8, id: u16) -> Option<NativeCallAbi> {
+        lookup_profile(self.for_group(group), group, id)
+    }
+
+    pub fn arg_count(self, group: u8, id: u16) -> Option<usize> {
+        self.lookup(group, id)
+            .map(|call| call.argc)
+            .or_else(|| crate::calls::known_call_arg_count(group, id))
+    }
 }
 
 /// BP 6C pushes the byte count first in engines with the four-result handler.
@@ -533,6 +590,51 @@ pub fn installs_procedure(group: u8, id: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presets_preserve_every_dispatch_slot() {
+        use NativeAbiProfile::*;
+        for preset in [Tayutama, WaveMaster, Amachoco, Anipani, HoukagoFd, HaremKingdom, Modern, ModernFused] {
+            let abi = NativeAbi::from(preset);
+            for group in [0x7f, 0x80, 0x81, 0x90, 0x91, 0x92, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0] {
+                for id in 0..=255 {
+                    assert_eq!(abi.lookup(group, id), lookup_profile(preset, group, id));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_tables_do_not_enable_fused_bp_or_change_adjacent_groups() {
+        use NativeAbiProfile::*;
+        let abi = NativeAbi {
+            bp: Tayutama,
+            system: ModernFused,
+            graph90: WaveMaster,
+            graph91: Anipani,
+            text: HoukagoFd,
+            sound: Modern,
+            user: HaremKingdom,
+            logic: Anipani,
+            debug: ModernFused,
+        };
+        for (group, table) in [
+            (0x7f, Tayutama), (0x80, ModernFused), (0x81, ModernFused),
+            (0x90, WaveMaster), (0x91, Anipani), (0x92, HoukagoFd),
+            (0xa0, Modern), (0xb0, HaremKingdom), (0xc0, HaremKingdom),
+            (0xd0, Anipani), (0xe0, ModernFused),
+        ] {
+            assert_eq!(abi.for_group(group), table);
+            for id in 0..=255 {
+                assert_eq!(abi.lookup(group, id), lookup_profile(table, group, id));
+            }
+        }
+        assert!(abi.lookup(0x7f, 0x88).is_none());
+        assert!(abi.lookup(0x81, 0x34).unwrap().installs_procedure);
+        assert_eq!(abi.arg_count(0x90, 0x87), Some(7));
+        assert_eq!(abi.arg_count(0x91, 0x0a), Some(2));
+        assert_eq!(abi.arg_count(0x92, 0x95), Some(1));
+    }
 
     #[test]
     fn contains_every_recovered_native_handler() {

@@ -390,7 +390,7 @@ impl RuntimeTraceApi {
             .then(|| (self.system92_text_render_override as u32) & 0x00ff_ffff);
         let parsed = crate::text_anim::parse_message_markup_for_encoding(
             raw_text,&mut self.graph_defaults.ruby_registry,link_color,
-            self.bp_profile==ethornell_vm::NativeAbiProfile::ModernFused, encoding,
+            self.native_abi.text==ethornell_vm::NativeAbiProfile::ModernFused, encoding,
         );
         let mut image = self.graph_bitmap_image(bitmap)?;
         let params = crate::text_layout::LayoutParams {
@@ -1261,7 +1261,7 @@ impl RuntimeTraceApi {
             .then(|| (self.system92_text_render_override as u32) & 0x00ff_ffff);
         let next = crate::text_anim::parse_message_markup_for_encoding(
             text, &mut self.graph_defaults.ruby_registry, link_color,
-            self.bp_profile == ethornell_vm::NativeAbiProfile::ModernFused, encoding,
+            self.native_abi.text == ethornell_vm::NativeAbiProfile::ModernFused, encoding,
         );
         let mut state = self.window_text_state(Some(window));
         let (page_chars, markup) = match self.message_pages.get(&window) {

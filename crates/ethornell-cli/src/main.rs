@@ -1160,18 +1160,18 @@ fn run_vm_trace(
     } else {
         manager.read_decoded(script)?
     };
-    let (abi, layout) = ethornell_app::game_bp_profile(&manager)?.for_bp_execution()?;
+    let (abi, layout) = ethornell_app::game_bp_profile(&manager)?.for_native_execution()?;
     let program = ethornell_script::parse_bp_program_with_layout(
         Some(script.to_string()),
         &bytes,
-        abi,
+        abi.bp,
         layout,
     );
     let mut vm = ethornell_vm::Vm::new();
-    vm.set_native_abi_profile(abi);
+    vm.set_native_abi(abi);
     let mut api = VmTraceApi {
         manager,
-        abi,
+        abi: abi.bp,
         layout,
         fallback: ethornell_vm::TraceApi,
     };

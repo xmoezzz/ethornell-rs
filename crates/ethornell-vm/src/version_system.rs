@@ -273,7 +273,7 @@ impl Vm {
         group: u8,
         id: u16,
     ) -> VmResult<Option<Value>> {
-        if self.native_abi_profile == NativeAbiProfile::WaveMaster && group == 0x80 {
+        if self.native_abi.system == NativeAbiProfile::WaveMaster && group == 0x80 {
             let result = match id {
                 // 41BA70 accepts the five cursors supplied by the engine.
                 0x62 => {
@@ -309,27 +309,27 @@ impl Vm {
                 return Ok(result);
             }
         }
-        if self.native_abi_profile == NativeAbiProfile::HaremKingdom && (group, id) == (0x81, 0xb8) {
+        if self.native_abi.system == NativeAbiProfile::HaremKingdom && (group, id) == (0x81, 0xb8) {
             // BGI 1.656.3 4971F0 reads six operands and returns the first matching index.
             return Ok(Some(Value::Int(self.search_native_records(false)?)));
         }
         let legacy_conversion = group == 0x81
             && id == 0x21
             && matches!(
-                self.native_abi_profile,
+                self.native_abi.system,
                 NativeAbiProfile::Amachoco | NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern
             );
         let window_presentation = matches!((group, id), (0x81, 0x66 | 0x67 | 0x6c))
-            && self.native_abi_profile.supports_window_presentation_calls();
+            && self.native_abi.system.supports_window_presentation_calls();
         let sentence_table = matches!((group, id), (0x81, 0xd8 | 0xda))
-            && self.native_abi_profile.supports_incremental_sentence_tables();
+            && self.native_abi.system.supports_incremental_sentence_tables();
         if !legacy_conversion && !window_presentation && !sentence_table && !matches!(
-            self.native_abi_profile,
+            self.native_abi.system,
             NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused
         ) {
             return Ok(None);
         }
-        let modern = self.native_abi_profile == NativeAbiProfile::ModernFused;
+        let modern = self.native_abi.system == NativeAbiProfile::ModernFused;
         let probe_limit = if modern { 6 } else { 3 };
         Ok(Some(match (group, id) {
             (0x80, 0xec..=0xee) => self.execute_native_extension(api,id)?,

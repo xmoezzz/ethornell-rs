@@ -57,7 +57,7 @@ impl NativeBuffers {
 
 impl Vm {
     pub(crate) fn native_buffer(&self, handle: u32) -> Option<Buffer> {
-        if self.native_abi_profile != NativeAbiProfile::ModernFused {
+        if self.native_abi.bp != NativeAbiProfile::ModernFused {
             return None;
         }
         self.system81_shared

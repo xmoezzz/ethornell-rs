@@ -6,8 +6,7 @@ use ethornell_image::{
     raw_bgi_native_bitmap_format,
 };
 use ethornell_render::{RenderCommand, Renderer, TextStyleSpan, TextureHandle};
-use ethornell_script::calls::known_call_arg_count;
-use ethornell_script::native_abi::GetcharLayout;
+use ethornell_script::native_abi::{GetcharLayout, NativeAbi};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -286,7 +285,7 @@ struct NativeRuntimeProfile {
     known_getchar_layout: Option<GetcharLayout>,
     archive_enumeration_success_status: Option<i32>,
     extended_icon_item_draw_disable: Option<bool>,
-    abi: ethornell_vm::NativeAbiProfile,
+    abi: NativeAbi,
     se_channels: usize,
     modern_gradient_blur: bool,
     modern_pointer_tags: bool,
@@ -301,7 +300,7 @@ impl Default for NativeRuntimeProfile {
             known_getchar_layout: None,
             archive_enumeration_success_status: None,
             extended_icon_item_draw_disable: None,
-            abi: ethornell_vm::NativeAbiProfile::Tayutama,
+            abi: ethornell_vm::NativeAbiProfile::Tayutama.into(),
             se_channels: 64,
             modern_gradient_blur: false,
             modern_pointer_tags: false,
@@ -313,8 +312,20 @@ impl Default for NativeRuntimeProfile {
 }
 
 impl NativeRuntimeProfile {
+    fn configure_api(self, api: &mut RuntimeTraceApi) {
+        api.native_abi = self.abi;
+        api.getchar_layout = self.getchar_layout();
+        api.configure_native_sound_channels(self.se_channels);
+        api.modern_gradient_blur = self.modern_gradient_blur;
+        api.extended_icon_item_draw_disable = self.extended_icon_item_draw_disable;
+        if let Some(sizes) = self.display_modes {
+            api.display_mode_sizes = sizes.map(Some);
+            api.display_mode_limit = 16;
+        }
+    }
+
     fn getchar_layout(self) -> GetcharLayout {
-        self.known_getchar_layout.unwrap_or_else(|| self.abi.getchar_layout())
+        self.known_getchar_layout.unwrap_or_else(|| self.abi.bp.getchar_layout())
     }
 }
 
@@ -337,10 +348,15 @@ impl NativeProfileResolution {
         if let Some(error) = self.missing_layout {
             tracing::warn!(%error, "using the default BP grammar for inspection");
         }
-        (self.profile.abi, self.profile.getchar_layout())
+        (self.profile.abi.bp, self.profile.getchar_layout())
     }
 
     pub fn for_bp_execution(self) -> Result<(ethornell_vm::NativeAbiProfile, GetcharLayout)> {
+        self.for_native_execution().map(|(abi, layout)| (abi.bp, layout))
+    }
+
+    /// Use the complete table selection for execution, including nested modules.
+    pub fn for_native_execution(self) -> Result<(NativeAbi, GetcharLayout)> {
         let (profile, _) = self.confirm()?;
         Ok((profile.abi, profile.getchar_layout()))
     }
@@ -445,7 +461,7 @@ fn resource_native_profile(manager: &ResourceManager, bootstrap: &[u8]) -> Optio
         })
     }
     let amachoco = NativeRuntimeProfile {
-        abi: ethornell_vm::NativeAbiProfile::Amachoco,
+        abi: ethornell_vm::NativeAbiProfile::Amachoco.into(),
         ..NativeRuntimeProfile::default()
     };
     let expected_title = match (bootstrap.len(), fingerprint(bootstrap)) {
@@ -458,7 +474,7 @@ fn resource_native_profile(manager: &ResourceManager, bootstrap: &[u8]) -> Optio
         // Animal Panic 48A5E0 -> 498990 -> 464000: the resource-mode
         // selector matches, without importing unrelated later text signatures.
         (7664, 0x8ba4d6240ac73523) => Some((26064, 0xec4630efb73656f1,
-            NativeRuntimeProfile { abi: ethornell_vm::NativeAbiProfile::Anipani, ..NativeRuntimeProfile::default() })),
+            NativeRuntimeProfile { abi: ethornell_vm::NativeAbiProfile::Anipani.into(), ..NativeRuntimeProfile::default() })),
         // Japanese retail release, system.arc dated 2019-12-10.
         (7536, 0xaa1f17da017b7c27) => Some((24368, 0xe221d8b4be4f097a, amachoco)),
         // Houkago Cinderella FD's validator sub_4A6C30 accepts SE 0..128.
@@ -480,7 +496,7 @@ fn resource_native_profile(manager: &ResourceManager, bootstrap: &[u8]) -> Optio
             0x2ae5953033ee96e5,
             NativeRuntimeProfile {
                 se_channels: 128,
-                abi: ethornell_vm::NativeAbiProfile::HoukagoFd,
+                abi: ethornell_vm::NativeAbiProfile::HoukagoFd.into(),
                 modern_gradient_blur: true,
                 main_code_bytes: 0x800000,
                 main_data_bytes: 0x400000,
@@ -493,7 +509,7 @@ fn resource_native_profile(manager: &ResourceManager, bootstrap: &[u8]) -> Optio
             15104,
             0x0ea897ebfe086a0a,
             NativeRuntimeProfile {
-                abi: ethornell_vm::NativeAbiProfile::HaremKingdom,
+                abi: ethornell_vm::NativeAbiProfile::HaremKingdom.into(),
                 known_getchar_layout: Some(GetcharLayout::WithByteCount),
                 ..NativeRuntimeProfile::default()
             },
@@ -507,7 +523,7 @@ fn resource_native_profile(manager: &ResourceManager, bootstrap: &[u8]) -> Optio
                 archive_enumeration_success_status: Some(0),
                 extended_icon_item_draw_disable: Some(true),
                 se_channels: 128,
-                abi: ethornell_vm::NativeAbiProfile::Modern,
+                abi: ethornell_vm::NativeAbiProfile::Modern.into(),
                 modern_gradient_blur: true,
                 modern_pointer_tags: true,
                 main_code_bytes: 0x800000,
@@ -521,7 +537,7 @@ fn resource_native_profile(manager: &ResourceManager, bootstrap: &[u8]) -> Optio
             13200, 0x23b31f6761fd962c,
             NativeRuntimeProfile {
                 se_channels: 128,
-                abi: ethornell_vm::NativeAbiProfile::Modern,
+                abi: ethornell_vm::NativeAbiProfile::Modern.into(),
                 modern_gradient_blur: true,
                 modern_pointer_tags: true,
                 main_code_bytes: 0x800000,
@@ -1780,7 +1796,7 @@ struct RuntimeTraceApi {
     system_config_input_mode: i32,
     shader_effect_enabled: bool,
     native_system: native_system::NativeSystemState,
-    bp_profile: ethornell_vm::NativeAbiProfile,
+    native_abi: NativeAbi,
     getchar_layout: GetcharLayout,
     native_user: native_user::NativeUserState,
     native_effect: native_effect::NativeEffectState,
@@ -2194,7 +2210,7 @@ impl RuntimeTraceApi {
             system_config_input_mode: 0,
             shader_effect_enabled: false,
             native_system: native_system::NativeSystemState::default(),
-            bp_profile: ethornell_vm::NativeAbiProfile::Tayutama,
+            native_abi: NativeAbi::default(),
             getchar_layout: Default::default(),
             native_user: native_user::NativeUserState::default(),
             native_effect: native_effect::NativeEffectState::default(),
@@ -3220,7 +3236,7 @@ impl RuntimeTraceApi {
             Ok(bytes) => ethornell_script::parse_bp_program_with_layout(
                 Some(key.clone()),
                 &bytes,
-                self.bp_profile,
+                self.native_abi.bp,
                 self.getchar_layout,
             ),
             Err(err) => {
@@ -10801,7 +10817,7 @@ impl RuntimeEngine {
         let program = ethornell_script::parse_bp_program_with_layout(
             Some(script.to_string()),
             bytes,
-            profile.abi,
+            profile.abi.bp,
             profile.getchar_layout(),
         );
         let mut vm = ethornell_vm::Vm::with_main_thread_regions(
@@ -10809,7 +10825,7 @@ impl RuntimeEngine {
             profile.main_data_bytes,
             4096,
         );
-        vm.set_native_abi_profile(profile.abi);
+        vm.set_native_abi(profile.abi);
         vm.set_modern_pointer_tags(profile.modern_pointer_tags);
         vm.set_archive_enumeration_success_status(profile.archive_enumeration_success_status);
         encoding.configure_vm(&mut vm);
@@ -10818,17 +10834,12 @@ impl RuntimeEngine {
             vm,
             api: {
                 let mut api = RuntimeTraceApi::new_with_native_root(manager, native_root);
-                api.configure_native_sound_channels(profile.se_channels);
-                api.bp_profile=profile.abi;
-                if profile.abi == ethornell_vm::NativeAbiProfile::WaveMaster {
+                profile.configure_api(&mut api);
+                if profile.abi.graph90 == ethornell_vm::NativeAbiProfile::WaveMaster {
                     // BGI 1.00 build 265.5 creates an 800x600 client at 413B48.
                     (api.screen_width, api.screen_height) = (800, 600);
                     api.apply_windowed_client_size();
                 }
-                api.getchar_layout = profile.getchar_layout();
-                api.modern_gradient_blur = profile.modern_gradient_blur;
-                api.extended_icon_item_draw_disable = profile.extended_icon_item_draw_disable;
-                if let Some(sizes)=profile.display_modes {api.display_mode_sizes=sizes.map(Some);api.display_mode_limit=16;}
                 api.native_dialog_presentation = native_dialog_presentation;
                 api
             },
@@ -12008,11 +12019,11 @@ mod input_tests {
     fn native_caret_status_preserves_legacy_and_fused_contracts() {
         let manager = ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
-        api.bp_profile = ethornell_vm::NativeAbiProfile::Modern;
+        api.native_abi.graph90 = ethornell_vm::NativeAbiProfile::Modern;
         let mut args = vec![Value::Int(1), Value::Int(20), Value::Int(30)];
         assert_eq!(call_graph(&mut api, 0x90, 0x9a, &mut args).unwrap(), Value::None);
         assert!(args.is_empty());
-        api.bp_profile = ethornell_vm::NativeAbiProfile::ModernFused;
+        api.native_abi.graph90 = ethornell_vm::NativeAbiProfile::ModernFused;
         let mut args = vec![Value::Int(4), Value::Int(40), Value::Int(50)];
         assert_eq!(call_graph(&mut api, 0x90, 0x9a, &mut args).unwrap(), Value::Int(1));
         assert!(args.is_empty());
@@ -15560,7 +15571,7 @@ mod input_tests {
         let args = [sprite, 0, 0, 501, 502, 256, 0, 2192, 1].map(Value::Int);
         assert!(call_graph(&mut api, 0x90, 0x58, &mut args.to_vec()).is_err());
 
-        api.bp_profile = ethornell_vm::NativeAbiProfile::Modern;
+        api.native_abi = ethornell_vm::NativeAbiProfile::Modern.into();
         assert_eq!(
             call_graph(&mut api, 0x90, 0x58, &mut args.to_vec()).unwrap(),
             Value::None
@@ -16994,7 +17005,7 @@ mod input_tests {
             let encodings = super::text_encoding::GameEncodings::read(&root).unwrap();
             let mut api = super::RuntimeTraceApi::new(encodings.open_game(&root).unwrap());
             let profile = ethornell_vm::NativeAbiProfile::ModernFused;
-            api.bp_profile = profile;
+            api.native_abi = profile.into();
             api.recreate_native_bitmap(1, 1200, 64, 2);
             api.recreate_native_bitmap(2, 1200, 64, 2);
             api.recreate_native_bitmap(3, 1200, 64, 2);
@@ -18568,7 +18579,7 @@ mod input_tests {
         let manager =
             ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
-        api.bp_profile = profile;
+        api.native_abi = profile.into();
         let window = message_window(&mut api);
         api.surface_text_states.entry(window).or_default().font_size = 28;
         // Draw a coloured sentence with a black edge, then install a wait
@@ -27063,7 +27074,7 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
             }
             _ => {}
         }
-        let consumed_args = consume_fallback_args(group, id, stack);
+        let consumed_args = consume_fallback_args(self.native_abi, group, id, stack);
         self.runtime_stubbed = true;
         tracing::warn!(
             group = format_args!("0x{group:02X}"),
@@ -28715,7 +28726,7 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 // (unsigned) or the size is fatal.
                 let height = pop_int_value(stack).unwrap_or_default();
                 let width = pop_int_value(stack).unwrap_or_default();
-                let wave_master = self.bp_profile == ethornell_vm::NativeAbiProfile::WaveMaster;
+                let wave_master = self.native_abi.graph90 == ethornell_vm::NativeAbiProfile::WaveMaster;
                 let window_slots = if wave_master { 8 } else { 16 };
                 if self
                     .graph_surfaces
@@ -31026,7 +31037,7 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 let y = pop_int_value(stack).unwrap_or_default();
                 let x = pop_int_value(stack).unwrap_or_default();
                 let mode = pop_int_value(stack).unwrap_or_default();
-                if self.bp_profile == ethornell_vm::NativeAbiProfile::ModernFused {
+                if self.native_abi.graph90 == ethornell_vm::NativeAbiProfile::ModernFused {
                     // NSM 1.686.4 sub_1400721C0 / Triple 1.687
                     // sub_140071F90 return 0x80000008; their BP wrappers
                     // translate it to success 1. An unsigned mode >4 resets
@@ -31230,7 +31241,7 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 return Ok(ethornell_vm::Value::Int(status));
             }
             _ => {
-                let consumed_args = consume_fallback_args(group, id, stack);
+                let consumed_args = consume_fallback_args(self.native_abi, group, id, stack);
                 self.runtime_stubbed = true;
                 tracing::warn!(
                     group = format_args!("0x{group:02X}"),
@@ -31856,7 +31867,7 @@ impl ethornell_vm::SoundApi for RuntimeTraceApi {
         }
         let (group, id) = (call.group(), call.id());
         let stack = call.args_mut();
-        let consumed_args = consume_fallback_args(group, id, stack);
+        let consumed_args = consume_fallback_args(self.native_abi, group, id, stack);
         self.runtime_stubbed = true;
         tracing::warn!(
             group = format_args!("0x{group:02X}"),
@@ -32003,11 +32014,12 @@ fn scenario_audio_channel(name: &str) -> i32 {
 }
 
 fn consume_fallback_args(
+    abi: NativeAbi,
     group: u8,
     id: u16,
     stack: &mut Vec<ethornell_vm::Value>,
 ) -> Vec<ethornell_vm::Value> {
-    known_call_arg_count(group, id)
+    abi.arg_count(group, id)
         .map(|count| pop_args(stack, count))
         .unwrap_or_default()
 }

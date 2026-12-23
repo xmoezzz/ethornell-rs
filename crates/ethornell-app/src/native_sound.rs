@@ -32,7 +32,7 @@ impl RuntimeTraceApi {
         }
         // 41AC70 -> 420930 controls the already loaded WaveMaster BGM.
         let wave_master_bgm_control =
-            self.bp_profile == ethornell_vm::NativeAbiProfile::WaveMaster && id == 0x11;
+            self.native_abi.sound == ethornell_vm::NativeAbiProfile::WaveMaster && id == 0x11;
         let id = if wave_master_bgm_control { 0x14 } else { id };
 
         // BGI 1.622 sub_4984C0/498510/498560/4985B0 validate as
@@ -103,7 +103,7 @@ impl RuntimeTraceApi {
                 let volume = pop_int_value(stack).unwrap_or(128);
                 let file = pop_string_value(stack).unwrap_or_default();
                 let channel = pop_int_value(stack).unwrap_or_default();
-                if self.bp_profile == ethornell_vm::NativeAbiProfile::WaveMaster {
+                if self.native_abi.sound == ethornell_vm::NativeAbiProfile::WaveMaster {
                     if let Err(error) = target_checks::volume(volume) {
                         return Some(Err(error));
                     }

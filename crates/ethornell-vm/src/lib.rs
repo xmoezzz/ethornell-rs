@@ -1,6 +1,6 @@
 use ethornell_script::{
     BpInstruction, BpOpcode, BpOperand, BpProgram,
-    calls::{known_call_arg_count, known_call_returns_value, known_call_stack_output_count},
+    calls::known_call_stack_output_count,
     native_abi,
 };
 use native_thread::{
@@ -113,7 +113,7 @@ pub const DEFAULT_COOPERATIVE_WATCHDOG_STEPS: usize = TARGET_COOPERATIVE_QUANTUM
 static NEXT_VM_TRACE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub type VmResult<T> = std::result::Result<T, VmError>;
-pub use ethornell_script::native_abi::NativeAbiProfile;
+pub use ethornell_script::native_abi::{NativeAbi, NativeAbiProfile};
 
 #[derive(Debug, thiserror::Error)]
 pub enum VmError {
@@ -2453,7 +2453,7 @@ fn placeholder_loaded_program(
 #[derive(Debug, Default)]
 pub struct Vm {
     parallel_worker_index:Option<i32>,
-    native_abi_profile: NativeAbiProfile,
+    native_abi: NativeAbi,
     archive_enumeration_success_status: Option<i32>,
     modern_pointer_tags: bool,
     trace_id: u64,
@@ -2749,7 +2749,7 @@ impl Vm {
         let mut vm = Self {
             trace_id: NEXT_VM_TRACE_ID.fetch_add(1, Ordering::Relaxed),
             operand_slots: vec![Value::Int(0); OPERAND_STACK_CAPACITY],
-            native_abi_profile: NativeAbiProfile::default(),
+            native_abi: NativeAbi::default(),
             memory: VmMemory::from_zeroed(memory),
             parked_local: None,
             heap_ptr: HEAP_OFFSET_BASE,
@@ -4065,8 +4065,8 @@ impl Vm {
                 // Modern uses the same conversion (Lovepical 4D1ED0 ->
                 // 4F5C50), while legacy 4745A0/ESchoolLife 47F1F0 compare
                 // bytes. Only the fused handler explicitly guards NULL.
-                let wide = matches!(self.native_abi_profile, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused);
-                let null_operand = self.native_abi_profile == NativeAbiProfile::ModernFused && (0..2).any(|from_top| {
+                let wide = matches!(self.native_abi.bp, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused);
+                let null_operand = self.native_abi.bp == NativeAbiProfile::ModernFused && (0..2).any(|from_top| {
                     self.operand_from_top(from_top).is_some_and(|operand| {
                         matches!(self.operand_value(operand), Value::None | Value::Int(0) | Value::Ptr(0))
                     })
@@ -4111,7 +4111,7 @@ impl Vm {
                 let kind = string.character_encoding(self.native_string_probe_limit(), self.system_encoding());
                 let bytes = &string.bytes;
                 let (width, value, double) = version_system::character_info(bytes, kind)?;
-                let layout = instruction.opcode.getchar_layout_or(self.native_abi_profile.getchar_layout());
+                let layout = instruction.opcode.getchar_layout_or(self.native_abi.bp.getchar_layout());
                 if layout == Some(native_abi::GetcharLayout::WithByteCount) {
                     self.push_value(Value::Int(width as i32));
                 }
@@ -4259,13 +4259,13 @@ impl Vm {
                 self.push_value(Value::Int(result));
             }
             BpOpcode::Known { code: 0x7f, .. } => {
-                if self.native_abi_profile == NativeAbiProfile::ModernFused {
+                if self.native_abi.bp == NativeAbiProfile::ModernFused {
                     let id=instruction.raw.get(1).copied().ok_or_else(||VmError::Runtime("missing native buffer selector".into()))?;
                     self.note_call("buffer",0x7f,id as u16);
                     api.observe_dispatch(NativeOpcode {group:0x7f,id:id as u16});
                     let result=self.execute_buffer_extension(id)?;
                     self.push_value(Value::Int(result));
-                } else if self.native_abi_profile==NativeAbiProfile::Anipani {
+                } else if self.native_abi.bp==NativeAbiProfile::Anipani {
                     // 47F9E0 is a formatted message box in 1.653, not the
                     // older five-argument resource-blend operation.
                     let argument=self.pop_string_lossy()?;
@@ -4429,7 +4429,7 @@ impl Vm {
                             .system_mode_flag = mode as u32;
                     }
                     Value::Int(i32::from(valid))
-                } else if (code,id)==(0x81,0x48) && matches!(self.native_abi_profile,NativeAbiProfile::Anipani|NativeAbiProfile::ModernFused) {
+                } else if (code,id)==(0x81,0x48) && matches!(self.native_abi.system,NativeAbiProfile::Anipani|NativeAbiProfile::ModernFused) {
                     self.execute_parallel_call(api)?;Value::None
                 } else if let Some(result) = self.try_builtin_sys_with_api(api, code, id)? {
                     if trace_events
@@ -4619,9 +4619,9 @@ impl Vm {
                     return Err(VmError::UnknownDispatch { group: code, id });
                 }
                 let wave_master_icon_batch = (code, id) == (0x90, 0xb1)
-                    && self.native_abi_profile == NativeAbiProfile::WaveMaster;
+                    && self.native_abi.graph90 == NativeAbiProfile::WaveMaster;
                 let direct_version_result = self.try_version_graph(api,code,id,trace_events)?;
-                let result = if let Some(result) = direct_version_result { result } else if (code, id) == (0x92, 0x0e) && matches!(self.native_abi_profile, NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern | NativeAbiProfile::ModernFused) {
+                let result = if let Some(result) = direct_version_result { result } else if (code, id) == (0x92, 0x0e) && matches!(self.native_abi.text, NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern | NativeAbiProfile::ModernFused) {
                     let pointer = self.pop_ptr()?;
                     let count = self.pop_int()?;
                     let name = self.pop_string_lossy()?;
@@ -4630,16 +4630,16 @@ impl Vm {
                     for index in 0..count as usize { values[index] = self.read_int(pointer.wrapping_add(index as u32 * 4), 2)? as i32; }
                     api.register_named_font_transform(&name, values)?;
                     Value::None
-                } else if (code, id) == (0x92, 0x0f) && matches!(self.native_abi_profile, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused) {
+                } else if (code, id) == (0x92, 0x0f) && matches!(self.native_abi.text, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused) {
                     let tracking = self.pop_int()?;
                     let name = self.pop_string_lossy()?;
                     api.set_named_font_tracking(&name, tracking)?;
                     Value::None
-                } else if (code, id) == (0x92, 0x95) && self.native_abi_profile.supports_window_text_extent() {
+                } else if (code, id) == (0x92, 0x95) && self.native_abi.text.supports_window_text_extent() {
                     let window = self.pop_int()?;
                     let value = api.window_last_text_extent(window).ok_or_else(|| VmError::Runtime("無効なウィンドウハンドルが指定されました".into()))?;
                     Value::Int(value)
-                } else if self.native_abi_profile.supports_graph91_resource_mode()
+                } else if self.native_abi.graph91.supports_graph91_resource_mode()
                     && (code, id) == (0x91, 0x09)
                 {
                     // amachoco.exe 48AB80 -> 464380; Harem Kingdom 48BCE0 -> 4652B0.
@@ -4650,7 +4650,7 @@ impl Vm {
                             .graph91_resource_mode = mode;
                     }
                     Value::Int(i32::from(valid))
-                } else if matches!(self.native_abi_profile, NativeAbiProfile::Amachoco | NativeAbiProfile::Anipani | NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern | NativeAbiProfile::ModernFused)
+                } else if matches!(self.native_abi.text, NativeAbiProfile::Amachoco | NativeAbiProfile::Anipani | NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern | NativeAbiProfile::ModernFused)
                     && (code, id) == (0x92, 0x99)
                 {
                     self.handle_character_widths_call(api)?
@@ -4738,7 +4738,7 @@ impl Vm {
                                 value as u32,
                             )?;
                         }
-                        if self.native_abi_profile==NativeAbiProfile::Amachoco && api.input_gate_diagnostics_enabled() && state_buffer==(FRAME_SEGMENT|self.mem_ptr.wrapping_sub(0x64)) {
+                        if self.native_abi.graph90==NativeAbiProfile::Amachoco && api.input_gate_diagnostics_enabled() && state_buffer==(FRAME_SEGMENT|self.mem_ptr.wrapping_sub(0x64)) {
                             let base=FRAME_SEGMENT|self.mem_ptr;
                             let read=|offset:u32|self.read_int(base.wrapping_sub(offset),2).unwrap_or(u32::MAX);
                             let event=read(0x70);
@@ -5984,7 +5984,7 @@ impl Vm {
                 }
                 self.normalize_user_string_args(code, id)?;
                 let inspector_result=if code==0xb0 {self.try_native_inspector(api,id)?} else {None};
-                let direct_result = if inspector_result.is_some() {inspector_result} else if (code,id)==(0xb0,0x1f) && self.native_abi_profile==NativeAbiProfile::ModernFused {
+                let direct_result = if inspector_result.is_some() {inspector_result} else if (code,id)==(0xb0,0x1f) && self.native_abi.user==NativeAbiProfile::ModernFused {
                     let property=self.pop_int()?;let handle=self.pop_int()?;let output=self.pop_ptr()?;
                     match api.native_child_window_property(handle,property) {
                         Ok(value)=>{self.write_int(output,2,value as u32)?;Some(Value::Int(0))},
@@ -6305,7 +6305,7 @@ impl Vm {
                     self.operand_slots = caller_slots;
                     self.operand_slots_synced_len = caller_synced_len;
                     builtin_result?;
-                    if known_call_returns_value(code, id) {
+                    if self.effective_output_count(code, id) != 0 {
                         let result = local_stack
                             .pop()
                             .filter(|value| *value != Value::None)
@@ -6334,7 +6334,7 @@ impl Vm {
             BpOpcode::Known { code: 0xe0, .. } => {
                 let id = instruction.raw.get(1).copied().unwrap_or_default();
                 self.note_call("debug", code, u16::from(id));
-                if id==0x20 && self.native_abi_profile==NativeAbiProfile::ModernFused {
+                if id==0x20 && self.native_abi.debug==NativeAbiProfile::ModernFused {
                     self.execute_native_object_inspector(api)?;
                 } else if !self.execute_version_diagnostic(api,id)? {self.execute_debug_inspect(id)?;}
             }
@@ -6913,7 +6913,7 @@ impl Vm {
                             let completion = api.poll_native_selection(selection_id, &callbacks, !self.procedure_alive(terminal));
                             let Some(completion) = completion else { return Some(VmStopReason::WaitingForProcedure); };
                             let mut values = completion.values;
-                            if self.native_abi_profile == NativeAbiProfile::WaveMaster
+                            if self.native_abi.graph90 == NativeAbiProfile::WaveMaster
                                 && installed.source_opcode == (NativeOpcode { group: 0x90, id: 0xb0 })
                                 && completion.count == 3
                             {
@@ -7069,7 +7069,7 @@ impl Vm {
             args.push(self.pop_value()?);
         }
         args.reverse();
-        if self.native_abi_profile == NativeAbiProfile::WaveMaster && (group, id) == (0xa0, 0x11) {
+        if self.native_abi.sound == NativeAbiProfile::WaveMaster && (group, id) == (0xa0, 0x11) {
             // WaveMaster takes a channel and an integer playback flag here.
             return Ok(args);
         }
@@ -7119,73 +7119,98 @@ impl Vm {
     fn bp_frame_tag(&self) -> u32 { if self.modern_pointer_tags { 0x2000_0000 } else { FRAME_SEGMENT } }
     fn bp_code_tag(&self) -> u32 { if self.modern_pointer_tags { 0x1000_0000 } else { CODE_SEGMENT } }
 
-    pub fn set_native_abi_profile(&mut self,profile:NativeAbiProfile) {
-        self.native_abi_profile=profile;
-        for task in &mut self.async_tasks {task.vm.set_native_abi_profile(profile);}
+    pub fn set_native_abi_profile(&mut self, profile: NativeAbiProfile) {
+        self.set_native_abi(profile.into());
     }
-    pub fn native_abi_profile(&self)->NativeAbiProfile {self.native_abi_profile}
-    fn effective_arg_count(&self,group:u8,id:u16)->Option<usize> {
-        native_abi::lookup_profile(self.native_abi_profile,group,id).map(|a|a.argc).or_else(||known_call_arg_count(group,id))
+
+    pub fn set_native_abi(&mut self, abi: NativeAbi) {
+        self.native_abi = abi;
+        for task in &mut self.async_tasks {
+            task.vm.set_native_abi(abi);
+        }
     }
-    fn effective_output_count(&self,group:u8,id:u16)->usize {
-        native_abi::lookup_profile(self.native_abi_profile,group,id).map(|a|a.stack_outputs).unwrap_or_else(||known_call_stack_output_count(group,id))
+
+    /// The BP parser's preset. Use native_abi() for native call contracts.
+    pub fn native_abi_profile(&self) -> NativeAbiProfile {
+        self.native_abi.bp
     }
-    fn effective_procedure(&self,group:u8,id:u16)->bool {
-        native_abi::lookup_profile(self.native_abi_profile,group,id).map(|a|a.installs_procedure).unwrap_or_else(||native_abi::installs_procedure(group,id))
+
+    pub fn native_abi(&self) -> NativeAbi {
+        self.native_abi
     }
-    fn effective_strict_support(&self,opcode:NativeOpcode)->bool {
+
+    fn effective_arg_count(&self, group: u8, id: u16) -> Option<usize> {
+        self.native_abi.arg_count(group, id)
+    }
+
+    fn effective_output_count(&self, group: u8, id: u16) -> usize {
+        self.native_abi
+            .lookup(group, id)
+            .map(|call| call.stack_outputs)
+            .unwrap_or_else(|| known_call_stack_output_count(group, id))
+    }
+
+    fn effective_procedure(&self, group: u8, id: u16) -> bool {
+        self.native_abi
+            .lookup(group, id)
+            .map(|call| call.installs_procedure)
+            .unwrap_or_else(|| native_abi::installs_procedure(group, id))
+    }
+
+    fn effective_strict_support(&self, opcode: NativeOpcode) -> bool {
+        let profile = self.native_abi.for_group(opcode.group);
         if (opcode.group, opcode.id) == (0xb0, 0xc5)
-            && self.native_abi_profile.supports_charset_font_enumeration()
+            && profile.supports_charset_font_enumeration()
         {
             return true;
         }
-        if matches!(self.native_abi_profile, NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused)
+        if matches!(profile, NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused)
             && (opcode.group, opcode.id) == (0xb0, 0x2a)
         {
             return true;
         }
-        if self.native_abi_profile==NativeAbiProfile::ModernFused && opcode.group==0xb0 && matches!(opcode.id,0x12|0x1b|0x1e|0x1f|0x60..=0x63|0x66..=0x68|0x6a|0x6c|0x6d|0x6f|0xc8|0xcf) {return true;}
+        if profile==NativeAbiProfile::ModernFused && opcode.group==0xb0 && matches!(opcode.id,0x12|0x1b|0x1e|0x1f|0x60..=0x63|0x66..=0x68|0x6a|0x6c|0x6d|0x6f|0xc8|0xcf) {return true;}
 
-        if matches!(self.native_abi_profile, NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused)
+        if matches!(profile, NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused)
             && matches!((opcode.group,opcode.id), (0x80,0x03|0x9f|0xec|0xed|0xee) | (0x81,0x00|0x20|0x21|0x27|0x48|0x80|0xb8|0xb9)) {return true;}
         if matches!((opcode.group, opcode.id), (0x81, 0xd8 | 0xda))
-            && self.native_abi_profile.supports_incremental_sentence_tables()
+            && profile.supports_incremental_sentence_tables()
         {
             return true;
         }
-        if self.native_abi_profile == NativeAbiProfile::ModernFused && opcode.group==0x81 && matches!(opcode.id,0x06|0x34|0x8c..=0x8f) {return true;}
+        if profile == NativeAbiProfile::ModernFused && opcode.group==0x81 && matches!(opcode.id,0x06|0x34|0x8c..=0x8f) {return true;}
         if matches!((opcode.group, opcode.id), (0x81, 0x66 | 0x67 | 0x6c))
-            && self.native_abi_profile.supports_window_presentation_calls()
+            && profile.supports_window_presentation_calls()
         {
             return true;
         }
 
         if matches!((opcode.group,opcode.id),(0x90,0xc1 | 0xcf) | (0x92,0x31 | 0x3d)) { return true; }
 
-        if self.native_abi_profile == NativeAbiProfile::ModernFused && opcode.group==0x91 && matches!(opcode.id,0x04 | 0xbc | 0xbd | 0xf8..=0xfb) { return true; }
-        if self.native_abi_profile.supports_text_line_height_record() && (opcode.group,opcode.id)==(0x92,0x94) { return true; }
-        if self.native_abi_profile == NativeAbiProfile::HaremKingdom && (opcode.group, opcode.id) == (0x81, 0xb8) { return true; }
+        if profile == NativeAbiProfile::ModernFused && opcode.group==0x91 && matches!(opcode.id,0x04 | 0xbc | 0xbd | 0xf8..=0xfb) { return true; }
+        if profile.supports_text_line_height_record() && (opcode.group,opcode.id)==(0x92,0x94) { return true; }
+        if profile == NativeAbiProfile::HaremKingdom && (opcode.group, opcode.id) == (0x81, 0xb8) { return true; }
 
-        if self.native_abi_profile != NativeAbiProfile::Tayutama && (opcode.group,opcode.id)==(0x91,0) { return true; }
-        if self.native_abi_profile.supports_graph91_resource_mode() && (opcode.group, opcode.id) == (0x91, 0x09) { return true; }
-        if self.native_abi_profile == NativeAbiProfile::Anipani && (opcode.group,opcode.id)==(0x92,0x99) { return true; }
+        if profile != NativeAbiProfile::Tayutama && (opcode.group,opcode.id)==(0x91,0) { return true; }
+        if profile.supports_graph91_resource_mode() && (opcode.group, opcode.id) == (0x91, 0x09) { return true; }
+        if profile == NativeAbiProfile::Anipani && (opcode.group,opcode.id)==(0x92,0x99) { return true; }
 
-        if self.native_abi_profile == NativeAbiProfile::Amachoco
+        if profile == NativeAbiProfile::Amachoco
             && matches!((opcode.group, opcode.id), (0x81, 0x00) | (0x92, 0x99))
         { return true; }
-        if self.native_abi_profile==NativeAbiProfile::Amachoco && opcode.group==0x81 && matches!(opcode.id,0x21|0xD8|0xDA) {return true;}
-        if matches!(self.native_abi_profile, NativeAbiProfile::Anipani | NativeAbiProfile::HaremKingdom)
+        if profile==NativeAbiProfile::Amachoco && opcode.group==0x81 && matches!(opcode.id,0x21|0xD8|0xDA) {return true;}
+        if matches!(profile, NativeAbiProfile::Anipani | NativeAbiProfile::HaremKingdom)
             && (opcode.group, opcode.id) == (0x91, 0x0a) { return true; }
         if (opcode.group, opcode.id) == (0x92, 0x95)
-            && self.native_abi_profile.supports_window_text_extent()
+            && profile.supports_window_text_extent()
         {
             return true;
         }
-        if matches!(self.native_abi_profile, NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern | NativeAbiProfile::ModernFused)
+        if matches!(profile, NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern | NativeAbiProfile::ModernFused)
             && matches!((opcode.group, opcode.id), (0x81, 0x00..=0x03) | (0x91, 0x05 | 0x0a) | (0x92, 0x0e | 0x99))
         { return true; }
-        if matches!(self.native_abi_profile, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused) && (opcode.group, opcode.id) == (0x92, 0x0f) { return true; }
-        if matches!(self.native_abi_profile, NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern) && (opcode.group, opcode.id) == (0x81, 0x21) { return true; }
+        if matches!(profile, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused) && (opcode.group, opcode.id) == (0x92, 0x0f) { return true; }
+        if matches!(profile, NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern) && (opcode.group, opcode.id) == (0x81, 0x21) { return true; }
         native_call::is_strictly_supported(opcode)
     }
 
@@ -7806,7 +7831,7 @@ impl Vm {
     /// Validate the complete local span, not only its first byte. A store
     /// crossing the data/code seam must not touch another native region.
     fn check_local_span(&self, ptr: u32, size: usize) -> VmResult<()> {
-        if self.native_abi_profile==NativeAbiProfile::ModernFused && ptr<0x1000_0000 && ptr&0x0fff_0000==0x0fff_0000 {
+        if self.native_abi.bp==NativeAbiProfile::ModernFused && ptr<0x1000_0000 && ptr&0x0fff_0000==0x0fff_0000 {
             let buffer=self.native_buffer(ptr).ok_or_else(||Self::invalid_pointer(ptr))?;
             if size>buffer.size as usize {return Err(Self::invalid_pointer(ptr));}
         }
@@ -8457,7 +8482,7 @@ impl Vm {
     }
 
     fn native_string_probe_limit(&self) -> Option<usize> {
-        match self.native_abi_profile {
+        match self.native_abi.system {
             NativeAbiProfile::Modern | NativeAbiProfile::ModernFused => Some(6),
             NativeAbiProfile::Anipani | NativeAbiProfile::Amachoco => Some(3),
             _ if self.native_utf8_enabled() => Some(3),
@@ -8470,7 +8495,7 @@ impl Vm {
             .lock()
             .expect("system81 state poisoned")
             .native_utf8_override
-            .unwrap_or(self.native_abi_profile == NativeAbiProfile::Amachoco)
+            .unwrap_or(self.native_abi.system == NativeAbiProfile::Amachoco)
     }
 
     fn write_value(&mut self, ptr: u32, width: u8, value: &Value) -> VmResult<()> {
@@ -9749,7 +9774,7 @@ impl Vm {
     ) -> VmResult<Option<Value>> {
         if let Some(result) = self.try_version_system(api, group, id)? { return Ok(Some(result)); }
         let result = match (group, id) {
-            (0x81, 0x00) if matches!(self.native_abi_profile, NativeAbiProfile::Amachoco | NativeAbiProfile::Anipani | NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern | NativeAbiProfile::ModernFused) => {
+            (0x81, 0x00) if matches!(self.native_abi.system, NativeAbiProfile::Amachoco | NativeAbiProfile::Anipani | NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern | NativeAbiProfile::ModernFused) => {
                 // sub_494EF0 -> sub_49EA60: 0 selects CP932, 1 selects UTF-8.
                 let mode = self.pop_int()?;
                 let valid = (0..=1).contains(&mode);
@@ -9759,7 +9784,7 @@ impl Vm {
                 }
                 Value::Int(i32::from(valid))
             }
-            (0x81, 0x01..=0x03) if matches!(self.native_abi_profile, NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern | NativeAbiProfile::ModernFused) => {
+            (0x81, 0x01..=0x03) if matches!(self.native_abi.system, NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern | NativeAbiProfile::ModernFused) => {
                 let requested = if id == 0x02 { Some(self.pop_int()?) } else { None };
                 let current = self.system81_shared.lock().expect("system81 state poisoned").ui_language;
                 let language = if requested == Some(0) || current.is_none() { api.user_ui_language() } else { current.unwrap() };
@@ -10214,7 +10239,7 @@ impl Vm {
                     // An executable can supply a fixed success status for
                     // both passes. Triple Pairing x64 uses zero by default.
                     let status = self.archive_enumeration_success_status.unwrap_or_else(|| {
-                        if self.native_abi_profile == NativeAbiProfile::ModernFused {
+                        if self.native_abi.system == NativeAbiProfile::ModernFused {
                             0
                         } else {
                             required_destination as i32
@@ -10578,7 +10603,7 @@ impl Vm {
                 }
             }
             (0x81, 0xda) => {
-                if self.native_abi_profile!=NativeAbiProfile::Amachoco {return Ok(None);}
+                if self.native_abi.system!=NativeAbiProfile::Amachoco {return Ok(None);}
                 // Confirmed ac_chinese.exe497340 ->4A47B0: resolve group/key,
                 // optionally copy UTF-8 including NUL, return payload bytes
                 // excluding NUL. A null destination is a length query.
@@ -10598,7 +10623,7 @@ impl Vm {
                     Value::Int(length as i32)
                 } else {Value::Int(0)}
             }
-            (0x81,0xd8) if self.native_abi_profile==NativeAbiProfile::Amachoco => {
+            (0x81,0xd8) if self.native_abi.system==NativeAbiProfile::Amachoco => {
                 // The confirmed later script consumes (bytes,length) and one
                 // result, unlike the default executable's unregistered slot.
                 // Only install a fully validated table; malformed data returns
@@ -12125,7 +12150,7 @@ impl Vm {
 
     fn normalize_sound_string_args(&mut self, group: u8, id: u16) -> VmResult<()> {
         let positions_from_top: &[usize] = match (group, id) {
-            (0xa0, 0x11) if self.native_abi_profile == NativeAbiProfile::WaveMaster => &[],
+            (0xa0, 0x11) if self.native_abi.sound == NativeAbiProfile::WaveMaster => &[],
             (0xa0, 0x11) => &[2, 3],
             // funcs_487CFE[0x12] -> sub_487280 converts source arguments
             // 2/3/4 through sub_48DF50. They are archive, diagnostic name,
@@ -12202,7 +12227,7 @@ impl Vm {
             (0xb0, 0xC3) | (0xb0, 0xC6) | (0xb0, 0xC7) => &[0, 1],
             // 1.687 1400D4560 converts both alias and face through the
             // guest char-pointer resolver, just like the legacy C7 slot.
-            (0xb0, 0xC8) if self.native_abi_profile == NativeAbiProfile::ModernFused => &[0, 1],
+            (0xb0, 0xC8) if self.native_abi.user == NativeAbiProfile::ModernFused => &[0, 1],
             (0xb0, 0xF0) => &[2],
             (0xc0, 0xF0) => &[1, 4],
             _ => return Ok(()),
@@ -12817,7 +12842,7 @@ impl Vm {
         // Modern 4F4B10 / 1400F8240 independently decode the format and
         // %s arguments, format UTF-16, then encode with the selected mode.
         // %c is replaced with its original low byte AFTER that conversion.
-        let wide = matches!(self.native_abi_profile, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused);
+        let wide = matches!(self.native_abi.bp, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused);
         let mut encoding = format.encoding;
         let decoded_format;
         let fmt = if wide {
@@ -12977,7 +13002,7 @@ impl Vm {
     }
 
     fn note_call(&mut self, kind: &str, group: u8, id: u16) {
-        self.system81_shared.lock().expect("system81 state poisoned").diagnostics.count(self.native_abi_profile,group,id);
+        self.system81_shared.lock().expect("system81 state poisoned").diagnostics.count(self.native_abi.bp,group,id);
         if !self.collect_diagnostics {
             return;
         }
@@ -13022,7 +13047,7 @@ impl Vm {
     /// Segment 0 is the global window, 2 the thread's frames, 0x10..0x3F
     /// heap blocks; an unmapped address returns `u32::MAX` (out of range).
     pub(crate) fn memory_addr(&self, ptr: u32) -> u32 {
-        if self.native_abi_profile==NativeAbiProfile::ModernFused && ptr<0x1000_0000 && ptr&0x0fff_0000==0x0fff_0000 {
+        if self.native_abi.bp==NativeAbiProfile::ModernFused && ptr<0x1000_0000 && ptr&0x0fff_0000==0x0fff_0000 {
             return self.native_buffer(ptr).filter(|buffer|buffer.pointer!=0)
                 .map_or(u32::MAX,|buffer|self.memory_addr(buffer.pointer));
         }
@@ -18459,6 +18484,45 @@ mod tests {
         assert_eq!(report.stop_reason, VmStopReason::Completed);
         assert_eq!(vm.stack, [Value::Int(0)]);
         assert_eq!(vm.read_int(destination, 2).unwrap(), 9);
+    }
+
+    #[test]
+    fn mixed_abi_dispatch_and_async_children_keep_independent_contracts() {
+        use super::NativeAbiProfile::*;
+        let mut vm = Vm::new();
+        let abi = super::NativeAbi {
+            bp: ModernFused,
+            graph90: WaveMaster,
+            graph91: Anipani,
+            text: Modern,
+            sound: WaveMaster,
+            ..Default::default()
+        };
+        vm.set_native_abi(abi);
+        assert_eq!(vm.native_abi_profile(), ModernFused);
+        assert_eq!(vm.effective_arg_count(0x7f, 0x88), Some(2));
+        assert_eq!(vm.effective_output_count(0x90, 0x9a), 0);
+        assert!(vm.effective_strict_support(super::NativeOpcode { group: 0x91, id: 0x0a }));
+        assert!(!vm.effective_procedure(0x81, 0x34));
+        assert!(!vm.native_utf8_enabled());
+
+        vm.stack = vec![Value::Int(99), Value::Int(2), Value::Int(1)];
+        vm.normalize_sound_string_args(0xa0, 0x11).unwrap();
+        assert_eq!(vm.take_dispatch_call_frame(0xa0, 0x11).unwrap(), [Value::Int(2), Value::Int(1)]);
+        assert_eq!(vm.stack, [Value::Int(99)]);
+
+        vm.stack.extend([Value::Int(0), Value::Int(7)]);
+        let call = test_instruction(0, 0x92, "grp3", vec![0x92, 0x94], Vec::new());
+        vm.dispatch(&call, &mut TraceApi).unwrap();
+        assert_eq!(vm.stack, [Value::Int(99), Value::Int(0)]);
+
+        let child = ethornell_script::parse_bp_program(None, &[0x17]);
+        vm.start_async_program_with_args(Value::Program(std::sync::Arc::new(child)), vec![], false)
+            .unwrap();
+        assert_eq!(vm.async_tasks[0].vm.native_abi(), abi);
+        let updated = super::NativeAbi { sound: Modern, ..abi };
+        vm.set_native_abi(updated);
+        assert_eq!(vm.async_tasks[0].vm.native_abi(), updated);
     }
 
     #[test]

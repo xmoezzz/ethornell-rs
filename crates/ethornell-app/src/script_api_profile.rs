@@ -45,7 +45,7 @@ fn runtime_profile(abi: NativeAbiProfile) -> NativeRuntimeProfile {
     );
     if modern_pointer_tags || abi == NativeAbiProfile::HoukagoFd {
         NativeRuntimeProfile {
-            abi,
+            abi: abi.into(),
             se_channels: 128,
             modern_gradient_blur: true,
             modern_pointer_tags,
@@ -55,7 +55,7 @@ fn runtime_profile(abi: NativeAbiProfile) -> NativeRuntimeProfile {
         }
     } else {
         NativeRuntimeProfile {
-            abi,
+            abi: abi.into(),
             ..NativeRuntimeProfile::default()
         }
     }
@@ -524,13 +524,13 @@ mod tests {
             let (profile, pending) = detect(&manager, label, &shared, DispatchEvidence::Unfused)
                 .unwrap()
                 .unwrap();
-            assert_eq!(profile.abi, NativeAbiProfile::Modern);
+            assert_eq!(profile.abi, NativeAbiProfile::Modern.into());
             let pending = pending.unwrap();
             pending.cache.write(&pending.filename, "modern-fused").unwrap();
             let (profile, pending) = detect(&manager, label, &shared, DispatchEvidence::Unfused)
                 .unwrap()
                 .unwrap();
-            assert_eq!(profile.abi, NativeAbiProfile::Modern);
+            assert_eq!(profile.abi, NativeAbiProfile::Modern.into());
             assert!(pending.is_some());
             assert!(
                 detect(&manager, label, &bootstrap, DispatchEvidence::Unfused)
@@ -566,7 +566,7 @@ mod tests {
             let (cached, pending) = detect(&manager, label, &bootstrap, DispatchEvidence::Unknown)
                 .unwrap()
                 .unwrap();
-            assert_eq!(cached.abi, NativeAbiProfile::ModernFused);
+            assert_eq!(cached.abi, NativeAbiProfile::ModernFused.into());
             assert!(pending.is_none());
             assert_eq!(std::fs::read_dir(&resource).unwrap().count(), 1);
 

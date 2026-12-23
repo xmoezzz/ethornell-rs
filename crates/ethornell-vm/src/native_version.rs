@@ -38,7 +38,7 @@ impl Vm {
         id: u16,
         trace_events: bool,
     ) -> VmResult<Option<Value>> {
-        if self.native_abi_profile == NativeAbiProfile::WaveMaster {
+        if self.native_abi.graph90 == NativeAbiProfile::WaveMaster {
             // These WaveMaster calls have equivalents under later selectors.
             let equivalent = match (code, id) {
                 (0x90, 0x19) => Some((0x92, 0x1c)),
@@ -62,7 +62,7 @@ impl Vm {
             }
         }
         Ok(match (code, id) {
-            (0x91, 0x04) if self.native_abi_profile == NativeAbiProfile::ModernFused => {
+            (0x91, 0x04) if self.native_abi.graph91 == NativeAbiProfile::ModernFused => {
                 // 1400E30B0 -> DCProcRegisterBmp -> DCProcDecodeData.
                 // PopPtr returns a guest buffer, not a filename. Argument 2
                 // is its source byte count; it is not a decode-mode selector.
@@ -171,7 +171,7 @@ impl Vm {
                 self.write_int(destination.wrapping_add(4), 2, y as u32)?;
                 Some(Value::None)
             }
-            (0x91, 0xbd) if self.native_abi_profile == NativeAbiProfile::ModernFused => {
+            (0x91, 0xbd) if self.native_abi.graph91 == NativeAbiProfile::ModernFused => {
                 let initial = self.pop_int()?;
                 let duration = self.pop_int()?;
                 let curve_in = self.pop_int()?;
@@ -216,7 +216,7 @@ impl Vm {
                     &points,
                 )?))
             }
-            (0x92, 0x94) if self.native_abi_profile.supports_text_line_height_record() => {
+            (0x92, 0x94) if self.native_abi.text.supports_text_line_height_record() => {
                 // BGI 1.656.3 491540 -> 43A830 also peeks when the BP output pointer is null.
                 let token = self.pop_int()?;
                 let destination = self.pop_ptr()?;

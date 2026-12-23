@@ -940,26 +940,77 @@ pub(super) fn apply(
     if let Some(channels) = caps.sound {
         profile.se_channels = channels;
     }
-    if caps.wave_master {
-        profile.abi = ethornell_vm::NativeAbiProfile::WaveMaster;
-    }
     profile.modern_pointer_tags = caps.modern_tags;
-    if caps.legacy_graph_extensions && profile.abi == ethornell_vm::NativeAbiProfile::Tayutama {
-        profile.abi = ethornell_vm::NativeAbiProfile::Anipani;
-    }
-    if caps.legacy_utf8_strings && profile.abi == ethornell_vm::NativeAbiProfile::Tayutama {
-        profile.abi = ethornell_vm::NativeAbiProfile::Amachoco;
-    }
-    if caps.modern_tags {
-        profile.abi = if caps.fused_bp { ethornell_vm::NativeAbiProfile::ModernFused } else { ethornell_vm::NativeAbiProfile::Modern };
-        profile.modern_gradient_blur = true;
-    }
+    profile.modern_gradient_blur |= caps.modern_tags;
+    profile.abi = caps.resolve_abi(profile.abi);
     Ok(ProfileInspection::Confirmed)
+}
+
+impl Capabilities {
+    fn resolve_abi(self, mut abi: NativeAbi) -> NativeAbi {
+        use ethornell_vm::NativeAbiProfile::*;
+
+        // These checks identify complete, audited dispatch generations.
+        if self.wave_master {
+            return WaveMaster.into();
+        }
+        if self.modern_tags {
+            return if self.fused_bp { ModernFused } else { Modern }.into();
+        }
+
+        // With no resource match, retain the established legacy defaults.
+        // The extended table also occurs alongside the CP932/UTF-8 selector.
+        if abi == NativeAbi::default() {
+            if self.legacy_graph_extensions {
+                abi = Anipani.into();
+            } else if self.legacy_utf8_strings {
+                abi = Amachoco.into();
+            }
+        }
+        // A verified Graph91 extension can refine an older resource preset
+        // without changing BP 7F, string defaults or the A0 sound handlers.
+        if self.legacy_graph_extensions && matches!(abi.graph91, Tayutama | Amachoco) {
+            abi.graph91 = Anipani;
+        }
+        if self.legacy_utf8_strings && abi.system == Tayutama {
+            abi.system = Amachoco;
+        }
+        abi
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_table_evidence_refines_only_the_matching_resource_contract() {
+        use ethornell_vm::NativeAbiProfile::*;
+        let caps = Capabilities {
+            version: NativeVersion::default(),
+            regions: None,
+            sound: None,
+            display_modes: None,
+            modern_tags: false,
+            wave_master: false,
+            fused_bp: false,
+            legacy_dispatch_with_bp76: false,
+            legacy_graph_extensions: true,
+            legacy_utf8_strings: true,
+        };
+        let resource = NativeAbi::from(Amachoco);
+        let resolved = caps.resolve_abi(resource);
+        assert_eq!(resolved, NativeAbi { graph91: Anipani, ..resource });
+        assert_eq!(resolved.arg_count(0x91, 0x0a), Some(2));
+        assert_eq!(caps.resolve_abi(HoukagoFd.into()), HoukagoFd.into());
+
+        let mixed = NativeAbi { sound: WaveMaster, ..NativeAbi::default() };
+        assert_eq!(caps.resolve_abi(mixed), NativeAbi {
+            graph91: Anipani,
+            system: Amachoco,
+            ..mixed
+        });
+    }
 
     #[test]
     fn rejects_non_pe_and_truncated_executables() {

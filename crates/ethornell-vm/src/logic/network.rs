@@ -99,7 +99,7 @@ impl Network {
 
 impl Vm {
     pub(crate) fn execute_network(&mut self, id: u8) -> VmResult<Option<Value>> {
-        if self.native_abi_profile != NativeAbiProfile::ModernFused {
+        if self.native_abi.logic != NativeAbiProfile::ModernFused {
             return Ok(None);
         }
         let argc = match id {

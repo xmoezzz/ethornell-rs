@@ -145,8 +145,8 @@ impl Vm {
         api: &mut A,
         id: u8,
     ) -> VmResult<bool> {
-        let modern = self.native_abi_profile == NativeAbiProfile::ModernFused;
-        if !modern && self.native_abi_profile != NativeAbiProfile::Anipani {
+        let modern = self.native_abi.debug == NativeAbiProfile::ModernFused;
+        if !modern && self.native_abi.debug != NativeAbiProfile::Anipani {
             return Ok(false);
         }
         let clear = if modern { 0x90 } else { 0x96 };
@@ -184,7 +184,7 @@ impl Vm {
         } else if id == flags {
             let flags = self.pop_int()? as u32;
             let key = self.pop_int()? as u32;
-            let status = if !registered(self.native_abi_profile, (key >> 8) as u16) {
+            let status = if !registered(self.native_abi.bp, (key >> 8) as u16) {
                 3
             } else {
                 self.system81_shared

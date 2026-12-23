@@ -1058,7 +1058,7 @@ impl RuntimeEngine {
         let program = ethornell_script::parse_bp_program_with_layout(
             Some(script.into()),
             bytes,
-            profile.abi,
+            profile.abi.bp,
             profile.getchar_layout(),
         );
         let mut vm = ethornell_vm::Vm::with_main_thread_regions(
@@ -1066,7 +1066,7 @@ impl RuntimeEngine {
             profile.main_data_bytes,
             4096,
         );
-        vm.set_native_abi_profile(profile.abi);
+        vm.set_native_abi(profile.abi);
         vm.set_modern_pointer_tags(profile.modern_pointer_tags);
         vm.set_archive_enumeration_success_status(profile.archive_enumeration_success_status);
         encoding.configure_vm(&mut vm);
@@ -1075,12 +1075,7 @@ impl RuntimeEngine {
             vm,
             api: {
                 let mut api = RuntimeTraceApi::new_with_native_root(manager, root);
-                api.configure_native_sound_channels(profile.se_channels);
-                api.bp_profile=profile.abi;
-                api.getchar_layout = profile.getchar_layout();
-                if let Some(sizes)=profile.display_modes {api.display_mode_sizes=sizes.map(Some);api.display_mode_limit=16;}
-                api.modern_gradient_blur = profile.modern_gradient_blur;
-                api.extended_icon_item_draw_disable = profile.extended_icon_item_draw_disable;
+                profile.configure_api(&mut api);
                 api
             },
             options: ethornell_vm::VmRunOptions {

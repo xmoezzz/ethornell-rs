@@ -686,7 +686,7 @@ impl RuntimeTraceApi {
     fn graph90_background_secondary(&self, secondary: i32) -> i32 {
         use ethornell_vm::NativeAbiProfile::WaveMaster;
 
-        match (self.bp_profile, secondary) {
+        match (self.native_abi.graph90, secondary) {
             (WaveMaster, 0x7fff) => 0x7000,
             (WaveMaster, 0x7ffe) => 0x7001,
             _ => secondary,
@@ -2978,7 +2978,7 @@ impl RuntimeTraceApi {
                 ethornell_vm::Value::None
             }
             (0x90, 0x43) => {
-                let count = if self.bp_profile == ethornell_vm::NativeAbiProfile::WaveMaster {
+                let count = if self.native_abi.graph90 == ethornell_vm::NativeAbiProfile::WaveMaster {
                     8
                 } else {
                     9
@@ -3667,7 +3667,7 @@ impl RuntimeTraceApi {
                     // BGI 1.678.0 (493150) and 1.680.0 (496100) map the
                     // size mismatch to status 9. Their BP handlers ignore
                     // that status and leave the transition unconfigured.
-                    if self.bp_profile == ethornell_vm::NativeAbiProfile::Modern {
+                    if self.native_abi.graph90 == ethornell_vm::NativeAbiProfile::Modern {
                         return Some(Ok(ethornell_vm::Value::None));
                     }
                     return fail(format!(

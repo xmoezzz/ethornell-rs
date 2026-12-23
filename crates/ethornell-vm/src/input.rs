@@ -15,7 +15,7 @@ impl Vm {
         api: &mut A,
         opcode: NativeOpcode,
     ) -> VmResult<Option<Value>> {
-        if self.native_abi_profile == NativeAbiProfile::WaveMaster && opcode.group == 0x80 {
+        if self.native_abi.system == NativeAbiProfile::WaveMaster && opcode.group == 0x80 {
             // Build 265.5 at 41B1D0, 41B230 and 41B260 respectively.
             let result = match opcode.id {
                 0x1a => {
