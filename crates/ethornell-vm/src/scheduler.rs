@@ -80,7 +80,12 @@ impl Vm {
                         "Sys80_59_SetAndQueryThreadTimer"
                     );
                 }
-                Ok(Some(Value::Int(i32::from(active))))
+                if self.native_abi.system == crate::NativeAbiProfile::WaveMaster {
+                    // 41B8A0 extends the deadline without pushing the status.
+                    Ok(Some(Value::None))
+                } else {
+                    Ok(Some(Value::Int(i32::from(active))))
+                }
             }
             opcodes::SYS_WAIT_THREAD_TIMER => {
                 let call = self.scheduler_call_frame(opcode)?;

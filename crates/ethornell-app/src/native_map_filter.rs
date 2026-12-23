@@ -116,7 +116,7 @@ impl RuntimeTraceApi {
                 map.dirty = false;
                 self.graph_layers.remove(&object);
             }
-            0x79 => {
+            0x77 | 0x79 => {
                 let map = self.native_maps.entry(object).or_default();
                 let invalid = || {
                     err(format!(
@@ -131,19 +131,28 @@ impl RuntimeTraceApi {
                     return Err(invalid());
                 };
                 let [sx, sy, ox, oy] = [a[1] as u32, a[2] as u32, a[3] as u32, a[4] as u32];
-                if sx >= *sw || sy >= *sh || ox >= cw || oy >= ch {
+                // 406EE0 requires the spare row and column to fit. Offsets
+                // may reach the cell edge. Later 79 allows wrapped grids.
+                let wrap = id == 0x79 && a[5] != 0;
+                let valid = if id == 0x77 {
+                    sx < sw.saturating_sub(cols) && sy < sh.saturating_sub(rows)
+                        && ox <= cw && oy <= ch
+                } else {
+                    sx < *sw && sy < *sh && ox < cw && oy < ch
+                };
+                if !valid {
                     return Err(invalid());
                 }
                 // Wrap is consulted only when the source cell changes. Changing
                 // it alone preserves the old cached secondary grid (4240A0).
                 if map.viewport.is_none_or(|v| v[0] != sx || v[1] != sy) {
-                    if a[5] == 0 {
+                    if !wrap {
                         map.desired.fill(u16::MAX);
                     }
                     for y in 0..=rows {
                         let mut yy = sy + y;
                         if yy >= *sh {
-                            if a[5] == 0 {
+                            if !wrap {
                                 break;
                             }
                             yy %= *sh;
@@ -151,7 +160,7 @@ impl RuntimeTraceApi {
                         for x in 0..=cols {
                             let mut xx = sx + x;
                             if xx >= *sw {
-                                if a[5] == 0 {
+                                if !wrap {
                                     break;
                                 }
                                 xx %= *sw;
@@ -942,6 +951,36 @@ mod tests {
         assert_eq!(api.graph_image_revision(MASK_KEY), revision);
         drop(api);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wave_master_map_reads_header_and_owns_the_spare_cells() {
+        use ethornell_vm::{NativeAbiProfile, Vm};
+        let manager = ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = RuntimeTraceApi::new(manager);
+        api.native_abi = NativeAbiProfile::WaveMaster.into();
+        let mut vm = Vm::new();
+        vm.set_native_abi(api.native_abi);
+        let call = |vm: &mut Vm, api: &mut RuntimeTraceApi, id, args: &[i32]| {
+            let program = ethornell_script::parse_bp_program_profile(
+                None, &[0x90, id], NativeAbiProfile::WaveMaster,
+            );
+            vm.stack.extend(args.iter().copied().map(Value::Int));
+            vm.dispatch(&program.instructions[0], api)
+        };
+        vm.stack.push(Value::Int(123));
+        call(&mut vm, &mut api, 0x70, &[1, 1, 8]).unwrap();
+        let map = vm.stack.pop().unwrap().as_i32();
+        vm.memory[0x3000..0x3006].copy_from_slice(&[2, 0, 2, 0, 2, 0]);
+        vm.memory[0x3010..0x3018].copy_from_slice(&[1, 0, 2, 0, 3, 0, 4, 0]);
+        call(&mut vm, &mut api, 0x76, &[map, 0x3000]).unwrap();
+        vm.memory[0x3010] = 7;
+        call(&mut vm, &mut api, 0x77, &[map, 0, 0, 8, 8]).unwrap();
+        assert_eq!(api.native_maps[&map].desired, [1, 2, 3, 4]);
+        assert!(call(&mut vm, &mut api, 0x77, &[map, 1, 0, 0, 0]).is_err());
+        vm.memory[0x3004] = 4;
+        assert!(call(&mut vm, &mut api, 0x76, &[map, 0x3000]).is_err());
+        assert_eq!(vm.stack, [Value::Int(123)]);
     }
 
     #[test]

@@ -286,6 +286,28 @@ mod tests {
     }
 
     #[test]
+    fn packed_frame_stores_consume_six_bytes_and_preserve_the_next_opcode() {
+        // Two consecutive stores in scrslct4._bp at 0xC9B and 0xCA4.
+        let bytes = [
+            0x0e, 0xe0, 1, 0x82, 0x80, 0x80, 0x80, 0x80, 4,
+            0x0e, 0xdc, 1, 0x82, 0x80, 0x80, 0x80, 0x80, 4, 0x17,
+        ];
+        let program = parse_bp_program(None, &bytes);
+        assert!(program.warnings.is_empty());
+        assert_eq!(program.instructions.len(), 3);
+        assert_eq!(program.instructions[2].offset, 18);
+        let mut vm = Vm::new();
+        vm.mem_ptr = 512;
+        for i in &program.instructions[..2] {
+            vm.execute_modern_bp(i).unwrap();
+        }
+        assert_eq!(vm.read_int(FRAME_SEGMENT | 32, 2).unwrap(), 8);
+        assert_eq!(vm.read_int(FRAME_SEGMENT | 36, 2).unwrap(), 8);
+        let truncated = parse_bp_program(None, &bytes[..8]);
+        assert!(!truncated.warnings.is_empty());
+    }
+
+    #[test]
     fn modern_bp_relative_and_immediate_predicate_branches() {
         let vm = run(&[0x13, 7, 0, 7, 7, 7, 7, 0, 42, 0x17]);
         assert_eq!(vm.stack, vec![Value::Int(42)]);

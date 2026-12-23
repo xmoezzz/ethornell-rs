@@ -1,6 +1,8 @@
 //! B0:60..6F, 1400AC5F0..B03E0: modeless property inspectors.
 //! Binding addresses remain checked guest data, never executable/native pointers.
-use crate::{NativeAbiProfile, SysApi, Value, Vm, VmError, VmResult};
+#[cfg(test)]
+use crate::NativeAbiProfile;
+use crate::{SysApi, Value, Vm, VmError, VmResult};
 use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -207,8 +209,7 @@ impl Vm {
         api: &mut A,
         id: u16,
     ) -> VmResult<Option<Value>> {
-        if self.native_abi.user != NativeAbiProfile::ModernFused
-            || !matches!(id,0x60..=0x63|0x66..=0x68|0x6a|0x6c|0x6d|0x6f)
+        if !matches!(id,0x60..=0x63|0x66..=0x68|0x6a|0x6c|0x6d|0x6f)
         {
             return Ok(None);
         }

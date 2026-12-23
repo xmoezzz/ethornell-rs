@@ -1,7 +1,6 @@
 //! Nonblocking host continuations. These are portable VM types, not C ABI
 //! layouts. The embedding host owns request IDs, UI dispatch and policy.
 use crate::{NativeOpcode, SysApi, Value, Vm, VmError, VmResult};
-use ethornell_script::calls::{known_call_arg_count, known_call_stack_output_count};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostRequest {
@@ -73,6 +72,31 @@ mod tests {
             warnings: vec![],
             module_size: 0,
             code: std::sync::Arc::new(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn formatted_and_early_messages_suspend_without_a_result() {
+        use crate::NativeAbiProfile::*;
+        for (profile, bytes) in [(Tayutama, &[0x76][..]), (Anipani, &[0x7f]), (WaveMaster, &[0x80, 0xff])] {
+            let mut vm = Vm::new();
+            vm.set_native_abi_profile(profile);
+            vm.start(&ethornell_script::parse_bp_program_profile(None, bytes, profile));
+            vm.stack.push(Value::Int(123));
+            if profile == WaveMaster {
+                vm.stack.push(Value::Str("Hello BP".into()));
+            } else {
+                vm.stack.push(Value::Str("Hello %s".into()));
+                vm.stack.push(Value::Str("BP".into()));
+            }
+            let mut host = Host::default();
+            let options = VmRunOptions::default();
+            assert_eq!(vm.run_loaded(&mut host, &options).stop_reason, VmStopReason::WaitingForHost);
+            assert_eq!(host.requests, [HostRequest::Message { text: "Hello BP".into() }]);
+            assert_eq!(vm.pc, 1);
+            vm.complete_host_request(1, HostResponse::default()).unwrap();
+            assert_eq!(vm.run_loaded(&mut host, &options).stop_reason, VmStopReason::Completed);
+            assert_eq!(vm.stack, [Value::Int(123)]);
         }
     }
 
@@ -156,8 +180,9 @@ mod tests {
         assert!(ethornell_script::native_abi::lookup(0x81,0x21).is_none());
         assert!(ethornell_script::native_abi::lookup(0x81,0xDA).is_none());
         old.stack=vec![Value::Ptr(0x3100),Value::Str("old".into())];
-        assert_eq!(old.try_builtin_sys_with_api(&mut DeclineHost(false),0x81,0x21).unwrap(),None);
-        assert_eq!(old.stack.len(),2);
+        assert_eq!(old.try_builtin_sys_with_api(&mut DeclineHost(false),0x81,0x21).unwrap(),Some(Value::None));
+        assert!(old.stack.is_empty());
+        assert_eq!(old.read_c_string_bytes(0x3100).unwrap(), b"old");
     }
     #[test]
     fn sentence_fallback_zero_branches_to_raw_cp932_copy_in_one_program() {

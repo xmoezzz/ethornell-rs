@@ -15,9 +15,10 @@ use std::{
 };
 
 // Bump when the selection rules or relevant API set contracts change.
-const ANALYSIS_REVISION: &[u8] = b"ethornell-bp-api-set-v3";
+const ANALYSIS_REVISION: &[u8] = b"ethornell-bp-api-set-v4";
 const API_SETS: &[(&str, NativeAbiProfile)] = &[
     ("tayutama", NativeAbiProfile::Tayutama),
+    ("wave-master", NativeAbiProfile::WaveMaster),
     ("amachoco", NativeAbiProfile::Amachoco),
     ("anipani", NativeAbiProfile::Anipani),
     ("houkago-fd", NativeAbiProfile::HoukagoFd),
@@ -34,11 +35,21 @@ pub(super) enum DispatchEvidence {
 
 impl DispatchEvidence {
     fn allows(self, abi: NativeAbiProfile) -> bool {
-        matches!(self, Self::Unknown) || abi != NativeAbiProfile::ModernFused
+        // A confirmed extended legacy dispatch excludes both the early
+        // sparse WaveMaster table and the later fused decoder.
+        matches!(self, Self::Unknown)
+            || !matches!(abi, NativeAbiProfile::ModernFused | NativeAbiProfile::WaveMaster)
     }
 }
 
 fn runtime_profile(abi: NativeAbiProfile) -> NativeRuntimeProfile {
+    if abi == NativeAbiProfile::WaveMaster {
+        return NativeRuntimeProfile {
+            abi: abi.into(),
+            se_channels: 16,
+            ..NativeRuntimeProfile::default()
+        };
+    }
     let modern_pointer_tags = matches!(
         abi,
         NativeAbiProfile::Modern | NativeAbiProfile::ModernFused
@@ -226,7 +237,8 @@ pub(super) fn configured(
 
     let validate = |name: &str, bytes: &[u8], is_bootstrap| {
         let program = parse_bp_program_profile(None, bytes, abi);
-        if let Some(offset) = incompatible_instruction(&program, abi, is_bootstrap) {
+        let mut check_registration = false;
+        if let Some(offset) = incompatible_instruction(&program, abi, is_bootstrap, &mut check_registration) {
             return Err(game_config::invalid(format!(
                 "game.api-set {id:?} is incompatible with {name} at BP offset 0x{offset:X}"
             )));
@@ -288,11 +300,7 @@ pub(super) fn detect(
         return Ok(Some((runtime_profile(abi), None)));
     }
 
-    let mut candidates = API_SETS
-        .iter()
-        .copied()
-        .filter(|&(_, abi)| dispatch.allows(abi))
-        .collect::<Vec<_>>();
+    let mut candidates = candidates_for(dispatch);
     retain_candidates(&mut candidates, bootstrap_name, bootstrap, true);
     for script in scripts {
         if candidates.is_empty() {
@@ -301,7 +309,12 @@ pub(super) fn detect(
         let bytes = manager.read_by_entry_decoded(&script)?;
         retain_candidates(&mut candidates, &script.entry_name, &bytes, false);
     }
-    let [(api_set, abi)] = candidates.as_slice() else {
+    // Only use historical registrations to break ties after checking *all*
+    // modules. Mixed tables must not discard the only valid BP grammar.
+    if candidates.iter().any(|c| c.matches_tables) {
+        candidates.retain(|c| c.matches_tables);
+    }
+    let [Candidate { id: api_set, abi, .. }] = candidates.as_slice() else {
         tracing::warn!(?candidates, "BP analysis could not select a unique API set");
         return Ok(None);
     };
@@ -316,23 +329,61 @@ pub(super) fn detect(
     )))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Candidate {
+    id: &'static str,
+    abi: NativeAbiProfile,
+    matches_tables: bool,
+}
+
+fn candidates_for(dispatch: DispatchEvidence) -> Vec<Candidate> {
+    API_SETS.iter()
+        .filter(|&&(_, abi)| dispatch.allows(abi))
+        .map(|&(id, abi)| Candidate { id, abi, matches_tables: true })
+        .collect()
+}
+
+// These combinations distinguish otherwise identical BP grammars in the
+// audited native tables. Movie, inspector and text metric extensions occur
+// on multiple generations and cannot identify the fused decoder.
+fn matches_registration(abi: NativeAbiProfile, group: u8, id: u16) -> bool {
+    use NativeAbiProfile::*;
+    match (group, id) {
+        (0x81, 0x00 | 0x21) | (0x92, 0x99) => !matches!(abi, Tayutama | HaremKingdom | WaveMaster),
+        (0x81, 0x01..=0x03) | (0x91, 0x05) | (0x92, 0x0e) => {
+            matches!(abi, HoukagoFd | Modern | ModernFused)
+        }
+        (0x81, 0x27 | 0x48 | 0x80 | 0xb9) => matches!(abi, Anipani | ModernFused),
+        (0x81, 0x66 | 0x67 | 0x6c) => abi.supports_window_presentation_calls(),
+        (0x81, 0xd8 | 0xda) => abi == Amachoco || abi.supports_incremental_sentence_tables(),
+        (0x91, 0x00 | 0x09) => abi.supports_graph91_resource_mode(),
+        (0x91, 0x0a) => matches!(abi, Anipani | HaremKingdom | HoukagoFd | Modern | ModernFused),
+        (0x92, 0x0f) => matches!(abi, Modern | ModernFused),
+        (0xb0, 0xc5) => abi.supports_charset_font_enumeration(),
+        _ => true,
+    }
+}
+
 fn retain_candidates(
-    candidates: &mut Vec<(&'static str, NativeAbiProfile)>,
+    candidates: &mut Vec<Candidate>,
     script: &str,
     bytes: &[u8],
     bootstrap: bool,
 ) {
     let mut legacy = None;
+    let mut wave_master = None;
     let mut fused = None;
-    candidates.retain(|&(id, abi)| {
-        // Only the fused profile changes the parser's instruction boundaries.
-        let program = if abi == NativeAbiProfile::ModernFused {
-            &mut fused
-        } else {
-            &mut legacy
+    candidates.retain_mut(|candidate| {
+        let Candidate { id, abi, .. } = *candidate;
+        // WaveMaster has its own pool boundary and trigonometry opcodes.
+        // In fused BP, 7F consumes a second byte.
+        let program = match abi {
+            NativeAbiProfile::WaveMaster => &mut wave_master,
+            NativeAbiProfile::ModernFused => &mut fused,
+            _ => &mut legacy,
         };
         let program = program.get_or_insert_with(|| parse_bp_program_profile(None, bytes, abi));
-        if let Some(offset) = incompatible_instruction(program, abi, bootstrap) {
+        if let Some(offset) = incompatible_instruction(program, abi, bootstrap, &mut candidate.matches_tables) {
             tracing::debug!(
                 api_set = id,
                 script,
@@ -349,6 +400,7 @@ fn incompatible_instruction(
     program: &BpProgram,
     abi: NativeAbiProfile,
     bootstrap: bool,
+    matches_tables: &mut bool,
 ) -> Option<u64> {
     let fused = abi == NativeAbiProfile::ModernFused;
     let mut entry_stack = bootstrap.then_some(0usize);
@@ -368,11 +420,14 @@ fn incompatible_instruction(
         let selector = instruction_call_key(instruction)
             .map(|key| (key.group, key.id))
             .or_else(|| match (code, instruction.operands.first()) {
-                (0xd0, Some(BpOperand::U8(id))) => Some((code, u16::from(*id))),
+                (0xd0 | 0xe0, Some(BpOperand::U8(id))) => Some((code, u16::from(*id))),
                 (0x7f, Some(BpOperand::U8(id))) if fused => Some((code, u16::from(*id))),
                 _ => None,
             });
         let effect = if let Some((group, id)) = selector {
+            if *matches_tables {
+                *matches_tables = matches_registration(abi, group, id);
+            }
             if let Some(contract) = lookup_profile(abi, group, id) {
                 (!contract.installs_procedure).then_some((contract.argc, contract.stack_outputs))
             } else if known_call_arg_count(group, id).is_some()
@@ -389,6 +444,9 @@ fn incompatible_instruction(
         } else {
             match code {
                 0x00..=0x02 | 0x04..=0x06 => Some((0, 1)),
+                0x40 | 0x41 if abi == NativeAbiProfile::WaveMaster => Some((1, 1)),
+                0x40 => Some((3, 1)),
+                0x76 => Some((2, 0)),
                 0x08 => Some((1, 1)),
                 0x09 => Some((2, 1)),
                 _ => None,
@@ -413,10 +471,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn early_grammar_is_selected_only_by_distinguishing_evidence() {
+        let mut candidates = candidates_for(DispatchEvidence::Unknown);
+        retain_candidates(&mut candidates, "ipl._bp", &[0, 0, 0x41, 0x17], true);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].abi, NativeAbiProfile::WaveMaster);
+        assert_eq!(runtime_profile(candidates[0].abi).se_channels, 16);
+        let mut ordinary = candidates_for(DispatchEvidence::Unknown);
+        retain_candidates(&mut ordinary, "movie._bp", &[0x91, 0xfa, 0x17], false);
+        assert_eq!(ordinary, candidates_for(DispatchEvidence::Unknown));
+        assert!(!DispatchEvidence::Unfused.allows(NativeAbiProfile::WaveMaster));
+    }
+
+    #[test]
     fn script_evidence_selects_an_api_set_only_when_unique() {
-        let mut candidates = API_SETS.to_vec();
+        let mut candidates = candidates_for(DispatchEvidence::Unknown);
         retain_candidates(&mut candidates, "ipl._bp", &[0x17], true);
-        assert_eq!(candidates, API_SETS);
+        assert_eq!(candidates, candidates_for(DispatchEvidence::Unknown));
 
         // Graph91:0A has the same ABI in several profiles.
         let raster_option = [0x00, 1, 0x00, 2, 0x91, 0x0a, 0x17];
@@ -425,14 +496,16 @@ mod tests {
         assert!(
             !candidates
                 .iter()
-                .any(|(_, abi)| *abi == NativeAbiProfile::Tayutama)
+                .any(|c| c.matches_tables && c.abi == NativeAbiProfile::Tayutama)
         );
+
+        assert!(candidates.iter().any(|c| c.abi == NativeAbiProfile::Tayutama));
 
         // The later module requires a fused frame opcode.
         retain_candidates(&mut candidates, "title._bp", &[0xd4, 0, 0, 0x17], false);
         assert_eq!(
             candidates,
-            [("modern-fused", NativeAbiProfile::ModernFused)]
+            [Candidate { id: "modern-fused", abi: NativeAbiProfile::ModernFused, matches_tables: true }]
         );
     }
 
@@ -455,11 +528,11 @@ mod tests {
         let manager = ResourceManager::open_game(&resource).unwrap();
         let bootstrap = [0x00, 1, 0x00, 2, 0x91, 0x0a, 0x17];
         let label = "system.arc:ipl._bp";
-        let start = || {
+        let start = |script: &[u8]| {
             file_policy::scope(&policy, || {
                 RuntimeEngine::new(
                     label,
-                    &bootstrap,
+                    script,
                     manager.clone(),
                     resource.clone(),
                     false,
@@ -469,19 +542,22 @@ mod tests {
                 )
             })
         };
-        let mut runtime = start().unwrap();
+        let mut runtime = start(&bootstrap).unwrap();
         assert_eq!(runtime.vm.native_abi_profile(), NativeAbiProfile::Anipani);
         assert!(runtime.pending_api_profile.is_none());
         assert_eq!(runtime.tick_vm().stop_reason, VmStopReason::Completed);
 
         std::fs::write(&config, "[game]\napi-set = \"tayutama\"\n").unwrap();
-        let Err(error) = start() else {
+        let mut runtime = start(&bootstrap).unwrap();
+        assert_eq!(runtime.vm.native_abi_profile(), NativeAbiProfile::Tayutama);
+        assert_eq!(runtime.tick_vm().stop_reason, VmStopReason::Completed);
+        let Err(error) = start(&[0xd4, 0, 0, 0x17]) else {
             panic!("an incompatible API set was accepted");
         };
         assert!(
             error
                 .to_string()
-                .contains("incompatible with system.arc:ipl._bp at BP offset 0x4")
+                .contains("incompatible with system.arc:ipl._bp at BP offset 0x0")
         );
         std::fs::remove_dir_all(&root).unwrap();
     }

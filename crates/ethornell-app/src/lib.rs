@@ -401,10 +401,7 @@ fn resolve_native_profile(
     };
     let (dispatch, legacy, unavailable) =
         match native_profile::apply(manager, &mut resolution.profile)? {
-            native_profile::ProfileInspection::Confirmed => {
-                resolution.profile.refine_bootstrap_tables(bootstrap);
-                return Ok(resolution);
-            }
+            native_profile::ProfileInspection::Confirmed => return Ok(resolution),
             native_profile::ProfileInspection::LegacyDispatch(legacy) => (
                 DispatchEvidence::Unfused,
                 Some(legacy),
@@ -420,7 +417,6 @@ fn resolve_native_profile(
         if let Some(legacy) = legacy {
             legacy.apply(&mut resolution.profile);
         }
-        resolution.profile.refine_bootstrap_tables(bootstrap);
         return Ok(resolution);
     }
     let fallback = match script_api_profile::configured(manager, script, bootstrap, dispatch)? {
@@ -24345,6 +24341,12 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
             }
             HostRequest::Native { opcode, args } => {
                 let (g, id) = (opcode.group, opcode.id);
+                if g == 0x80 && self.native_abi.system == ethornell_vm::NativeAbiProfile::WaveMaster
+                    && id == 0xf7
+                {
+                    // The early capability query has no filesystem or UI effects.
+                    return Ok(None);
+                }
                 if g == 0x80 && id == 0x3C {
                     // Args in push order: path (primary root + file, resolved
                     // by the VM), caption, text. A present file answers 1
@@ -26286,6 +26288,10 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
             let _ = drain_native_input_descriptor(self, descriptor);
         }
         tracing::debug!("native configured-input poll armed");
+    }
+
+    fn clear_input_records(&mut self) {
+        self.clear_native_input_records();
     }
 
     fn reset_input_configuration(&mut self, value: i32) {
@@ -31036,6 +31042,11 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 let delay_ms = pop_int_value(stack).unwrap_or_default();
                 self.graph_defaults.caret_frame_delay_ms = delay_ms;
                 tracing::info!(delay_ms, "GraphSetCaretFrameDelay");
+            }
+            (0x90, 0x9a) if self.native_abi.graph90 == ethornell_vm::NativeAbiProfile::WaveMaster => {
+                // 40B1A0 changes only the follow-text flag, without X/Y.
+                self.graph_defaults.caret_mode = i32::from(pop_int_value(stack).unwrap_or(0) == 0);
+                return Ok(ethornell_vm::Value::None);
             }
             (0x90, 0x9a) => {
                 let y = pop_int_value(stack).unwrap_or_default();

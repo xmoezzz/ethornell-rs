@@ -118,6 +118,32 @@ separate. A successful startup or screenshot does not establish full-game,
 full-ABI or cross-platform compatibility. Documentation-only changes do not
 require rerunning game replays.
 
+### Shared calls and version-specific instructions
+
+Keep the 695 original native registrations available for reference. Resolve
+version-specific meanings first, then shared extensions and the reference
+table. A script can use movie calls `91:F8` through `91:FB` or text metrics
+`92:94` independently of its BP instruction format. Preserve argument
+counts, result counts and suspension behavior together. A procedure that
+fails to start must let the caller resume.
+
+The early WaveMaster build 265.5 uses `40` and `41` for sine and cosine.
+Later scripts use `40` for selection and `48` and `49` for trigonometry.
+Accept the early header's two 16-bit lengths when they account for the
+entire module body and string pool. Keep `80:4C` and `80:4D` distinct in
+this build. Its `90:9A` consumes one operand and returns nothing. The later
+three-operand forms follow the return conventions described above.
+
+Instruction `76` formats a message with one argument and suspends until
+the dialog closes. It leaves no result. For packed immediate stores
+(`0E`), consume all bytes through the terminator and reproduce the original
+32-bit shift counts. This preserves both the stored value and the next
+instruction boundary for six-byte encodings.
+
+A registered call describes the VM interface. Host behavior can differ
+from Windows. For example, the portable WaveMaster installer (`80:F2`)
+uses one resource root for the file list and assumes all discs are present.
+
 ## Consequences
 
 New games using an already confirmed engine family reuse its behavior without

@@ -483,6 +483,27 @@ mod tests {
     }
 
     #[test]
+    fn movie_queries_and_text_metrics_work_without_fused_bytecode() {
+        use NativeAbiProfile::*;
+        for profile in [Tayutama, WaveMaster, Amachoco, Anipani, HaremKingdom, HoukagoFd, Modern, ModernFused] {
+            let mut api = api();
+            api.native_abi = profile.into();
+            let mut vm = Vm::new();
+            vm.set_native_abi(api.native_abi);
+            let program = ethornell_script::parse_bp_program_profile(None, &[
+                0, 123, 0x91, 0xfa, 0x91, 0xf9, 0, 42, 0x91, 0xfb,
+                0, 0, 0, 7, 0x92, 0x94, 0x17,
+            ], profile);
+            let report = vm.run(&program, &mut api, &VmRunOptions {
+                fail_on_stub: true,
+                ..Default::default()
+            });
+            assert_eq!(report.stop_reason, VmStopReason::Completed, "{profile:?}");
+            assert_eq!(vm.stack, [123, 0, -2, -2, 0].map(Value::Int), "{profile:?}");
+        }
+    }
+
+    #[test]
     fn version_graph_global_movies_never_publish_bitmap_slots_or_close_each_other() {
         let mut api = api();
         for (handle, color) in [(DS_MOVIE_HANDLE, 10), (MF_MOVIE_HANDLE, 20)] {

@@ -308,7 +308,7 @@ fn builtin_stack_effect(name: &str) -> Option<(usize, usize)> {
         }
         "vec3_normalize" => (2, 0),
         "memcpy" | "memset" | "strconcat" | "quote_string" => (3, 0),
-        "memclr" | "strcpy" => (2, 0),
+        "memclr" | "strcpy" | "formatted_message" => (2, 0),
         "memrepeat" => (4, 0),
         "memfind" | "strreplace" => (4, 1),
         "strlen" | "malloc" | "free" | "engine_state" | "clipboard_set" => (1, 1),
@@ -396,7 +396,7 @@ fn native_corrected_call_arg_count(group: u8, id: u16) -> Option<usize> {
 }
 
 pub fn known_call_arg_count(group: u8, id: u16) -> Option<usize> {
-    if let Some(abi) = crate::native_abi::lookup(group, id) {
+    if let Some(abi) = crate::native_abi::lookup_profile(Default::default(), group, id) {
         return Some(abi.argc);
     }
     if let Some(count) = native_corrected_call_arg_count(group, id) {
@@ -736,14 +736,14 @@ pub fn known_call_arg_count(group: u8, id: u16) -> Option<usize> {
 /// recovered directly from the eight native secondary dispatch tables and
 /// call `sub_4450D0` more than once on their successful path.
 pub fn known_call_stack_output_count(group: u8, id: u16) -> usize {
-    if let Some(abi) = crate::native_abi::lookup(group, id) {
+    if let Some(abi) = crate::native_abi::lookup_profile(Default::default(), group, id) {
         return abi.stack_outputs;
     }
     usize::from(known_call_returns_value(group, id))
 }
 
 pub fn known_call_returns_value(group: u8, id: u16) -> bool {
-    if let Some(abi) = crate::native_abi::lookup(group, id) {
+    if let Some(abi) = crate::native_abi::lookup_profile(Default::default(), group, id) {
         return abi.returns_value();
     }
     matches!(

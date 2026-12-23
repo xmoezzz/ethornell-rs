@@ -185,26 +185,21 @@ impl Vm {
 
     pub(super) fn execute_legacy_3d(&mut self, id: u8) -> VmResult<Option<Value>> {
         if let Some(result) = self.execute_network(id)? { return Ok(Some(result)); }
-        if matches!(id,0x62|0x63|0x71|0x7b) && !matches!(self.native_abi.logic,
-            crate::NativeAbiProfile::Anipani | crate::NativeAbiProfile::ModernFused) {
-            return Err(VmError::UnknownDispatch {group:0xd0,id:id as u16});
-        }
-
-        let Some((argc, returns_value)) = legacy_3d_abi(id) else {
+        let Some(contract) = self.native_abi.lookup(0xd0, u16::from(id)) else {
             return Err(VmError::UnknownDispatch {
                 group: 0xd0,
                 id: u16::from(id),
             });
         };
-        let mut args = Vec::with_capacity(argc);
-        for _ in 0..argc {
+        let mut args = Vec::with_capacity(contract.argc);
+        for _ in 0..contract.argc {
             args.push(self.pop_value()?);
         }
         let values = args.iter().map(Value::as_i32).collect::<Vec<_>>();
         self.extended_opcodes.last_legacy_3d_call = Some((id, values.clone()));
         args.reverse();
         if let Some(result) = self.execute_logic(id, &args)? {
-            return Ok(returns_value.then_some(Value::Int(result)));
+            return Ok(contract.returns_value().then_some(Value::Int(result)));
         }
 
         Err(VmError::UnknownDispatch {
@@ -273,50 +268,6 @@ pub(crate) fn float_to_fixed(value: f32) -> i32 {
     } else {
         raw
     }
-}
-
-fn legacy_3d_abi(id: u8) -> Option<(usize, bool)> {
-    Some(match id {
-        0x00 => (3, true),
-        0x01 => (1, true),
-        0x04 => (4, true),
-        0x05 => (3, true),
-        0x10 | 0x11 | 0x12 => (2, true),
-        0x14 | 0x15 => (4, true),
-        0x16 | 0x17 | 0x18 => (3, true),
-        0x20 | 0x21 => (6, true),
-        0x22 => (3, true),
-        0x23 => (4, true),
-        0x28 => (11, true),
-        0x2c => (5, true),
-        0x2d => (6, true),
-        0x40 | 0x41 => (1, true),
-        0x60 => (13, true),
-        0x61 => (2, true),
-        0x62 | 0x63 => (4, true),
-        0x64 => (5, true),
-        0x65 => (3, true),
-        0x66 => (5, true),
-        0x67 => (3, true),
-        0x68 | 0x69 => (4, true),
-        0x6a => (5, true),
-        0x70 => (7, true),
-        0x71 => (9, true),
-        0x72 => (11, true),
-        0x74 => (5, true),
-        0x75 => (9, true),
-        0x78 => (5, true),
-        0x79 => (4, true),
-        // sub_4787C0 pops five integers and one pointer.
-        0x7a => (6, true),
-        0x7b => (13, true),
-        0x80 => (1, false),
-        0x81 => (1, true),
-        0x84 | 0x87 | 0x8c => (2, true),
-        0x88 | 0x8a | 0x8d => (5, true),
-        0x8e => (3, true),
-        _ => return None,
-    })
 }
 
 #[cfg(test)]

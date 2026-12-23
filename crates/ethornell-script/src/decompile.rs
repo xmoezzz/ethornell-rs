@@ -445,7 +445,7 @@ impl DecompileState {
             "memcpy" | "memclr" | "memset" | "memory_equal" | "memrepeat" | "memfind"
             | "strfind" | "strreplace" | "strlen" | "streq" | "strcpy" | "strconcat"
             | "tolower" | "sprintf" | "malloc" | "free" | "addmemboundary"
-            | "confirm" | "message_box" | "show_number" | "dumpmem" | "atan2" | "vec3_length"
+            | "confirm" | "message_box" | "formatted_message" | "show_number" | "dumpmem" | "atan2" | "vec3_length"
             | "quote_string" | "modal_list" | "clipboard_set" | "engine_state" => {
                 self.emit_builtin(offset, name);
             }
@@ -502,7 +502,7 @@ impl DecompileState {
         let arity = match name {
             "strlen" | "tolower" | "malloc" | "free" | "message_box"
             | "show_number" | "clipboard_set" | "engine_state" => 1,
-            "memclr" | "streq" | "strcpy" | "strfind" | "confirm" | "modal_list" | "atan2" => 2,
+            "memclr" | "streq" | "strcpy" | "strfind" | "confirm" | "formatted_message" | "modal_list" | "atan2" => 2,
             "memcpy" | "memset" | "memory_equal" | "strconcat" | "sprintf" | "quote_string"
             | "addmemboundary" | "dumpmem" | "vec3_length" => 3,
             "memrepeat" | "memfind" | "strreplace" => 4,

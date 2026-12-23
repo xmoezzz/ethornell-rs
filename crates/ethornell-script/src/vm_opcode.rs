@@ -780,6 +780,15 @@ pub const BP_OPCODE_SPECS: &[BpOpcodeSpec] = &[
         confidence: "medium",
         evidence: "current VM and script call sites",
     },
+    BpOpcodeSpec {
+        code: 0x41,
+        symbol: "cos",
+        stack_effect: "1 -> 1",
+        immediate: "none",
+        description: "WaveMaster cosine with a 16.16 degree angle and result scale.",
+        confidence: "high",
+        evidence: "WaveMaster 4178D0 uses fcos, paired with fsin at 417890 (0x40)",
+    },
     // 0x42 mul_div: Compute multiplicand times multiplier divided by divisor using a wide intermediate.
     BpOpcodeSpec {
         code: 0x42,
@@ -1169,6 +1178,15 @@ pub const BP_OPCODE_SPECS: &[BpOpcodeSpec] = &[
         description: "Pops a pointer, an int and an int and registers a 0x110-byte record in the list at dword_5668B8; pushes whether the last int was non-zero.",
         confidence: "high",
         evidence: "sub_474F80 -> sub_48DFE0",
+    },
+    BpOpcodeSpec {
+        code: 0x76,
+        symbol: "formatted_message",
+        stack_effect: "2 -> 0",
+        immediate: "none",
+        description: "Format one string argument and display the result in a message box.",
+        confidence: "high",
+        evidence: "Legacy extended table 497B40 -> 418F10 -> 47C310",
     },
     // 0x77 engine_state: Query or modify an engine state value.
     BpOpcodeSpec {

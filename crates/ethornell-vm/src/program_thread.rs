@@ -107,6 +107,19 @@ impl Vm {
                 self.sys80_4a_enqueue_message_array(trace_events)?
             }
             opcodes::SYS_DEQUEUE_MESSAGE_ARRAY => self.sys80_4b_dequeue_message_array()?,
+            // WaveMaster 41B780 -> 410180 queues the same three callback
+            // values and reports whether the target has an active procedure.
+            NativeOpcode { group: 0x80, id: 0x4d }
+                if self.native_abi.system == crate::NativeAbiProfile::WaveMaster =>
+            {
+                self.sys80_4c_invoke_thread_callback(trace_events)?
+            }
+            opcodes::SYS_INVOKE_THREAD_CALLBACK
+                if self.native_abi.system == crate::NativeAbiProfile::WaveMaster =>
+            {
+                // 41B760 reads CThread+4 through 40FD80.
+                Value::Int(self.thread.thread_id())
+            }
             opcodes::SYS_INVOKE_THREAD_CALLBACK => {
                 self.sys80_4c_invoke_thread_callback(trace_events)?
             }

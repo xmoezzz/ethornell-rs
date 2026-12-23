@@ -405,7 +405,12 @@ impl Vm {
     /// 0 returns 0; otherwise the OK|CANCEL prompt runs and only a confirmed
     /// quit returns 0.
     pub(crate) fn sys80_3f_find_media<A: SysApi>(&mut self, api: &mut A) -> VmResult<Value> {
-        let flags = self.pop_int()?;
+        let flags = if self.native_abi.system == crate::NativeAbiProfile::WaveMaster {
+            // 41B5A0 passes the marker, title and prompt directly to 4123E0.
+            1
+        } else {
+            self.pop_int()?
+        };
         let text = self.pop_string_lossy()?;
         let caption = self.pop_string_lossy()?;
         let marker = self.pop_string_lossy()?;

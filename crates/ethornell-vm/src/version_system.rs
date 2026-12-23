@@ -267,6 +267,53 @@ pub(super) fn replace_native_string(
 }
 
 impl Vm {
+    fn wave_master_install<A: SysApi>(&mut self, api: &mut A) -> VmResult<Value> {
+        let prompt = self.pop_string_lossy()?;
+        let info_file = self.pop_string_lossy()?;
+        let uninstall_source = self.pop_string_lossy()?;
+        let product = self.pop_string_lossy()?;
+        let flags = self.pop_int()?;
+        let messages = self.pop_ptr()?;
+        let markers = self.pop_ptr()?;
+        let disc_numbers = self.pop_ptr()?;
+        let count = self.pop_int()? as u32;
+        let list = self.pop_ptr()?;
+        let root = self.pop_string_lossy()?;
+        let bytes = count.checked_mul(4)
+            .ok_or_else(|| VmError::Runtime("invalid WaveMaster disc table".into()))?;
+        for ptr in [messages, markers, disc_numbers] {
+            self.resolve_range(ptr, bytes as usize)?;
+        }
+        let mut files = Vec::new();
+        let mut cursor = list;
+        loop {
+            let pointer = self.read_int(cursor, 2)?;
+            if pointer == 0 {
+                break;
+            }
+            files.push(self.read_c_string(pointer)?);
+            cursor = cursor.checked_add(4)
+                .ok_or_else(|| VmError::Runtime("unterminated WaveMaster file list".into()))?;
+        }
+        // Portable installs have a single resource root. The source and
+        // destination names are identical regardless of disc membership.
+        let installed = api.run_installer_workflow(&InstallerWorkflowRequest {
+            root,
+            optional_directories: Vec::new(),
+            required_directories: Vec::new(),
+            source_files: files.clone(),
+            destination_files: files,
+            vendor: String::new(),
+            product,
+            uninstall_source,
+            prompt,
+            mode: 0,
+            flags,
+            metadata: vec![info_file],
+        });
+        Ok(Value::Int(i32::from(installed)))
+    }
+
     pub(super) fn try_version_system<A: SysApi>(
         &mut self,
         api: &mut A,
@@ -275,6 +322,67 @@ impl Vm {
     ) -> VmResult<Option<Value>> {
         if self.native_abi.system == NativeAbiProfile::WaveMaster && group == 0x80 {
             let result = match id {
+                // 41B480/41B4D0 transfer the first 256 bytes of global data.
+                0x38 | 0x39 => {
+                    let path = format!("{}Bgi.dat", self.resource_primary_root(api));
+                    let ok = if id == 0x38 {
+                        if let Some(bytes) = api.read_user_file_bytes(&path).filter(|b| b.len() == 256) {
+                            let range = self.resolve_write_range(0, bytes.len())?;
+                            self.memory[range].copy_from_slice(&bytes);
+                            self.clear_shadow_values(0, bytes.len());
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        let range = self.resolve_range(0, 256)?;
+                        api.write_file_bytes(&path, &self.memory[range])
+                    };
+                    Some(Value::Int(i32::from(ok)))
+                }
+                // 41E980..41EB26 store an ordered string list for each key.
+                0x98 => {
+                    self.system80_shared.lock().expect("system80 state poisoned").wave_strings.clear();
+                    Some(Value::None)
+                }
+                0x99 => {
+                    let key = self.pop_int()?;
+                    let state = self.system80_shared.lock().expect("system80 state poisoned");
+                    Some(Value::Int(state.wave_strings.get(&key).map_or(0, |v| v.len() as i32)))
+                }
+                0x9c => {
+                    let string = self.pop_guest_string()?;
+                    let key = self.pop_int()?;
+                    self.system80_shared.lock().expect("system80 state poisoned")
+                        .wave_strings.entry(key).or_default().push(string);
+                    Some(Value::None)
+                }
+                0x9d => {
+                    let index = self.pop_int()? as usize;
+                    let key = self.pop_int()?;
+                    let output = self.pop_ptr()?;
+                    let record = {
+                        let state = self.system80_shared.lock().expect("system80 state poisoned");
+                        state.wave_strings.get(&key)
+                            .ok_or(i32::MIN + 1)
+                            .and_then(|v| v.get(index).cloned().ok_or(i32::MIN + 2))
+                    };
+                    let status = match record {
+                        Ok(text) => {
+                            self.write_guest_string(output, &text)?;
+                            0
+                        }
+                        Err(status) => status,
+                    };
+                    Some(Value::Int(status))
+                }
+                // 41C8C0 takes a file list and per-disc marker/prompt arrays.
+                0xf2 => Some(self.wave_master_install(api)?),
+                // 416700 tests for the DirectX component replaced by our host.
+                0xf7 => Some(Value::Int(1)),
+                // 415F90 and 4149F0 use the folder-file and special-folder
+                // contracts later moved to FA and FB.
+                0xf8 | 0xf9 => return self.try_builtin_sys_with_api(api, group, id + 2),
                 // 41BA70 accepts the five cursors supplied by the engine.
                 0x62 => {
                     let cursor = self.pop_int()?;
@@ -309,32 +417,18 @@ impl Vm {
                 return Ok(result);
             }
         }
-        if self.native_abi.system == NativeAbiProfile::HaremKingdom && (group, id) == (0x81, 0xb8) {
-            // BGI 1.656.3 4971F0 reads six operands and returns the first matching index.
-            return Ok(Some(Value::Int(self.search_native_records(false)?)));
-        }
-        let legacy_conversion = group == 0x81
-            && id == 0x21
-            && matches!(
-                self.native_abi.system,
-                NativeAbiProfile::Amachoco | NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern
-            );
-        let window_presentation = matches!((group, id), (0x81, 0x66 | 0x67 | 0x6c))
-            && self.native_abi.system.supports_window_presentation_calls();
-        let sentence_table = matches!((group, id), (0x81, 0xd8 | 0xda))
-            && self.native_abi.system.supports_incremental_sentence_tables();
-        if !legacy_conversion && !window_presentation && !sentence_table && !matches!(
+        let modern = self.native_abi.system == NativeAbiProfile::ModernFused;
+        let extended = matches!(
             self.native_abi.system,
             NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused
-        ) {
-            return Ok(None);
-        }
-        let modern = self.native_abi.system == NativeAbiProfile::ModernFused;
+        );
+        // Amachoco replaces the whole table. Later handlers merge named groups.
+        let incremental = self.native_abi.system != NativeAbiProfile::Amachoco;
         let probe_limit = if modern { 6 } else { 3 };
         Ok(Some(match (group, id) {
-            (0x80, 0xec..=0xee) => self.execute_native_extension(api,id)?,
+            (0x80, 0xec..=0xee) if extended => self.execute_native_extension(api,id)?,
             (0x81, 0xb8|0xb9) => Value::Int(self.search_native_records(id == 0xb9)?),
-            (0x81, 0x34) if modern => {
+            (0x81, 0x34) => {
                 // EC050 -> DCProcExamineHealthOfFile. The null archive is 9;
                 // an absent file is 1, before installing the native procedure.
                 let file=self.pop_string_lossy()?;
@@ -358,13 +452,13 @@ impl Vm {
                     }
                 }
             }
-            (0x81, 0x66) if window_presentation => {
+            (0x81, 0x66) => {
                 // 4BA950 / B6880: WS_SIZEBOX is the only differing style bit.
                 let enabled = self.pop_int()? != 0;
                 api.configure_window_resizable(enabled);
                 Value::None
             }
-            (0x81, 0x67) if window_presentation => {
+            (0x81, 0x67) => {
                 let output = self.pop_ptr()?;
                 let (first, second) = if modern {
                     let token = api.portable_window_identity();
@@ -379,7 +473,7 @@ impl Vm {
                 self.write_int(output.wrapping_add(4), 2, second)?;
                 Value::None
             }
-            (0x81, 0x6c) if window_presentation => {
+            (0x81, 0x6c) => {
                 let height = self.pop_int()?;
                 let width = self.pop_int()?;
                 let (native_width, native_height) = api.runtime_screen_dimensions();
@@ -412,7 +506,7 @@ impl Vm {
                 let config = self.pop_ptr()?;
                 Value::Int(i32::from(self.restore_gdb_buffers(api, config, config_size, user, user_size, &path)?))
             }
-            (0x81, 0x8c..=0x8f) if modern => {
+            (0x81, 0x8c..=0x8f) => {
                 // 1400F7080..F70B0 are original unconditional 80000004
                 // failure routines. EB480..EB600 map that status to 1.
                 if matches!(id,0x8c|0x8e) { self.pop_int()?; } else { self.pop_ptr()?; }
@@ -444,7 +538,7 @@ impl Vm {
                     Value::Int(1)
                 }
             }
-            (0x81, 0x06) if modern => {
+            (0x81, 0x06) => {
                 // 1400ECD10: rand_s, independent of the CRT rand stream.
                 let bound = self.pop_int()?;
                 if bound == 0 {
@@ -512,7 +606,7 @@ impl Vm {
             (0x81, 0x21) => {
                 let source = self.pop_value()?;
                 let output = self.pop_ptr()?;
-                let text = if legacy_conversion {
+                let text = if !extended {
                     // BGI 1.667.3 49A3F0 -> 4A49F0 passes code page 932 to
                     // MultiByteToWideChar, including for BCS sentence keys.
                     match source {
@@ -547,7 +641,7 @@ impl Vm {
                     encoding_kind(&source.bytes, probe_limit)
                 })
             }
-            (0x81, 0xd8) => {
+            (0x81, 0xd8) if incremental => {
                 // 4A2EF0 / 4F51E0 / 1400FDAD0: registration replaces named
                 // groups. Null clears, regardless of length.
                 let length = self.pop_int()?;
@@ -579,7 +673,7 @@ impl Vm {
                     }
                 }
             }
-            (0x81, 0xda) => {
+            (0x81, 0xda) if incremental => {
                 // 4A3100 / 1400FDA40 normalize both lookup keys to UTF-8.
                 let key = self.pop_guest_string()?.decode(probe_limit, self.system_encoding());
                 let group = self.pop_guest_string()?.decode(probe_limit, self.system_encoding());

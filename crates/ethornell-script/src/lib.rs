@@ -230,10 +230,10 @@ pub const NATIVE_REGISTERED_OPCODES: &[u8] = &[
     0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10,
     0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20,
     0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30,
-    0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3e, 0x3f, 0x40, 0x42,
+    0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3e, 0x3f, 0x40, 0x41, 0x42,
     0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58,
     0x59, 0x5a, 0x5b, 0x5d, 0x5e, 0x5f, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
-    0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x73, 0x74, 0x75, 0x77, 0x78, 0x79, 0x7a, 0x7b,
+    0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x7b,
     0x7c, 0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x90, 0x91, 0x92, 0xa0, 0xb0, 0xc0, 0xd0, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0xe0, 0xe2, 0xe3, 0xe4,
     0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xec, 0xed, 0xee, 0xef, 0xf0, 0xf1, 0xf2, 0xf4, 0xf5, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb, 0xff,
 ];
@@ -932,7 +932,20 @@ pub fn parse_bp_program_with_layout(
         },
         0,
     ));
-    let code_end = if module_size != 0 {
+    let wave_master = profile == native_abi::NativeAbiProfile::WaveMaster;
+    // WaveMaster stores two little-endian u16 lengths in the last header
+    // word. Bootstrap modules can exit through 80:6A without a final ret.
+    let pool_start = if wave_master && image.start == 16 {
+        let body = u16::from_le_bytes([buf[12], buf[13]]) as usize;
+        let pool = u16::from_le_bytes([buf[14], buf[15]]) as usize;
+        (body > 0 && pool > 0 && body + pool == image.end - image.start)
+            .then_some(image.start + body)
+    } else {
+        None
+    };
+    let code_end = if let Some(end) = pool_start {
+        end
+    } else if module_size != 0 {
         detect_bp_code_end(buf, image.start, image.end)
     } else {
         image.end
@@ -950,6 +963,15 @@ pub fn parse_bp_program_with_layout(
 
     while (cursor.position() as usize) < range.end - range.start {
         let relative = cursor.position() as usize;
+        // Early modules align the pool with zero fill. Only trim it after
+        // an unconditional transfer, never inside an operand or a literal.
+        if pool_start.is_some()
+            && matches!(instructions.last().map(|i: &BpInstruction| &*i.raw),
+                Some([0x14] | [0x17] | [0x80, 0x6a]))
+            && code[relative..range.len()].iter().all(|&b| b == 0)
+        {
+            break;
+        }
         let offset = (range.start + relative) as u64;
         let opcode_byte = match cursor.read_u8() {
             Ok(op) => op,
@@ -962,12 +984,16 @@ pub fn parse_bp_program_with_layout(
         let mut opcode_name_override = None;
 
         match opcode_byte {
+            0x40 if wave_master => opcode_name_override = Some("sin"),
             0x6c if getchar_layout == native_abi::GetcharLayout::WithByteCount => {
                 opcode_name_override = Some(GETCHAR_WITH_BYTE_COUNT);
             }
             // Preserve an explicit engine version that predates the ABI family's default.
             0x6c if profile.getchar_layout() != getchar_layout => {
                 opcode_name_override = Some(GETCHAR_WITHOUT_BYTE_COUNT);
+            }
+            0x7f if profile == native_abi::NativeAbiProfile::Anipani => {
+                opcode_name_override = Some("formatted_message");
             }
             0x7f if profile==native_abi::NativeAbiProfile::ModernFused => {
                 opcode_name_override=Some("native_buffer");
@@ -1184,7 +1210,9 @@ pub fn parse_bp_program_with_layout(
             _ => {}
         }
 
-        let opcode = if let Some(name) = opcode_name_override {
+        let opcode = if opcode_byte == 0x41 && !wave_master {
+            BpOpcode::Unknown(opcode_byte)
+        } else if let Some(name) = opcode_name_override {
             BpOpcode::Known {
                 code: opcode_byte,
                 name,
@@ -1337,26 +1365,33 @@ fn read_sleb32_operand(
     None
 }
 
-/// 498060 with two reserved low bits: signed LEB payload plus a width.
-/// The combined encoding has 34 useful bits, so decode in i64 before
-/// extracting width and validating the signed i32 payload.
-fn read_packed_immediate(cursor: &mut Cursor<&[u8]>, raw_len: &mut usize, warning: &mut Option<String>, operands: &mut Vec<BpOperand>) {
-    let mut packed = 0i64;
-    for index in 0..5 {
-        let Some(byte) = read_u8_operand(cursor, raw_len, warning) else { return; };
-        packed |= i64::from(byte & 0x7f) << (index * 7);
-        if byte & 0x80 == 0 {
-            if byte & 0x40 != 0 { packed |= -1i64 << ((index + 1) * 7); }
-            let payload = packed >> 2;
-            // The native compiler also emits unsigned representations of
-            // negative 32-bit cells (e.g. 80 80 80 80 08 for MIN).
-            if (i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&payload) {
-                operands.extend([BpOperand::U8((packed & 3) as u8), BpOperand::I32(payload as u32 as i32)]);
-            } else { *warning = Some("packed BP immediate overflow".into()); }
+/// 4950B0 / 498060 peel off the two width bits after the first byte.
+/// Continuations use x86 SHL r32, CL. A sixth byte starts at bit 33,
+/// so the shift count wraps to one. Consume through the terminator.
+fn read_packed_immediate(
+    cursor: &mut Cursor<&[u8]>,
+    raw_len: &mut usize,
+    warning: &mut Option<String>,
+    operands: &mut Vec<BpOperand>,
+) {
+    let Some(first) = read_u8_operand(cursor, raw_len, warning) else {
+        return;
+    };
+    let mut byte = first;
+    let mut value = u32::from((first & 0x7f) >> 2);
+    let mut bits = 5usize;
+    while byte & 0x80 != 0 {
+        let Some(next) = read_u8_operand(cursor, raw_len, warning) else {
             return;
-        }
+        };
+        byte = next;
+        value |= u32::from(byte & 0x7f).wrapping_shl(bits as u32);
+        bits = bits.saturating_add(7);
     }
-    *warning = Some("unterminated packed BP immediate".into());
+    if byte & 0x40 != 0 && bits < 32 {
+        value |= u32::MAX << bits;
+    }
+    operands.extend([BpOperand::U8(first & 3), BpOperand::I32(value as i32)]);
 }
 
 fn read_u32_operand(
@@ -1498,6 +1533,23 @@ mod tests {
         assert_eq!(opcode_name(0x44), Some("vec3_length"));
         assert_eq!(opcode_name(0x77), Some("engine_state"));
         assert_eq!(opcode_name(0xff), Some("script_extension"));
+    }
+
+    #[test]
+    fn wave_master_separates_literal_pool_even_without_a_return() {
+        let mut image = vec![16, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 4, 0, 4, 0];
+        image.extend([0x40, 0x41, 0x80, 0x6a, 0x83, 0x17, 0x81, 0x48]);
+        let p = parse_bp_program_profile(None, &image, native_abi::NativeAbiProfile::WaveMaster);
+        assert_eq!(p.instructions.len(), 3);
+        assert_eq!(p.instructions[0].opcode.name(), "sin");
+        assert_eq!(p.instructions[1].opcode.name(), "cos");
+        assert_eq!(p.code.as_slice(), &image[16..]);
+        let later = parse_bp_program(None, &[0x40, 0x41, 0x17]);
+        assert_eq!(later.instructions[0].opcode.name(), "ternary");
+        assert_eq!(later.instructions[1].opcode, BpOpcode::Unknown(0x41));
+        image[14] = 3;
+        let malformed = parse_bp_program_profile(None, &image, native_abi::NativeAbiProfile::WaveMaster);
+        assert!(malformed.instructions.len() > 3);
     }
 
     #[test]

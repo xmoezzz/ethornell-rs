@@ -2648,6 +2648,15 @@ impl RuntimeTraceApi {
                 self.graph_bitmap_unblend_color = color;
                 ethornell_vm::Value::None
             }
+            (0x90, 0x1c) if self.native_abi.graph90 == ethornell_vm::NativeAbiProfile::WaveMaster => {
+                // 4187C0 -> 401BC0 creates a destination with the source size.
+                let source = pop_int_value(stack).unwrap_or_default();
+                let destination = pop_int_value(stack).unwrap_or_default();
+                if !self.clone_graph_bitmap(source, destination) {
+                    return Some(Err(ethornell_vm::VmError::Runtime("90:1C: missing bitmap".into())));
+                }
+                ethornell_vm::Value::None
+            }
             (0x90, 0x19..=0x1D) => {
                 let count=match id {0x19=>7,0x1A=>6,0x1B|0x1D=>4,0x1C=>10,_=>unreachable!()};
                 let args=Self::graph90_source_args(stack,count);
@@ -4370,6 +4379,11 @@ impl RuntimeTraceApi {
                 ethornell_vm::Value::None
             }
             (0x90, 0x70) => {
+                let grid = if self.native_abi.graph90 == ethornell_vm::NativeAbiProfile::WaveMaster {
+                    Some(Self::graph90_source_args(stack, 3))
+                } else {
+                    None
+                };
                 let handle = self.graph90_allocate_object(
                     GRAPH90_MAP_TAG,
                     8,
@@ -4381,6 +4395,13 @@ impl RuntimeTraceApi {
                     return Some(Err(ethornell_vm::VmError::Runtime(
                         "これ以上、マップオブジェクトを生成する事は出来ません".into(),
                     )));
+                }
+                if let Some(a) = grid {
+                    // 419130 -> 406DF0 creates a map with square cells.
+                    if let Err(error) = self.configure_native_map(0x76, &[handle, a[0], a[1], a[2], a[2]]) {
+                        self.graph90_release_object(handle, GRAPH90_MAP_TAG, 8, GRAPH90_CLASS_MAP);
+                        return Some(Err(error));
+                    }
                 }
                 ethornell_vm::Value::Int(handle)
             }
@@ -4410,6 +4431,14 @@ impl RuntimeTraceApi {
                     self.graph90_set_enabled(*handle, *enabled != 0);
                     self.graph90_record_call(*handle, id, &args);
                 }
+                ethornell_vm::Value::None
+            }
+            (0x90, 0x77) if self.native_abi.graph90 == ethornell_vm::NativeAbiProfile::WaveMaster => {
+                let args = Self::graph90_source_args(stack, 5);
+                if let Err(error) = self.configure_native_map(id, &args) {
+                    return Some(Err(error));
+                }
+                self.graph90_record_call(args[0], id, &args);
                 ethornell_vm::Value::None
             }
             (0x90, 0x75 | 0x76 | 0x79 | 0x7A) => {

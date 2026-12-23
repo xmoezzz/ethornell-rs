@@ -31,6 +31,28 @@ impl Vm {
         }
         self.resolve_range(source,low)
     }
+    pub(super) fn upload_map_grid<A: GraphApi>(
+        &self,
+        api: &mut A,
+        object: i32,
+        width: u32,
+        height: u32,
+        pointer: u32,
+    ) -> VmResult<()> {
+        let bytes = width.checked_mul(height)
+            .and_then(|count| count.checked_mul(2))
+            .filter(|&bytes| bytes != 0)
+            .ok_or_else(|| VmError::Runtime("invalid map dimensions".into()))?;
+        let range = self.resolve_range(pointer, bytes as usize)?;
+        let tiles: Vec<_> = self.memory[range].chunks_exact(2)
+            .map(|cell| u16::from_le_bytes([cell[0], cell[1]]))
+            .collect();
+        if !api.upload_map_tile_data(object, width, height, &tiles) {
+            return Err(VmError::Runtime("invalid map or tile dimensions".into()));
+        }
+        Ok(())
+    }
+
     pub(super) fn try_version_graph<A: SysApi + GraphApi>(
         &mut self,
         api: &mut A,
@@ -39,15 +61,34 @@ impl Vm {
         trace_events: bool,
     ) -> VmResult<Option<Value>> {
         if self.native_abi.graph90 == NativeAbiProfile::WaveMaster {
+            // 4192F0 -> 411080 reads a 16-byte tile header. Only the
+            // trailing u16 tile grid is passed to the display backend.
+            if (code, id) == (0x90, 0x76) {
+                let header = self.pop_ptr()?;
+                let object = self.pop_int()?;
+                self.resolve_range(header, 16)?;
+                let width = self.read_int(header, 1)?;
+                let height = self.read_int(header.wrapping_add(2), 1)?;
+                if self.read_int(header.wrapping_add(4), 1)? != 2 {
+                    return Err(VmError::Runtime("90:76: expected 16-bit map cells".into()));
+                }
+                self.upload_map_grid(api, object, width, height, header.wrapping_add(16))?;
+                return Ok(Some(Value::None));
+            }
             // These WaveMaster calls have equivalents under later selectors.
             let equivalent = match (code, id) {
                 (0x90, 0x19) => Some((0x92, 0x1c)),
+                (0x90, 0x1f) => Some((0x90, 0x0f)),
                 (0x90, 0x44) => Some((0x90, 0x4c)),
                 (0x90, 0x55) => Some((0x90, 0x56)),
                 (0x90, 0x56) => Some((0x90, 0x57)),
                 (0x90, 0x87) => Some((0x91, 0x88)),
                 (0x90, 0x8a) => Some((0x91, 0x89)),
                 (0x90, 0x8c) => Some((0x92, 0x8e)),
+                // 419900 -> 408120 composites a bitmap into the window.
+                (0x90, 0x8d) => Some((0x92, 0x8d)),
+                // 419A20 -> 408660 pushes success, cursor X and cursor Y.
+                (0x90, 0x8e) => Some((0x91, 0x8d)),
                 _ => None,
             };
             if let Some((group, target)) = equivalent {
@@ -58,11 +99,14 @@ impl Vm {
                     args[3] = Value::Str(self.value_as_string_lossy(args[3].clone())?);
                 }
                 let mut call = NativeCallFrame::new(NativeOpcode { group, id: target }, args);
-                return api.call_graph(&mut call).map(Some);
+                let result = api.call_graph(&mut call)?;
+                let mut remaining = call.into_args();
+                let result = self.settle_native_call_outputs(code, id, &mut remaining, result);
+                return Ok(Some(result));
             }
         }
         Ok(match (code, id) {
-            (0x91, 0x04) if self.native_abi.graph91 == NativeAbiProfile::ModernFused => {
+            (0x91, 0x04) => {
                 // 1400E30B0 -> DCProcRegisterBmp -> DCProcDecodeData.
                 // PopPtr returns a guest buffer, not a filename. Argument 2
                 // is its source byte count; it is not a decode-mode selector.
@@ -171,7 +215,7 @@ impl Vm {
                 self.write_int(destination.wrapping_add(4), 2, y as u32)?;
                 Some(Value::None)
             }
-            (0x91, 0xbd) if self.native_abi.graph91 == NativeAbiProfile::ModernFused => {
+            (0x91, 0xbd) => {
                 let initial = self.pop_int()?;
                 let duration = self.pop_int()?;
                 let curve_in = self.pop_int()?;
@@ -216,7 +260,7 @@ impl Vm {
                     &points,
                 )?))
             }
-            (0x92, 0x94) if self.native_abi.text.supports_text_line_height_record() => {
+            (0x92, 0x94) => {
                 // BGI 1.656.3 491540 -> 43A830 also peeks when the BP output pointer is null.
                 let token = self.pop_int()?;
                 let destination = self.pop_ptr()?;

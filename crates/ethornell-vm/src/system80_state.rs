@@ -174,6 +174,7 @@ impl ExclusionRegistry {
 #[derive(Debug, Default)]
 pub(crate) struct System80SharedState {
     pub(crate) history: StructuredHistoryState,
+    pub(crate) wave_strings: BTreeMap<i32, Vec<crate::version_system::GuestStringBytes>>,
     pub(crate) exclusions: ExclusionRegistry,
     pub(crate) system_mode_flag: u32,
 }

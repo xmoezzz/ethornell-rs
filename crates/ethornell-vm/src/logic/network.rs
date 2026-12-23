@@ -1,6 +1,8 @@
 //! BGI 1.687 D0:C0..C8 (1400AA060..1400AA420): directed, spatially weighted
 //! route networks. Nodes and edges are process state, shared by BP threads.
-use crate::{NativeAbiProfile, Value, Vm, VmError, VmResult};
+#[cfg(test)]
+use crate::NativeAbiProfile;
+use crate::{Value, Vm, VmError, VmResult};
 use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Debug, Default)]
@@ -99,16 +101,13 @@ impl Network {
 
 impl Vm {
     pub(crate) fn execute_network(&mut self, id: u8) -> VmResult<Option<Value>> {
-        if self.native_abi.logic != NativeAbiProfile::ModernFused {
+        if !matches!(id, 0xc0..=0xc8) {
             return Ok(None);
         }
-        let argc = match id {
-            0xc0 | 0xc4 | 0xc7 => 3,
-            0xc1 | 0xc2 => 1,
-            0xc5 => 2,
-            0xc6 | 0xc8 => 6,
-            _ => return Ok(None),
+        let Some(contract) = self.native_abi.lookup(0xd0, u16::from(id)) else {
+            return Ok(None);
         };
+        let argc = contract.argc;
         let mut a = Vec::with_capacity(argc);
         for _ in 0..argc {
             a.push(self.pop_int()?);

@@ -33,6 +33,8 @@ impl RuntimeTraceApi {
         // 41AC70 -> 420930 controls the already loaded WaveMaster BGM.
         let wave_master_bgm_control =
             self.native_abi.sound == ethornell_vm::NativeAbiProfile::WaveMaster && id == 0x11;
+        let wave_master_ramp =
+            self.native_abi.sound == ethornell_vm::NativeAbiProfile::WaveMaster && id == 0x14;
         let id = if wave_master_bgm_control { 0x14 } else { id };
 
         // BGI 1.622 sub_4984C0/498510/498560/4985B0 validate as
@@ -41,7 +43,7 @@ impl RuntimeTraceApi {
         // Houkago FD sub_4A6C30 raises the SE limit to 128; all SE banks
         // are sized together from the verified session profile.
         let channel_limit = match id {
-            0x14 if wave_master_bgm_control => Some(8),
+            0x14 if wave_master_bgm_control || wave_master_ramp => Some(8),
             0x08 | 0x14 | 0x16 | 0x17 | 0x18 | 0x19 | 0x1C => Some(16),
             0x09 | 0x22 | 0x24 | 0x25 | 0x26 | 0x2C | 0x2F => {
                 Some(self.sound_primary_volumes.len())
@@ -52,6 +54,7 @@ impl RuntimeTraceApi {
             let args = stack.iter().map(value_to_i32).collect::<Vec<_>>();
             let channel = args.first().copied().unwrap_or_default();
             let parameters: &[(&str, usize)] = match id {
+                0x14 if wave_master_ramp => &[("volume", 1)],
                 0x24 => &[("pan", 2), ("volume", 1)],
                 0x17 => &[("pan", 1)],
                 0x08 | 0x09 | 0x16 | 0x1C | 0x2C => &[("volume", 1)],
@@ -228,6 +231,19 @@ impl RuntimeTraceApi {
                 ethornell_vm::Value::None
             }
             // sub_4A3150 forwards pause/resume to the resident BGM buffer.
+            // WaveMaster 41ACB0 -> 420960 ramps to an arbitrary gain.
+            0x14 if wave_master_ramp => {
+                let duration = pop_int_value(stack).unwrap_or_default();
+                let gain = pop_int_value(stack).unwrap_or_default();
+                let channel = pop_int_value(stack).unwrap_or_default() as usize;
+                self.bgm_fade_ramps[channel] = Some(NativeSoundRamp::new(
+                    self.native_sound_tick,
+                    duration,
+                    self.bgm_fade_volumes[channel],
+                    gain as u8,
+                ));
+                ethornell_vm::Value::None
+            }
             0x14 => {
                 // sub_4873C0: channel >= 16 is fatal (sub_497A40); sub_4A2AB0
                 // ignores an unloaded channel and calls the stream's
@@ -1599,6 +1615,17 @@ mod tests {
             assert!(call.args().is_empty());
         }
         result
+    }
+
+    #[test]
+    fn wave_master_volume_ramp_consumes_three_values() {
+        let mut api = api_with_resident_channel();
+        api.native_abi.sound = ethornell_vm::NativeAbiProfile::WaveMaster;
+        sound_call(&mut api, 0x14, &[0, 42, 100]).unwrap();
+        let ramp = api.bgm_fade_ramps[0].unwrap();
+        assert_eq!(ramp.sample(api.native_sound_tick + 100).0, 42);
+        assert!(sound_call(&mut api, 0x14, &[0, 129, 100]).is_err());
+        assert!(sound_call(&mut api, 0x14, &[8, 42, 100]).is_err());
     }
 
     #[test]

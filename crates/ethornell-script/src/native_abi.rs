@@ -144,157 +144,193 @@ impl NativeAbiProfile {
     }
 }
 
-pub fn lookup_profile(profile: NativeAbiProfile, group:u8, id:u16)->Option<NativeCallAbi> {
-    if profile == NativeAbiProfile::WaveMaster {
-        let (argc, stack_outputs) = match (group, id) {
-            (0x80, 0x1a) => (2, 1),
-            (0x80, 0x1b | 0x1c) => (1, 1),
-            (0x80, 0x62 | 0x64) => (1, 0),
-            (0x80, 0x70) => (0, 0),
-            (0x80, 0xfc) => (0, 1),
-            (0x90, 0x19) => (10, 1),
-            (0x90, 0x43) => (8, 0),
-            (0x90, 0x44 | 0x56 | 0x8a) | (0xa0, 0x11) => (2, 0),
-            (0x90, 0x8c) => (1, 0),
-            (0x90, 0xb1) => (3, 0),
-            (0x90, 0x55 | 0x87) => (7, 0),
-            _ => return lookup_profile(NativeAbiProfile::Tayutama, group, id),
-        };
-        return Some(NativeCallAbi {
+impl NativeCallAbi {
+    const fn direct(argc: usize, stack_outputs: usize) -> Self {
+        Self {
             argc,
             stack_outputs,
             installs_procedure: false,
             raw_descriptor_bit8: stack_outputs != 0,
-        });
+        }
     }
-    if matches!(profile, NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused) {
-        let extension = match (group,id) {
-            (0x80,0x03|0x9f|0xec) => Some((2,1)),
-            (0x80,0xed) | (0x81,0x00|0x27) => Some((1,1)),
-            (0x80,0xee) => Some((6,1)),
-            (0x81,0x06) if profile==NativeAbiProfile::ModernFused => Some((1,1)),
-            (0x81,0x20) => Some((3,1)),
-            (0x81,0x21) => Some((2,0)),
-            (0x81,0x48) => Some((4,0)),
-            (0xb0,0x2a) => Some((1,1)),
-            (0x81,0x80) => Some((5,1)),
-            (0x81,0xb8) => Some((6,1)),
-            (0x81,0xb9) => Some((7,1)),
-            (0x81,0x8c..=0x8f) if profile==NativeAbiProfile::ModernFused => Some((2,1)),
-            (0xd0,0x62|0x63) => Some((4,1)),
-            (0xd0,0x71) => Some((9,1)),
-            (0xd0,0x7b) => Some((13,1)),
+
+    const fn procedure(argc: usize, stack_outputs: usize) -> Self {
+        Self {
+            argc,
+            stack_outputs,
+            installs_procedure: true,
+            raw_descriptor_bit8: true,
+        }
+    }
+}
+
+/// Runtime extensions and overrides, separate from the original 695-slot table.
+/// A missing registration on an older build does not by itself change a call's
+/// semantics. Resolve genuine selector collisions before shared extensions.
+pub fn extension_contract(profile: NativeAbiProfile, group: u8, id: u16) -> Option<NativeCallAbi> {
+    use NativeAbiProfile::{Anipani, ModernFused, WaveMaster};
+    if profile == WaveMaster {
+        let early = match (group, id) {
+            (0x80, 0x11 | 0x12 | 0x59 | 0xf9) => Some((1, 0)),
+            (0x80, 0x13 | 0x98) => Some((0, 0)),
+            (0x80, 0x14) => Some((1, 1)),
+            (0x80, 0x31 | 0x3f) => Some((3, 1)),
+            (0x80, 0x32 | 0xf8) => Some((2, 1)),
+            (0x80, 0x38 | 0x39 | 0x4c | 0xf7) => Some((0, 1)),
+            (0x80, 0x94) => Some((12, 0)),
+            (0x80, 0x9c) => Some((2, 0)),
+            (0x80, 0xf0) => Some((7, 1)),
+            (0x80, 0xf1) => Some((5, 1)),
+            (0x80, 0xf2) => Some((11, 1)),
+            (0x80, 0x1a) => Some((2, 1)),
+            (0x80, 0x1b | 0x1c) => Some((1, 1)),
+            (0x80, 0x4d) => Some((4, 1)),
+            (0x80, 0x62 | 0x64 | 0xff) => Some((1, 0)),
+            (0x80, 0x70) => Some((0, 0)),
+            (0x80, 0xfc) => Some((0, 1)),
+            (0x90, 0x19) => Some((10, 1)),
+            (0x90, 0x1c | 0x76) => Some((2, 0)),
+            (0x90, 0x1f | 0x9a) => Some((1, 0)),
+            (0x90, 0x70) => Some((3, 1)),
+            (0x90, 0x77) => Some((5, 0)),
+            (0xa0, 0x14) => Some((3, 0)),
+            (0x90, 0x43) => Some((8, 0)),
+            (0x90, 0x44 | 0x56 | 0x8a) | (0xa0, 0x11) => Some((2, 0)),
+            (0x90, 0x55 | 0x87) => Some((7, 0)),
+            (0x90, 0x8c) => Some((1, 0)),
+            (0x90, 0x8d) => Some((6, 0)),
+            (0x90, 0x8e) => Some((1, 3)),
+            (0x90, 0xb1) => Some((3, 0)),
             _ => None,
         };
-        if let Some((argc,stack_outputs))=extension {
-            return Some(NativeCallAbi {argc,stack_outputs,installs_procedure:false,raw_descriptor_bit8:stack_outputs!=0});
+        if let Some((argc, outputs)) = early {
+            return Some(NativeCallAbi::direct(argc, outputs));
         }
     }
-
-    let common = match (group,id) {
-        (0x90,0xc1) => Some((3,1)),
-        (0x90,0xcf) => Some((4,0)),
-        (0x92,0x31) | (0x92,0x3d) => Some((1,1)),
-        (0x92,0x94) if profile.supports_text_line_height_record() => Some((2,1)),
-        (0x81,0xb8) if profile == NativeAbiProfile::HaremKingdom => Some((6,1)),
-        (0x92,0x95) if profile.supports_window_text_extent() => Some((1,1)),
-        // BGI 1.678 (4D35B0) and 1.680 (4D7260) push the enumeration result.
-        (0xb0,0xc5) if profile.supports_charset_font_enumeration() => Some((2,1)),
-        (0x81,0x66|0x67) if profile.supports_window_presentation_calls() => Some((1,0)),
-        (0x81,0x6c) if profile.supports_window_presentation_calls() => Some((2,1)),
-        (0x81,0xd8) if profile.supports_incremental_sentence_tables() => Some((2,1)),
-        (0x81,0xda) if profile.supports_incremental_sentence_tables() => Some((3,1)),
-        // BGI 1.656.3 48BCE0 pops the resource mode and pushes success.
-        (0x91,0x09) if profile.supports_graph91_resource_mode() => Some((1,1)),
-        (0x91,0x0a) if profile == NativeAbiProfile::HaremKingdom => Some((2,1)),
-        _ => None,
+    let (argc, outputs) = match (group, id) {
+        // Only the fused BP grammar consumes a selector after byte 7F.
+        // 8A/8B consume additional format arguments in the handler.
+        (0x7f, _) if profile == ModernFused => {
+            let argc = match id {
+                0 => 5,
+                0x80 | 0x82 | 0x88 | 0x8b => 2,
+                0x81 | 0x83 | 0x89 => 1,
+                0x84..=0x86 => 4,
+                0x8a => 3,
+                _ => return None,
+            };
+            (argc, 1)
+        }
+        (0x80, 0x03 | 0x9f) => (2, 1),
+        // ED/EE also name the legacy extension-state query and reset.
+        (0x80, 0xec..=0xee) if matches!(profile, Anipani | ModernFused) => {
+            (match id { 0xec => 2, 0xed => 1, _ => 6 }, 1)
+        }
+        (0x80, 0xed) => (1, 1),
+        (0x80, 0xee) => (0, 0),
+        (0x80, 0xef) => (1, 0),
+        (0x81, 0x00 | 0x02 | 0x06 | 0x27) => (1, 1),
+        (0x81, 0x01 | 0x03) => (0, 1),
+        (0x81, 0x20 | 0xda) => (3, 1),
+        (0x81, 0x21) => (2, 0),
+        (0x81, 0x34) => return Some(NativeCallAbi::procedure(2, 1)),
+        (0x81, 0x48) => (4, 0),
+        (0x81, 0x66 | 0x67) => (1, 0),
+        (0x81, 0x6c | 0x8c..=0x8f | 0xd8) => (2, 1),
+        (0x81, 0x80) => (5, 1),
+        (0x81, 0xb8) => (6, 1),
+        (0x81, 0xb9) => (7, 1),
+        // 1.687 pushes a status at 1400D8F90. 1.653.3 at 488420 does not.
+        (0x90, 0x9a) if profile == ModernFused => (3, 1),
+        (0x90, 0xc1) => (3, 1),
+        (0x90, 0xcf) => (4, 0),
+        (0x91, 0x00) => (1, 0),
+        (0x91, 0x04) => return Some(NativeCallAbi::procedure(6, 0)),
+        (0x91, 0x05) => (4, 1),
+        (0x91, 0x09 | 0xbc | 0xfb) => (1, 1),
+        (0x91, 0x0a) => (2, 1),
+        (0x91, 0xbd) => (11, 1),
+        (0x91, 0xf8) => return Some(NativeCallAbi::procedure(3, 0)),
+        (0x91, 0xf9 | 0xfa) => (0, 1),
+        (0x92, 0x0e) => (3, 0),
+        (0x92, 0x0f) => (2, 0),
+        (0x92, 0x31 | 0x3d | 0x95) => (1, 1),
+        (0x92, 0x94) => (2, 1),
+        (0x92, 0x99) => (7, 1),
+        (0xb0, 0x12 | 0x6c) => (6, 1),
+        (0xb0, 0x1b) => (8, 0),
+        (0xb0, 0x1e | 0x1f | 0x62 | 0x68 | 0x6a) => (3, 1),
+        (0xb0, 0x2a | 0x61 | 0x66) => (1, 1),
+        (0xb0, 0x60 | 0x6d) => (7, 1),
+        (0xb0, 0x63 | 0x67 | 0xc5) => (2, 1),
+        (0xb0, 0x6f) => (5, 1),
+        (0xb0, 0xc8) => (2, 0),
+        (0xb0, 0xcf) => (0, 0),
+        (0xd0, id) => return logic_contract(id),
+        (0xe0, 0x00 | 0x40 | 0x80) => (0, 0),
+        (0xe0, 0x20) => (4, 1),
+        (0xe0, 0x3f | 0x93 | 0x94 | 0xc2) => (2, 1),
+        (0xe0, 0x90) if profile == ModernFused => (0, 0),
+        (0xe0, 0x90 | 0x91) => (1, 1),
+        (0xe0, 0x92) => (2, 1),
+        (0xe0, 0x96) => (0, 0),
+        (0xe0, 0xc0) => (1, 0),
+        _ => return None,
     };
-    if let Some((argc,stack_outputs)) = common {
-        return Some(NativeCallAbi { argc,stack_outputs,installs_procedure:false,raw_descriptor_bit8:stack_outputs!=0 });
-    }
-    // 1.653 48A560 / 1.656.3 48BC40 / 1.687 1400E3200 set the forced-present flag.
-    if profile != NativeAbiProfile::Tayutama && (group,id) == (0x91,0x00) {
-        return Some(NativeCallAbi { argc:1, stack_outputs:0, installs_procedure:false, raw_descriptor_bit8:false });
-    }
-    if profile == NativeAbiProfile::Anipani && (group,id) == (0x92,0x99) {
-        return Some(NativeCallAbi { argc:7, stack_outputs:1, installs_procedure:false, raw_descriptor_bit8:true });
-    }
-    if profile==NativeAbiProfile::ModernFused && (group,id)==(0xb0,0xcf) {return Some(NativeCallAbi {argc:0,stack_outputs:0,installs_procedure:false,raw_descriptor_bit8:false});}
-    if profile == NativeAbiProfile::ModernFused && group==0x7f {
-        // 8A/8B additionally consume the arguments named by their format.
-        let argc=match id {0=>5,0x80|0x82|0x88|0x8b=>2,0x81|0x83|0x89=>1,0x84..=0x86=>4,0x8a=>3,_=>return None};
-        return Some(NativeCallAbi {argc,stack_outputs:1,installs_procedure:false,raw_descriptor_bit8:true});
-    }
-    if profile == NativeAbiProfile::ModernFused {
-        let (argc, outputs, procedure) = match (group,id) {
-            // NSM 1.686.4 1400D8190 / Triple 1.687 1400D8F90:
-            // three operand pops and one status push. ESchool 1.653.3
-            // 488420 pops the same three values but pushes no result.
-            (0x90,0x9a) => (3,1,false),
-            (0x81,0x34) => (2,1,true),
-            (0xb0,0x12) => (6,1,false),
-            (0xb0,0x1b) => (8,0,false),
-            (0xb0,0x1e|0x1f) => (3,1,false),
-            (0xb0,0x60|0x6d) => (7,1,false),
-            (0xb0,0x61|0x66) => (1,1,false),
-            (0xb0,0x62|0x68|0x6a) => (3,1,false),
-            (0xb0,0x63|0x67) => (2,1,false),
-            (0xb0,0x6c) => (6,1,false),
-            (0xb0,0x6f) => (5,1,false),
-            (0xb0,0xc8) => (2,0,false),
-            (0xb0,0xcf) => (0,0,false),
-            (0xd0,0xc0|0xc4|0xc7) => (3,1,false),
-            (0xd0,0xc1|0xc2) => (1,1,false),
-            (0xd0,0xc5) => (2,1,false),
-            (0xd0,0xc6|0xc8) => (6,1,false),
-            (0x91,0x04) => (6,0,true),
-            (0x91,0xbc) => (1,1,false),
-            (0x91,0xbd) => (11,1,false),
-            (0x91,0xf8) => (3,0,true),
-            (0x91,0xf9) | (0x91,0xfa) => (0,1,false),
-            (0x91,0xfb) => (1,1,false),
-            _ => (0,0,false),
-        };
-        if argc != 0 || outputs != 0 || procedure {
-            return Some(NativeCallAbi { argc, stack_outputs:outputs, installs_procedure:procedure, raw_descriptor_bit8:outputs!=0 || procedure });
-        }
-    }
+    Some(NativeCallAbi::direct(argc, outputs))
+}
 
-    if profile == NativeAbiProfile::Anipani && (group, id) == (0x91, 0x0a) {
-        // Legacy extended table: 48A600 pops value then key, calls
-        // 401EC0 -> 408840, and pushes success. Both raster option keys are
-        // shared with the later FD/Modern tables; this is not a zero-arg slot.
-        return Some(NativeCallAbi { argc: 2, stack_outputs: 1, installs_procedure: false, raw_descriptor_bit8: true });
-    }
-    if matches!(profile, NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern | NativeAbiProfile::ModernFused) {
-        let (argc, stack_outputs) = match (group, id) {
-            // FD native 49F1E0 / 4956F0 and the matching later tables.
-            (0x81, 0x00) | (0x81, 0x02) => (1, 1),
-            (0x81, 0x01) | (0x81, 0x03) => (0, 1),
-            // The CP932 -> UTF-8 conversion retains two pops and no result
-            // across ESchoolLife's pre-fused and later native tables.
-            (0x81, 0x21) => (2, 0),
-            (0x91, 0x05) => (4, 1),
-            (0x91, 0x0a) => (2, 1),
-            (0x92, 0x0e) => (3, 0),
-            (0x92, 0x0f) if matches!(profile, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused) => (2, 0),
-            (0x92, 0x99) => (7, 1),
-            _ => return lookup(group, id),
-        };
-        return Some(NativeCallAbi { argc, stack_outputs, installs_procedure: false, raw_descriptor_bit8: stack_outputs != 0 });
-    }
-    if profile==NativeAbiProfile::Amachoco {
-        let (argc,stack_outputs)=match (group,id) {
-            (0x81,0x00)=>(1,1),
-            (0x81,0x21)=>(2,0),
-            (0x81,0xD8)=>(2,1),
-            (0x81,0xDA)=>(3,1),
-            (0x92,0x99)=>(7,1),
-            _=>return lookup(group,id),
-        };
-        return Some(NativeCallAbi {argc,stack_outputs,installs_procedure:false,raw_descriptor_bit8:stack_outputs!=0});
-    }
-    lookup(group,id)
+pub fn lookup_profile(profile: NativeAbiProfile, group: u8, id: u16) -> Option<NativeCallAbi> {
+    extension_contract(profile, group, id).or_else(|| lookup(group, id))
+}
+
+fn logic_contract(id: u16) -> Option<NativeCallAbi> {
+    let (argc, result) = match id {
+        0x00 => (3, true),
+        0x01 => (1, true),
+        0x04 => (4, true),
+        0x05 => (3, true),
+        0x10 | 0x11 | 0x12 => (2, true),
+        0x14 | 0x15 => (4, true),
+        0x16 | 0x17 | 0x18 => (3, true),
+        0x20 | 0x21 => (6, true),
+        0x22 => (3, true),
+        0x23 => (4, true),
+        0x28 => (11, true),
+        0x2c => (5, true),
+        0x2d => (6, true),
+        0x40 | 0x41 => (1, true),
+        0x60 => (13, true),
+        0x61 => (2, true),
+        0x62 | 0x63 => (4, true),
+        0x64 => (5, true),
+        0x65 => (3, true),
+        0x66 => (5, true),
+        0x67 => (3, true),
+        0x68 | 0x69 => (4, true),
+        0x6a => (5, true),
+        0x70 => (7, true),
+        0x71 => (9, true),
+        0x72 => (11, true),
+        0x74 => (5, true),
+        0x75 => (9, true),
+        0x78 => (5, true),
+        0x79 => (4, true),
+        // sub_4787C0 pops five integers and one pointer.
+        0x7a => (6, true),
+        0x7b => (13, true),
+        0x80 => (1, false),
+        0x81 => (1, true),
+        0x84 | 0x87 | 0x8c => (2, true),
+        0x88 | 0x8a | 0x8d => (5, true),
+        0x8e => (3, true),
+        0xc0 | 0xc4 | 0xc7 => (3, true),
+        0xc1 | 0xc2 => (1, true),
+        0xc5 => (2, true),
+        0xc6 | 0xc8 => (6, true),
+        _ => return None,
+    };
+    Some(NativeCallAbi::direct(argc, usize::from(result)))
 }
 
 impl NativeCallAbi {
@@ -590,6 +626,49 @@ pub fn installs_procedure(group: u8, id: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_extensions_preserve_stack_and_procedure_contracts() {
+        use NativeAbiProfile::*;
+        for p in [Tayutama, WaveMaster, Amachoco, Anipani, HaremKingdom, HoukagoFd, Modern, ModernFused] {
+            for (group, id, argc, outputs, procedure) in [
+                (0x81, 0x34, 2, 1, true),
+                (0x91, 0x04, 6, 0, true),
+                (0x91, 0xf8, 3, 0, true),
+                (0x91, 0xf9, 0, 1, false),
+                (0x91, 0xfa, 0, 1, false),
+                (0x92, 0x94, 2, 1, false),
+                (0xb0, 0x60, 7, 1, false),
+                (0xd0, 0x7b, 13, 1, false),
+                (0xd0, 0xc8, 6, 1, false),
+                (0xe0, 0x20, 4, 1, false),
+            ] {
+                let call = lookup_profile(p, group, id).unwrap();
+                assert_eq!((call.argc, call.stack_outputs, call.installs_procedure),
+                           (argc, outputs, procedure), "{p:?} {group:02x}:{id:02x}");
+            }
+            assert_eq!(lookup_profile(p, 0x80, 0x4c).unwrap().argc, if p == WaveMaster { 0 } else { 4 });
+            assert_eq!(lookup_profile(p, 0x80, 0xee).unwrap().argc, if matches!(p, Anipani | ModernFused) { 6 } else { 0 });
+            assert_eq!(lookup_profile(p, 0xe0, 0x90).unwrap().argc, usize::from(p != ModernFused));
+            assert_eq!(lookup_profile(p, 0x7f, 0x88).is_some(), p == ModernFused);
+            assert!(lookup_profile(p, 0xd0, 0xc3).is_none());
+        }
+    }
+
+    #[test]
+    fn profile_free_stack_analysis_uses_shared_call_contracts() {
+        use crate::calls::{known_call_arg_count, known_call_returns_value, known_call_stack_output_count};
+        for (group, id, args, outputs) in [
+            (0x91, 0xf8, 3, 0),
+            (0x91, 0xfa, 0, 1),
+            (0x92, 0x94, 2, 1),
+            (0xb0, 0xc5, 2, 1),
+        ] {
+            assert_eq!(known_call_arg_count(group, id), Some(args));
+            assert_eq!(known_call_stack_output_count(group, id), outputs);
+            assert_eq!(known_call_returns_value(group, id), outputs != 0);
+        }
+    }
 
     #[test]
     fn presets_preserve_every_dispatch_slot() {
