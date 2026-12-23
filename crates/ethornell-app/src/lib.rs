@@ -401,7 +401,10 @@ fn resolve_native_profile(
     };
     let (dispatch, legacy, unavailable) =
         match native_profile::apply(manager, &mut resolution.profile)? {
-            native_profile::ProfileInspection::Confirmed => return Ok(resolution),
+            native_profile::ProfileInspection::Confirmed => {
+                resolution.profile.refine_bootstrap_tables(bootstrap);
+                return Ok(resolution);
+            }
             native_profile::ProfileInspection::LegacyDispatch(legacy) => (
                 DispatchEvidence::Unfused,
                 Some(legacy),
@@ -417,6 +420,7 @@ fn resolve_native_profile(
         if let Some(legacy) = legacy {
             legacy.apply(&mut resolution.profile);
         }
+        resolution.profile.refine_bootstrap_tables(bootstrap);
         return Ok(resolution);
     }
     let fallback = match script_api_profile::configured(manager, script, bootstrap, dispatch)? {

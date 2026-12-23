@@ -946,6 +946,33 @@ pub(super) fn apply(
     Ok(ProfileInspection::Confirmed)
 }
 
+impl NativeRuntimeProfile {
+    /// The legacy UTF-8 selector identifies the system table, but does not
+    /// establish which raster and font calls shipped alongside it. Use decoded
+    /// IPL instructions, never byte matches in operands or the literal pool.
+    pub(super) fn refine_bootstrap_tables(&mut self, bootstrap: &[u8]) {
+        use ethornell_script::calls::instruction_call_key;
+        use ethornell_vm::NativeAbiProfile::{Amachoco, Anipani, Modern};
+
+        if bootstrap.is_empty() || (self.abi.graph91 != Amachoco && self.abi.user != Amachoco) {
+            return;
+        }
+        let program = ethornell_script::parse_bp_program_with_layout(
+            None, bootstrap, self.abi.bp, self.getchar_layout(),
+        );
+        for call in program.instructions.iter().filter_map(instruction_call_key) {
+            match (call.group, call.id) {
+                // Houkago Cinderella sets the two raster options at IPL 341/34A.
+                (0x91, 0x0a) if self.abi.graph91 == Amachoco => self.abi.graph91 = Anipani,
+                // Amairo Chocolata 2 and Arcana Alchemia query the byte count,
+                // then fill the font list. Both calls consume the return value.
+                (0xb0, 0xc5) if self.abi.user == Amachoco => self.abi.user = Modern,
+                _ => {}
+            }
+        }
+    }
+}
+
 impl Capabilities {
     fn resolve_abi(self, mut abi: NativeAbi) -> NativeAbi {
         use ethornell_vm::NativeAbiProfile::*;
@@ -982,6 +1009,37 @@ impl Capabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootstrap_refines_only_observed_legacy_calls() {
+        use ethornell_vm::NativeAbiProfile::{Amachoco, Anipani, Modern};
+        let base = NativeAbi {
+            graph91: Amachoco,
+            user: Amachoco,
+            ..NativeAbi::default()
+        };
+        let mut profile = NativeRuntimeProfile { abi: base, ..Default::default() };
+        // Apparent selectors inside a push_dword operand are not calls.
+        profile.refine_bootstrap_tables(&[0x02, 0x91, 0x0a, 0xb0, 0xc5, 0x17]);
+        assert_eq!(profile.abi, base);
+        profile.refine_bootstrap_tables(&[0x02, 0, 0, 0x22, 1, 0, 1, 0x91, 0x0a, 0x17]);
+        assert_eq!(profile.abi, NativeAbi { graph91: Anipani, ..base });
+        profile.refine_bootstrap_tables(&[0, 0, 0, 0x80, 0xb0, 0xc5, 0x17]);
+        assert_eq!(profile.abi, NativeAbi { graph91: Anipani, user: Modern, ..base });
+
+        // A table substitution must not silently import unrelated calls.
+        for group in [0x91, 0xb0, 0xc0] {
+            for id in 0..=255 {
+                let call = profile.abi.lookup(group, id);
+                if matches!((group, id), (0x91, 0x0a) | (0xb0, 0xc5)) {
+                    let call = call.unwrap();
+                    assert_eq!((call.argc, call.stack_outputs, call.installs_procedure), (2, 1, false));
+                } else {
+                    assert_eq!(call, base.lookup(group, id), "{group:02x}:{id:02x}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn legacy_table_evidence_refines_only_the_matching_resource_contract() {
