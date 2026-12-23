@@ -1502,12 +1502,14 @@ mod tests {
 
     #[test]
     fn names_every_opcode_registered_by_the_native_interpreter() {
-        assert_eq!(NATIVE_REGISTERED_OPCODES.len(), 136);
-        assert!(
-            NATIVE_REGISTERED_OPCODES
-                .iter()
-                .all(|opcode| opcode_name(*opcode).is_some())
-        );
+        // The registry is the union of several BP generations. Compare the
+        // actual opcodes so a missing entry cannot hide behind an equal count.
+        let mut codes: Vec<_> = vm_opcode::BP_OPCODE_SPECS.iter().map(|spec| spec.code).collect();
+        codes.sort_unstable();
+        assert_eq!(NATIVE_REGISTERED_OPCODES, codes.as_slice());
+        for code in codes {
+            assert!(opcode_name(code).is_some());
+        }
     }
 
     #[test]

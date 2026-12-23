@@ -12371,7 +12371,12 @@ impl Vm {
                     // Pointer arithmetic and indirect DWORD loads do not
                     // retain Value::Ptr. Native text slots still hold char*,
                     // including control-only strings; never scan neighbours.
-                    self.value_as_string_with_encoding(original.clone(), encoding)?
+                    // An unmapped integer is not a string. The generic value
+                    // formatter's hexadecimal fallback is for diagnostics.
+                    let Some(text) = self.integer_string(ptr, encoding) else {
+                        continue;
+                    };
+                    text
                 }
                 Value::Ptr(ptr) if ptr != 0 => {
                     let direct = self.value_as_string_with_encoding(original.clone(), encoding)?;
@@ -12506,6 +12511,14 @@ impl Vm {
         self.value_as_string_with_encoding(value, self.system_encoding())
     }
 
+    fn integer_string(&self, value: i32, encoding: &'static encoding_rs::Encoding) -> Option<String> {
+        let ptr = value as u32;
+        if let Some(Value::Str(text)) = self.mem_values.get(&self.value_key(ptr)) {
+            return Some(text.clone());
+        }
+        self.read_c_string_with_encoding(ptr, encoding).ok()
+    }
+
     fn value_as_string_with_encoding(
         &self,
         value: Value,
@@ -12514,30 +12527,9 @@ impl Vm {
         match value {
             Value::Str(text) => Ok(text),
             Value::Ptr(ptr) => self.read_c_string_with_encoding(ptr, encoding),
-            Value::Int(value) => match self.read_c_string_with_encoding(value as u32, encoding) {
-                _ if self
-                    .mem_values
-                    .get(&self.value_key(value as u32))
-                    .and_then(|stored| match stored {
-                        Value::Str(text) => Some(text),
-                        _ => None,
-                    })
-                    .is_some() =>
-                {
-                    Ok(
-                        match self
-                            .mem_values
-                            .get(&self.value_key(value as u32))
-                            .expect("checked above")
-                        {
-                            Value::Str(text) => text.clone(),
-                            _ => String::new(),
-                        },
-                    )
-                }
-                Ok(text) => Ok(text),
-                _ => Ok(format!("0x{value:08X}")),
-            },
+            Value::Int(value) => Ok(self
+                .integer_string(value, encoding)
+                .unwrap_or_else(|| format!("0x{value:08X}"))),
             Value::Func { offset, .. } => Ok(format!("0x{offset:08X}")),
             Value::Program(_) | Value::None => Ok(String::new()),
         }
