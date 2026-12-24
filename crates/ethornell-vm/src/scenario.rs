@@ -1,12 +1,9 @@
 use crate::{Value, Vm, VmResult};
 use ethornell_script::bcs::{BcsCommand, BcsProgram, BcsValue, parse_bcs_with_encoding};
 
-const BCS_MAGIC: &[u8] = b"BurikoCompiledScriptVer1.00\0";
 const BCS_RET_OPCODE: u32 = 0x1b;
 const SCRIPT_CODE_BASE_SLOT: u32 = 0x0004_ca78;
 const SCRIPT_CURRENT_OFFSET_SLOT: u32 = 0x0004_cc70;
-const SCRIPT_FUNCTION_TABLE_SLOT: u32 = 1768;
-const SCRIPT_INFO_COUNT_SLOT: u32 = 314_072 + 26_044;
 
 #[derive(Debug, Clone)]
 pub(crate) struct LoadedBcsRange {
@@ -28,11 +25,13 @@ impl Vm {
             return Ok(());
         };
 
+        // script._bp registers functions via 80:D2 and looks them up via 80:D4.
+        // The BP driver owns the table slot, script index and relative offsets.
+        // A file read must not insert or replace records in guest tables.
         self.remember_loaded_bcs_range(script_name, base, bytes.len(), &program);
         let direct_strings = self.shadow_bcs_string_refs(base, bytes.as_ref(), &program.commands);
         let (sound_strings, text_strings, visual_strings) =
             self.shadow_bcs_command_refs(base, &program.commands);
-        let registered_subs = self.register_bcs_subs(base, &program)?;
         tracing::info!(
             script_name,
             bytes = bytes.len(),
@@ -46,56 +45,7 @@ impl Vm {
             sound_strings,
             text_strings,
             visual_strings,
-            registered_subs,
             "ScenarioLoadedFilePreprocess"
-        );
-        Ok(())
-    }
-
-    pub(crate) fn scenario_code_preprocess(
-        &mut self,
-        script_name: &str,
-        body_length: usize,
-    ) -> VmResult<()> {
-        let Some((base, bytes)) = self.find_loaded_bcs(script_name, body_length) else {
-            tracing::warn!(
-                script_name,
-                body_length,
-                "ScenarioCodePreprocess BCS not found"
-            );
-            return Ok(());
-        };
-        let Some(program) = self.parse_scenario(&bytes) else {
-            tracing::warn!(
-                script_name,
-                body_length,
-                base = format_args!("0x{base:08X}"),
-                "ScenarioCodePreprocess parse failed"
-            );
-            return Ok(());
-        };
-
-        self.remember_loaded_bcs_range(script_name, base, bytes.len(), &program);
-        let direct_strings = self.shadow_bcs_string_refs(base, bytes.as_ref(), &program.commands);
-        let (sound_strings, text_strings, visual_strings) =
-            self.shadow_bcs_command_refs(base, &program.commands);
-        let registered_subs = self.register_bcs_subs(base, &program)?;
-
-        tracing::info!(
-            script_name,
-            body_length,
-            base = format_args!("0x{base:08X}"),
-            code_start = format_args!("0x{:X}", program.code_start),
-            code_end = format_args!("0x{:X}", program.code_end),
-            namespaces = program.namespaces.len(),
-            subs = program.subs.len(),
-            commands = program.commands.len(),
-            direct_strings,
-            sound_strings,
-            text_strings,
-            visual_strings,
-            registered_subs,
-            "ScenarioCodePreprocess"
         );
         Ok(())
     }
@@ -220,74 +170,6 @@ impl Vm {
         written
     }
 
-    fn find_loaded_bcs(&self, script_name: &str, body_length: usize) -> Option<(u32, Vec<u8>)> {
-        let mut search_from = 0usize;
-        let mut fallback = None;
-        let mut matched = None;
-        while search_from < self.memory.len() {
-            let haystack = &self.memory[search_from..];
-            let Some(relative) = find_bytes(haystack, BCS_MAGIC) else {
-                break;
-            };
-            let start = search_from + relative;
-            let header_offset = start.checked_add(BCS_MAGIC.len())?;
-            let header_size = read_u32(&self.memory, header_offset)? as usize;
-            let body_start = header_size.checked_add(0x1c)?;
-            let total_len = body_start.checked_add(body_length)?;
-            if start.checked_add(total_len)? <= self.memory.len() {
-                let bytes = self.memory[start..start + total_len].to_vec();
-                if let Some(program) = self.parse_scenario(&bytes) {
-                    fallback = Some((start as u32, bytes.clone()));
-                    if bcs_matches_script_name(&program, script_name) {
-                        matched = Some((start as u32, bytes));
-                    }
-                }
-            }
-            search_from = start.saturating_add(BCS_MAGIC.len());
-        }
-        matched.or(fallback)
-    }
-
-    fn register_bcs_subs(
-        &mut self,
-        bcs_base: u32,
-        program: &ethornell_script::bcs::BcsProgram,
-    ) -> VmResult<usize> {
-        if program.subs.is_empty() {
-            return Ok(0);
-        }
-        let Some(handle) = self.read_raw_u32(SCRIPT_FUNCTION_TABLE_SLOT) else {
-            return Ok(0);
-        };
-        if handle == 0 || !self.record_tables.contains_key(&self.value_key(handle)) {
-            tracing::warn!(subs = program.subs.len(), "BCS function table is not open");
-            return Ok(0);
-        }
-
-        let script_index = self
-            .read_raw_u32(SCRIPT_INFO_COUNT_SLOT)
-            .unwrap_or_default();
-        let bcs_base = self.memory_addr(bcs_base);
-        if std::env::var_os("DEBUG").is_some() {
-            tracing::info!(
-                script_index,
-                bcs_base = format_args!("0x{bcs_base:08X}"),
-                subs = program.subs.len(),
-                "ScenarioRegisterFunctions"
-            );
-        }
-        let descriptor = self.alloc_heap(8);
-        for sub in &program.subs {
-            self.write_int(descriptor, 2, script_index)?;
-            let address = bcs_base
-                .saturating_add(program.code_start as u32)
-                .saturating_add(sub.addr);
-            self.write_int(descriptor.saturating_add(4), 2, address)?;
-            self.sys_record_table_copy(handle, Value::Str(sub.name.clone()), descriptor)?;
-        }
-        Ok(program.subs.len())
-    }
-
     fn shadow_command_strings(
         &mut self,
         bcs_base: u32,
@@ -330,24 +212,6 @@ impl Vm {
     }
 }
 
-fn bcs_matches_script_name(program: &ethornell_script::bcs::BcsProgram, script_name: &str) -> bool {
-    let wanted = normalized_script_stem(script_name);
-    program.commands.iter().any(|command| {
-        command.args.iter().any(|arg| match arg {
-            BcsValue::Line { file, .. } => normalized_script_stem(file) == wanted,
-            _ => false,
-        })
-    })
-}
-
-fn normalized_script_stem(name: &str) -> String {
-    let leaf = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    leaf.rsplit_once('.')
-        .map(|(stem, _)| stem)
-        .unwrap_or(leaf)
-        .to_ascii_lowercase()
-}
-
 fn value_text(value: &BcsValue) -> Option<&str> {
     match value {
         BcsValue::Str(text) => Some(text.as_str()),
@@ -361,14 +225,49 @@ pub(crate) fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-fn read_u32(buf: &[u8], offset: usize) -> Option<u32> {
-    let bytes = buf.get(offset..offset + 4)?;
-    Some(u32::from_le_bytes(bytes.try_into().ok()?))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loading_bcs_preserves_bp_owned_function_descriptors() {
+        let mut vm = Vm::new();
+        // A BP driver can already have an active table at this slot. A file
+        // read alone does not confer ownership or establish the script index.
+        let slot = 1768;
+        vm.sys_record_table_open(slot, 8).unwrap();
+        let handle = vm.read_int(slot, 2).unwrap();
+        let key = Value::Str("run".into());
+        let descriptor = vm.alloc_heap(8);
+        vm.write_int(descriptor, 2, 7).unwrap();
+        vm.write_int(descriptor + 4, 2, 0x1234).unwrap();
+        vm.sys_record_table_copy(handle, key.clone(), descriptor)
+            .unwrap();
+
+        let mut bytes = b"BurikoCompiledScriptVer1.00\0".to_vec();
+        for word in [20u32, 0, 1] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes.extend_from_slice(b"run\0");
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&BCS_RET_OPCODE.to_le_bytes());
+        bytes.extend_from_slice(&[0; 24]);
+        let base = vm.alloc_heap(bytes.len() as u32);
+        let range = vm.resolve_write_range(base, bytes.len()).unwrap();
+        vm.memory[range].copy_from_slice(&bytes);
+        assert_eq!(vm.parse_scenario(&bytes).unwrap().subs.len(), 1);
+        vm.scenario_loaded_file_preprocess("next", base, &bytes)
+            .unwrap();
+        assert_eq!(vm.loaded_bcs_ranges.len(), 1);
+
+        let result = vm.alloc_heap(8);
+        assert_eq!(
+            vm.sys_record_table_fetch(result, handle, key, 0).unwrap(),
+            Value::Int(0)
+        );
+        assert_eq!(vm.read_int(result, 2).unwrap(), 7);
+        assert_eq!(vm.read_int(result + 4, 2).unwrap(), 0x1234);
+    }
 
     #[test]
     fn guarded_fetch_returns_ret_even_after_the_loaded_file_boundary() {
