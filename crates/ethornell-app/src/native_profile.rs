@@ -6,6 +6,7 @@ const EXECUTABLE_INSPECTION_BUDGET: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Capabilities {
+    variants: InstructionVariants,
     version: NativeVersion,
     regions: Option<(u32, u32)>,
     sound: Option<usize>,
@@ -162,6 +163,62 @@ struct Executable<'a> {
     width: usize,
 }
 
+fn x86_dispatch_address(code: &[u8]) -> Option<u32> {
+    let load = code.get(29..36)?;
+    let call = code.get(71..78)?;
+    if !load.starts_with(&[0x8b, 0x04, 0xb5])
+        || !call.starts_with(&[0xff, 0x14, 0xb5])
+        || load[3..] != call[3..]
+    {
+        return None;
+    }
+    Some(u32::from_le_bytes(load[3..].try_into().ok()?))
+}
+
+// Match complete x86 instructions at the observed offsets. A relative call
+// target is compared by address within each wrapper, never by file offset.
+fn x86_variants(eq: &[u8], get: &[u8], ee: &[u8], ef: &[u8], caret: &[u8]) -> InstructionVariants {
+    fn same_calls(body: &[u8], positions: &[usize]) -> bool {
+        let mut target = None;
+        for &pos in positions {
+            let Some([0xe8, a, b, c, d]) = body.get(pos..pos + 5) else {
+                return false;
+            };
+            let destination = pos as i64 + 5 + i64::from(i32::from_le_bytes([*a, *b, *c, *d]));
+            if target
+                .replace(destination)
+                .is_some_and(|old| old != destination)
+            {
+                return false;
+            }
+        }
+        true
+    }
+    InstructionVariants {
+        // 44BF70 / 45C110 compare the raw byte strings in pairs.
+        byte_string_equality: same_calls(eq, &[8, 16])
+            && eq.get(21..32)
+                == Some(&[
+                    0x83, 0xc4, 8, 0x8a, 0x10, 0x8a, 0x1e, 0x8a, 0xca, 0x3a, 0xd3,
+                ]),
+        // 44C040 / 45C1E0 call the operand writer three times.
+        getchar_three_results: same_calls(get, &[35, 43, 64])
+            && get.get(69..74) == Some(&[0x5f, 0x33, 0xc0, 0x5e, 0xc3]),
+        // 453500 / 463EA0 pop three cells and return directly after the setter.
+        caret_without_status: same_calls(caret, &[9, 18, 27])
+            && caret.get(32..36) == Some(&[0x57, 0x53, 0x50, 0xe8])
+            && caret.get(40..49) == Some(&[0x83, 0xc4, 0x0c, 0x33, 0xc0, 0x5f, 0x5e, 0x5b, 0xc3]),
+        // 45C160 / 46EF20 and 45C180 / 46EF40 push EAX before returning.
+        system_ee_result: ee.first() == Some(&0xe8)
+            && ee.get(5..11) == Some(&[0x8b, 0x4c, 0x24, 4, 0x50, 0xe8])
+            && ee.get(15..18) == Some(&[0x33, 0xc0, 0xc3]),
+        system_ef_result: ef.starts_with(&[0x56, 0x8b, 0x74, 0x24, 8, 0x8b, 0xce, 0xe8])
+            && ef.get(12..14) == Some(&[0x50, 0xe8])
+            && ef.get(18..25) == Some(&[0x83, 0xc4, 4, 0x8b, 0xce, 0x50, 0xe8])
+            && ef.get(29..33) == Some(&[0x33, 0xc0, 0x5e, 0xc3]),
+    }
+}
+
 impl<'a> Executable<'a> {
     fn code(&self, va: u64) -> Option<&'a [u8]> {
         let rva = u32::try_from(va.checked_sub(self.base)?).ok()?;
@@ -225,6 +282,41 @@ impl<'a> Executable<'a> {
                 self.code(address).map(|_| address)
             })
             .collect()
+    }
+
+    /// Follow the x86 dispatcher's checked table load and indirect call.
+    /// Only use a selector when both instructions reference the same table.
+    fn selector_body(&self, dispatcher: u64, id: u8) -> Option<&'a [u8]> {
+        let code = self.code(dispatcher)?.get(..78)?;
+        let address = x86_dispatch_address(code)?.checked_add(u32::from(id) * 4)?;
+        let rva = address.checked_sub(u32::try_from(self.base).ok()?)?;
+        let section = self.pe.section_headers().iter().find(|s| {
+            s.Characteristics & 0x20000000 == 0
+                && rva >= s.VirtualAddress
+                && rva - s.VirtualAddress < s.SizeOfRawData
+        })?;
+        let offset = usize::try_from(rva - section.VirtualAddress).ok()?;
+        let slot = self
+            .pe
+            .get_section_bytes(section)
+            .ok()?
+            .get(offset..)?
+            .get(..4)?;
+        self.code(u64::from(u32::from_le_bytes(slot.try_into().ok()?)))
+    }
+
+    fn instruction_variants(&self, table: &[u64]) -> InstructionVariants {
+        let bp = |index: usize| self.code(table[index]).unwrap_or_default();
+        let handler = |group: usize, id| self.selector_body(table[group], id).unwrap_or_default();
+        // 1.494 and 1.573.2 use the same x86 wrappers with relocated calls.
+        // Check each body independently, including the return sequence.
+        x86_variants(
+            bp(0x69),
+            bp(0x6c),
+            handler(0x80, 0xee),
+            handler(0x80, 0xef),
+            handler(0x90, 0x9a),
+        )
     }
 
     fn sound_bound(&self, function: u64) -> Option<usize> {
@@ -453,6 +545,7 @@ fn inspect_legacy_163(exe: &Executable<'_>) -> Option<Capabilities> {
         return None;
     }
     Some(Capabilities {
+        variants: InstructionVariants::default(),
         version: NativeVersion { engine: Some([1, 63, 396, 2]), compatibility: None },
         regions: exe.regions(),
         sound: None,
@@ -492,6 +585,7 @@ fn inspect_wave_master(exe: &Executable<'_>) -> Option<Capabilities> {
         return None;
     }
     Some(Capabilities {
+        variants: InstructionVariants::default(),
         version: NativeVersion { engine: Some([1, 0, 265, 5]), compatibility: None },
         regions: None,
         // A0:20 calls the SE channel validator at 41EE10, which accepts 0..15.
@@ -632,7 +726,12 @@ fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Insp
     if fused_bp && !modern_tags {
         return Err(unsupported("fused dispatch conflicts with BP pointer layout"));
     }
+    let variants = match tables.as_slice() {
+        [table] if width == 4 => exe.instruction_variants(table),
+        _ => InstructionVariants::default(),
+    };
     Ok(InspectOutcome::Detected(Capabilities {
+        variants,
         version,
         regions: exe.regions(),
         sound: bound,
@@ -768,6 +867,8 @@ pub(super) enum ProfileInspection {
 }
 
 pub(super) struct LegacyDispatch {
+    pub(super) variants: InstructionVariants,
+    pub(super) compatibility: Option<[u16; 2]>,
     regions: Option<(u32, u32)>,
     sound: Option<usize>,
 }
@@ -775,6 +876,7 @@ pub(super) struct LegacyDispatch {
 impl LegacyDispatch {
     pub(super) fn apply(&self, profile: &mut NativeRuntimeProfile) {
         profile.modern_pointer_tags = false;
+        profile.abi.variants.merge(self.variants);
         if let Some((code, data)) = self.regions {
             profile.main_code_bytes = code;
             profile.main_data_bytes = data;
@@ -961,6 +1063,11 @@ pub(super) fn apply(
         // The extended dispatch retains the old pointer layout. Its opcode
         // table alone does not establish the native call contracts.
         return Ok(ProfileInspection::LegacyDispatch(LegacyDispatch {
+            variants: caps.variants,
+            // Neither extension belongs to the classic table family.
+            compatibility: caps.version.compatibility.filter(|_| {
+                !caps.legacy_graph_extensions && !caps.legacy_utf8_strings
+            }),
             regions: caps.regions,
             sound: caps.sound,
         }));
@@ -975,6 +1082,7 @@ pub(super) fn apply(
     profile.modern_pointer_tags = caps.modern_tags;
     profile.modern_gradient_blur |= caps.modern_tags;
     profile.abi = caps.resolve_abi(profile.abi);
+    profile.abi.variants.merge(caps.variants);
     Ok(ProfileInspection::Confirmed)
 }
 
@@ -1021,9 +1129,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn selector_evidence_requires_consistent_tables_and_complete_handlers() {
+        let mut code = [0u8; 78];
+        code[29..36].copy_from_slice(&[0x8b, 0x04, 0xb5, 0x80, 0x32, 0x41, 0]);
+        code[71..78].copy_from_slice(&[0xff, 0x14, 0xb5, 0x80, 0x32, 0x41, 0]);
+        assert_eq!(x86_dispatch_address(&code), Some(0x413280));
+        code[74] ^= 4;
+        assert_eq!(x86_dispatch_address(&code), None);
+        assert_eq!(x86_dispatch_address(&code[..40]), None);
+        let ee = [
+            0xe8, 1, 2, 3, 4, 0x8b, 0x4c, 0x24, 4, 0x50, 0xe8, 5, 6, 7, 8, 0x33, 0xc0, 0xc3,
+        ];
+        let inspect = |bytes: &[u8]| x86_variants(&[], &[], bytes, &[], &[]);
+        assert_eq!(inspect(&ee), InstructionVariants {
+            system_ee_result: true,
+            ..Default::default()
+        });
+        assert_eq!(inspect(&ee[..17]), InstructionVariants::default());
+    }
+
+    #[test]
     fn legacy_table_evidence_refines_only_the_matching_resource_contract() {
         use ethornell_vm::NativeAbiProfile::*;
         let caps = Capabilities {
+            variants: InstructionVariants::default(),
             version: NativeVersion::default(),
             regions: None,
             sound: None,
@@ -1082,6 +1211,7 @@ mod tests {
             compatibility: Some([1, 72]),
         };
         let caps_169 = Capabilities {
+            variants: InstructionVariants::default(),
             version: v169,
             regions: None,
             sound: None,

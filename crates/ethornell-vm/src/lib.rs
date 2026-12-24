@@ -4078,7 +4078,8 @@ impl Vm {
                 // Modern uses the same conversion (Lovepical 4D1ED0 ->
                 // 4F5C50), while legacy 4745A0/ESchoolLife 47F1F0 compare
                 // bytes. Only the fused handler explicitly guards NULL.
-                let wide = matches!(self.native_abi.bp, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused);
+                let wide = !self.native_abi.variants.byte_string_equality
+                    && matches!(self.native_abi.bp, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused);
                 let null_operand = self.native_abi.bp == NativeAbiProfile::ModernFused && (0..2).any(|from_top| {
                     self.operand_from_top(from_top).is_some_and(|operand| {
                         matches!(self.operand_value(operand), Value::None | Value::Int(0) | Value::Ptr(0))

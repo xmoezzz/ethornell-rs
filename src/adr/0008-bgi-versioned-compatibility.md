@@ -127,6 +127,20 @@ table. A script can use movie calls `91:F8` through `91:FB` or text metrics
 counts, result counts and suspension behavior together. A procedure that
 fails to start must let the caller resume.
 
+The x86 builds 1.494 (PrismRhythm) and 1.573.2 (Magical Charming!)
+share five handler signatures. BP `69` compares bytes and BP `6C` produces
+three results. System `80:EE` and `80:EF` consume zero and one operands
+respectively and each pushes one result. The portable host returns zero
+for these unavailable services. Graph `90:9A` consumes three operands and
+returns no status. Match the handlers independently in a unique BP table.
+For nested dispatch, verify that the table load and indirect call use
+the same address. An unrecognized body leaves the existing contract intact.
+
+Build 1.494 selects display mode 2 at startup (445C19 calls 43D4B0).
+Initialize the legacy canvas from that mode even when the bootstrap omits
+`80:60`. An explicit mode change still takes effect, as in 1.573.2,
+which switches from 800 × 600 to 1280 × 720.
+
 The early WaveMaster build 265.5 uses `40` and `41` for sine and cosine.
 Later scripts use `40` for selection and `48` and `49` for trigonometry.
 Accept the early header's two 16-bit lengths when they account for the

@@ -38,11 +38,42 @@ pub enum NativeAbiProfile {
     ModernFused,
 }
 
+/// Independent handler signatures that can coexist with multiple BP layouts.
+/// An unset flag leaves the dispatch group's normal implementation in charge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InstructionVariants {
+    pub byte_string_equality: bool,
+    pub getchar_three_results: bool,
+    pub caret_without_status: bool,
+    pub system_ee_result: bool,
+    pub system_ef_result: bool,
+}
+
+impl InstructionVariants {
+    pub fn merge(&mut self, other: Self) {
+        self.byte_string_equality |= other.byte_string_equality;
+        self.getchar_three_results |= other.getchar_three_results;
+        self.caret_without_status |= other.caret_without_status;
+        self.system_ee_result |= other.system_ee_result;
+        self.system_ef_result |= other.system_ef_result;
+    }
+
+    pub fn contract(self, group: u8, id: u16) -> Option<NativeCallAbi> {
+        match (group, id) {
+            (0x80, 0xee) if self.system_ee_result => Some(NativeCallAbi::direct(0, 1)),
+            (0x80, 0xef) if self.system_ef_result => Some(NativeCallAbi::direct(1, 1)),
+            (0x90, 0x9a) if self.caret_without_status => Some(NativeCallAbi::direct(3, 0)),
+            _ => None,
+        }
+    }
+}
+
 /// Session dispatch tables. A named API set initializes all groups, then
 /// independently verified tables can be replaced without changing BP decoding.
 /// The 0x92 window/text table is distinct from the 0x90/0x91 drawing tables.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NativeAbi {
+    pub variants: InstructionVariants,
     pub bp: NativeAbiProfile,
     pub system: NativeAbiProfile,
     pub graph90: NativeAbiProfile,
@@ -57,6 +88,7 @@ pub struct NativeAbi {
 impl From<NativeAbiProfile> for NativeAbi {
     fn from(profile: NativeAbiProfile) -> Self {
         Self {
+            variants: InstructionVariants::default(),
             bp: profile,
             system: profile,
             graph90: profile,
@@ -86,7 +118,8 @@ impl NativeAbi {
     }
 
     pub fn lookup(self, group: u8, id: u16) -> Option<NativeCallAbi> {
-        lookup_profile(self.for_group(group), group, id)
+        self.variants.contract(group, id)
+            .or_else(|| lookup_profile(self.for_group(group), group, id))
     }
 
     pub fn arg_count(self, group: u8, id: u16) -> Option<usize> {
@@ -709,6 +742,18 @@ mod tests {
     }
 
     #[test]
+    fn instruction_evidence_only_changes_the_observed_selectors() {
+        let mut abi = NativeAbi::from(NativeAbiProfile::ModernFused);
+        abi.variants.system_ee_result = true;
+        abi.variants.caret_without_status = true;
+        assert_eq!(abi.lookup(0x80, 0xee), Some(NativeCallAbi::direct(0, 1)));
+        assert_eq!(abi.lookup(0x80, 0xef), Some(NativeCallAbi::direct(1, 0)));
+        assert_eq!(abi.lookup(0x90, 0x9a), Some(NativeCallAbi::direct(3, 0)));
+        assert_eq!(abi.lookup(0x7f, 0x80), Some(NativeCallAbi::direct(2, 1)));
+        assert_eq!(abi.lookup(0x80, 0xec), Some(NativeCallAbi::direct(2, 1)));
+    }
+
+    #[test]
     fn presets_preserve_every_dispatch_slot() {
         use NativeAbiProfile::*;
         for preset in [Tayutama, WaveMaster, Legacy163, Amachoco, Anipani, HoukagoFd, HaremKingdom, Modern, ModernFused] {
@@ -734,6 +779,7 @@ mod tests {
             user: HaremKingdom,
             logic: Anipani,
             debug: ModernFused,
+            ..Default::default()
         };
         for (group, table) in [
             (0x7f, Tayutama), (0x80, ModernFused), (0x81, ModernFused),

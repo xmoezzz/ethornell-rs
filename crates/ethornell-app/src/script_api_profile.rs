@@ -4,7 +4,7 @@ use ethornell_core::Result;
 use ethornell_script::{
     BpOpcode, BpOperand, BpProgram,
     calls::{instruction_call_key, known_call_arg_count},
-    native_abi::{NativeAbiProfile, lookup_profile},
+    native_abi::{InstructionVariants, NativeAbiProfile, lookup_profile},
     parse_bp_program_profile,
 };
 use ethornell_vm::{VmRunReport, VmStopReason};
@@ -15,7 +15,7 @@ use std::{
 };
 
 // Bump when the selection rules or relevant API set contracts change.
-const ANALYSIS_REVISION: &[u8] = b"ethornell-bp-api-set-v5";
+const ANALYSIS_REVISION: &[u8] = b"ethornell-bp-api-set-v6";
 const API_SETS: &[(&str, NativeAbiProfile)] = &[
     ("tayutama", NativeAbiProfile::Tayutama),
     ("wave-master", NativeAbiProfile::WaveMaster),
@@ -31,10 +31,32 @@ const API_SETS: &[(&str, NativeAbiProfile)] = &[
 #[derive(Clone, Copy)]
 pub(super) enum DispatchEvidence {
     Unknown,
-    Unfused,
+    Unfused {
+        compatibility: Option<[u16; 2]>,
+        variants: InstructionVariants,
+    },
 }
 
 impl DispatchEvidence {
+    fn variants(self) -> InstructionVariants {
+        match self {
+            Self::Unknown => InstructionVariants::default(),
+            Self::Unfused { variants, .. } => variants,
+        }
+    }
+
+    fn narrow(self, candidates: &mut Vec<Candidate>) {
+        // Only break a tie among structurally valid, registered candidates.
+        // A version string alone cannot identify any individual handler.
+        if let Self::Unfused { compatibility: Some([1, 69 | 71]), variants } = self
+            && variants == super::known_game::CLASSIC_HANDLERS
+            && candidates.len() > 1
+            && candidates.iter().any(|c| c.matches_tables && c.abi == NativeAbiProfile::Tayutama)
+        {
+            candidates.retain(|c| c.abi == NativeAbiProfile::Tayutama);
+        }
+    }
+
     fn allows(self, abi: NativeAbiProfile) -> bool {
         // A confirmed extended legacy dispatch excludes both the early
         // sparse WaveMaster table and the later fused decoder.
@@ -43,7 +65,7 @@ impl DispatchEvidence {
     }
 }
 
-fn runtime_profile(abi: NativeAbiProfile) -> NativeRuntimeProfile {
+pub(super) fn runtime_profile(abi: NativeAbiProfile) -> NativeRuntimeProfile {
     if abi == NativeAbiProfile::WaveMaster {
         return NativeRuntimeProfile {
             abi: abi.into(),
@@ -226,10 +248,16 @@ pub(super) fn configured(
     let id = setting
         .as_str()
         .ok_or_else(|| game_config::invalid("game.api-set must be a string"))?;
-    let &(_, abi) = API_SETS
-        .iter()
-        .find(|&&(name, _)| name == id)
+    let mut profile = super::known_game::by_name(id)
+        .or_else(|| {
+            let key = super::known_game::key(id);
+            API_SETS.iter()
+                .find(|&&(name, _)| super::known_game::key(name) == key)
+                .map(|&(_, abi)| runtime_profile(abi))
+        })
         .ok_or_else(|| game_config::invalid(format!("unknown game.api-set {id:?}")))?;
+    profile.abi.variants.merge(dispatch.variants());
+    let abi = profile.abi.bp;
     if !dispatch.allows(abi) {
         return Err(game_config::invalid(format!(
             "game.api-set {id:?} conflicts with the executable's BP dispatch"
@@ -239,7 +267,9 @@ pub(super) fn configured(
     let validate = |name: &str, bytes: &[u8], is_bootstrap| {
         let program = parse_bp_program_profile(None, bytes, abi);
         let mut check_registration = false;
-        if let Some(offset) = incompatible_instruction(&program, abi, is_bootstrap, &mut check_registration) {
+        if let Some(offset) = incompatible_instruction(
+            &program, abi, profile.abi.variants, is_bootstrap, &mut check_registration,
+        ) {
             return Err(game_config::invalid(format!(
                 "game.api-set {id:?} is incompatible with {name} at BP offset 0x{offset:X}"
             )));
@@ -252,7 +282,7 @@ pub(super) fn configured(
         validate(&entry.entry_name, &bytes, false)?;
     }
     tracing::info!(api_set = id, "using configured BP API set");
-    Ok(Some(runtime_profile(abi)))
+    Ok(Some(profile))
 }
 
 fn bp_scripts(manager: &ResourceManager) -> Vec<ResourceEntry> {
@@ -275,8 +305,19 @@ pub(super) fn detect(
     let scripts = bp_scripts(manager);
     let cache = ProfileCache::open();
     let mut hash = Fingerprint::new();
-    if matches!(dispatch, DispatchEvidence::Unfused) {
+    if let DispatchEvidence::Unfused { compatibility, variants } = dispatch {
         hash.add(b"unfused-bp-dispatch");
+        if let Some([major, minor]) = compatibility {
+            hash.add(&major.to_le_bytes());
+            hash.add(&minor.to_le_bytes());
+        }
+        hash.add(&[
+            variants.byte_string_equality as u8,
+            variants.getchar_three_results as u8,
+            variants.caret_without_status as u8,
+            variants.system_ee_result as u8,
+            variants.system_ef_result as u8,
+        ]);
     }
     hash.add(bootstrap_name.as_bytes());
     hash.add(bootstrap);
@@ -315,6 +356,7 @@ pub(super) fn detect(
     if candidates.iter().any(|c| c.matches_tables) {
         candidates.retain(|c| c.matches_tables);
     }
+    dispatch.narrow(&mut candidates);
     let [Candidate { id: api_set, abi, .. }] = candidates.as_slice() else {
         tracing::warn!(?candidates, "BP analysis could not select a unique API set");
         return Ok(None);
@@ -334,13 +376,14 @@ pub(super) fn detect(
 struct Candidate {
     id: &'static str,
     abi: NativeAbiProfile,
+    variants: InstructionVariants,
     matches_tables: bool,
 }
 
 fn candidates_for(dispatch: DispatchEvidence) -> Vec<Candidate> {
     API_SETS.iter()
         .filter(|&&(_, abi)| dispatch.allows(abi))
-        .map(|&(id, abi)| Candidate { id, abi, matches_tables: true })
+        .map(|&(id, abi)| Candidate { id, abi, variants: dispatch.variants(), matches_tables: true })
         .collect()
 }
 
@@ -384,7 +427,9 @@ fn retain_candidates(
             _ => &mut legacy,
         };
         let program = program.get_or_insert_with(|| parse_bp_program_profile(None, bytes, abi));
-        if let Some(offset) = incompatible_instruction(program, abi, bootstrap, &mut candidate.matches_tables) {
+        if let Some(offset) = incompatible_instruction(
+            program, abi, candidate.variants, bootstrap, &mut candidate.matches_tables,
+        ) {
             tracing::debug!(
                 api_set = id,
                 script,
@@ -400,6 +445,7 @@ fn retain_candidates(
 fn incompatible_instruction(
     program: &BpProgram,
     abi: NativeAbiProfile,
+    variants: InstructionVariants,
     bootstrap: bool,
     matches_tables: &mut bool,
 ) -> Option<u64> {
@@ -432,7 +478,7 @@ fn incompatible_instruction(
             if *matches_tables {
                 *matches_tables = matches_registration(abi, group, id);
             }
-            if let Some(contract) = lookup_profile(abi, group, id) {
+            if let Some(contract) = variants.contract(group, id).or_else(|| lookup_profile(abi, group, id)) {
                 (!contract.installs_procedure).then_some((contract.argc, contract.stack_outputs))
             } else if known_call_arg_count(group, id).is_some()
                 && !API_SETS
@@ -452,7 +498,8 @@ fn incompatible_instruction(
                 0x40 => Some((3, 1)),
                 0x76 => Some((2, 0)),
                 0x08 => Some((1, 1)),
-                0x09 => Some((2, 1)),
+                0x09 | 0x69 => Some((2, 1)),
+                0x6c if variants.getchar_three_results => Some((1, 3)),
                 _ => None,
             }
         };
@@ -473,6 +520,48 @@ fn incompatible_instruction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unfused() -> DispatchEvidence {
+        DispatchEvidence::Unfused { compatibility: None, variants: InstructionVariants::default() }
+    }
+
+    #[test]
+    fn compatibility_only_breaks_ties_with_matching_handlers_and_scripts() {
+        let classic = crate::known_game::CLASSIC_HANDLERS;
+        for (minor, variants, choose) in [
+            (69, classic, true),
+            (71, classic, true),
+            (72, classic, false),
+            (71, InstructionVariants::default(), false),
+            (71, InstructionVariants { system_ef_result: false, ..classic }, false),
+        ] {
+            let evidence = DispatchEvidence::Unfused { compatibility: Some([1, minor]), variants };
+            let mut candidates = candidates_for(evidence);
+            let before = candidates.len();
+            evidence.narrow(&mut candidates);
+            assert_eq!(candidates.len(), if choose { 1 } else { before });
+            if choose {
+                assert_eq!(candidates[0].abi, NativeAbiProfile::Tayutama);
+            }
+            let mut remaining = candidates_for(evidence);
+            remaining.retain(|c| c.abi != NativeAbiProfile::Tayutama);
+            evidence.narrow(&mut remaining);
+            assert_eq!(remaining.len(), before - 1);
+        }
+    }
+
+    #[test]
+    fn detected_results_participate_in_bootstrap_validation() {
+        let program = parse_bp_program_profile(
+            None, &[0x80, 0xee, 0x80, 0xef, 0x17], NativeAbiProfile::Tayutama,
+        );
+        let check = |variants| {
+            let mut registered = true;
+            incompatible_instruction(&program, NativeAbiProfile::Tayutama, variants, true, &mut registered)
+        };
+        assert_eq!(check(InstructionVariants::default()), Some(2));
+        assert_eq!(check(crate::known_game::CLASSIC_HANDLERS), None);
+    }
 
     #[test]
     fn early_registration_and_window_calls_agree_across_modules() {
@@ -495,7 +584,7 @@ mod tests {
         let mut ordinary = candidates_for(DispatchEvidence::Unknown);
         retain_candidates(&mut ordinary, "movie._bp", &[0x91, 0xfa, 0x17], false);
         assert_eq!(ordinary, candidates_for(DispatchEvidence::Unknown));
-        assert!(!DispatchEvidence::Unfused.allows(NativeAbiProfile::WaveMaster));
+        assert!(!unfused().allows(NativeAbiProfile::WaveMaster));
     }
 
     #[test]
@@ -520,7 +609,7 @@ mod tests {
         retain_candidates(&mut candidates, "title._bp", &[0xd4, 0, 0, 0x17], false);
         assert_eq!(
             candidates,
-            [Candidate { id: "modern-fused", abi: NativeAbiProfile::ModernFused, matches_tables: true }]
+            [Candidate { id: "modern-fused", abi: NativeAbiProfile::ModernFused, variants: InstructionVariants::default(), matches_tables: true }]
         );
     }
 
@@ -612,19 +701,19 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
-            let (profile, pending) = detect(&manager, label, &shared, DispatchEvidence::Unfused)
+            let (profile, pending) = detect(&manager, label, &shared, unfused())
                 .unwrap()
                 .unwrap();
             assert_eq!(profile.abi, NativeAbiProfile::Modern.into());
             let pending = pending.unwrap();
             pending.cache.write(&pending.filename, "modern-fused").unwrap();
-            let (profile, pending) = detect(&manager, label, &shared, DispatchEvidence::Unfused)
+            let (profile, pending) = detect(&manager, label, &shared, unfused())
                 .unwrap()
                 .unwrap();
             assert_eq!(profile.abi, NativeAbiProfile::Modern.into());
             assert!(pending.is_some());
             assert!(
-                detect(&manager, label, &bootstrap, DispatchEvidence::Unfused)
+                detect(&manager, label, &bootstrap, unfused())
                     .unwrap()
                     .is_none()
             );

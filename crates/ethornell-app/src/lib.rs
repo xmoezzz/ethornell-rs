@@ -6,7 +6,7 @@ use ethornell_image::{
     raw_bgi_native_bitmap_format,
 };
 use ethornell_render::{RenderCommand, Renderer, TextStyleSpan, TextureHandle};
-use ethornell_script::native_abi::{GetcharLayout, NativeAbi};
+use ethornell_script::native_abi::{GetcharLayout, InstructionVariants, NativeAbi};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -26,6 +26,7 @@ mod display_tree;
 mod effects;
 mod file_policy;
 mod native_profile;
+mod known_game;
 mod script_api_profile;
 mod version_graph;
 mod frame_presenter;
@@ -322,9 +323,19 @@ impl NativeRuntimeProfile {
             api.display_mode_sizes = sizes.map(Some);
             api.display_mode_limit = 16;
         }
+        // BGI 1.494 starts in mode 2 (445C19 -> 43D4B0), even if the
+        // bootstrap never calls Sys80:60. Keep later startup defaults intact.
+        use ethornell_vm::NativeAbiProfile::{Legacy163, Tayutama, WaveMaster};
+        if matches!(self.abi.bp, WaveMaster | Legacy163 | Tayutama) {
+            api.apply_display_canvas();
+            api.apply_windowed_client_size();
+        }
     }
 
     fn getchar_layout(self) -> GetcharLayout {
+        if self.abi.variants.getchar_three_results {
+            return GetcharLayout::Legacy;
+        }
         self.known_getchar_layout.unwrap_or_else(|| self.abi.bp.getchar_layout())
     }
 }
@@ -393,7 +404,7 @@ fn resolve_native_profile(
 ) -> Result<NativeProfileResolution> {
     use script_api_profile::DispatchEvidence;
 
-    let resource_profile = resource_native_profile(manager, bootstrap);
+    let resource_profile = known_game::identify(manager, bootstrap);
     let mut resolution = NativeProfileResolution {
         profile: resource_profile.unwrap_or_default(),
         pending_api_profile: None,
@@ -403,7 +414,10 @@ fn resolve_native_profile(
         match native_profile::apply(manager, &mut resolution.profile)? {
             native_profile::ProfileInspection::Confirmed => return Ok(resolution),
             native_profile::ProfileInspection::LegacyDispatch(legacy) => (
-                DispatchEvidence::Unfused,
+                DispatchEvidence::Unfused {
+                    compatibility: legacy.compatibility,
+                    variants: legacy.variants,
+                },
                 Some(legacy),
                 Some(EthornellError::UnsupportedFormat(
                     "unrecognized BP native call ABI".into(),
@@ -431,10 +445,10 @@ fn resolve_native_profile(
     };
     if let Some((mut selected, pending)) = fallback {
         selected.archive_enumeration_success_status =
-            resolution.profile.archive_enumeration_success_status;
+            resolution.profile.archive_enumeration_success_status.or(selected.archive_enumeration_success_status);
         selected.extended_icon_item_draw_disable =
-            resolution.profile.extended_icon_item_draw_disable;
-        selected.known_getchar_layout = resolution.profile.known_getchar_layout;
+            resolution.profile.extended_icon_item_draw_disable.or(selected.extended_icon_item_draw_disable);
+        selected.known_getchar_layout = resolution.profile.known_getchar_layout.or(selected.known_getchar_layout);
         selected.display_modes = resolution.profile.display_modes;
         if let Some(legacy) = legacy {
             legacy.apply(&mut selected);
@@ -449,117 +463,6 @@ fn resolve_native_profile(
     resolution.missing_layout = unavailable;
     Ok(resolution)
 }
-
-fn resource_native_profile(manager: &ResourceManager, bootstrap: &[u8]) -> Option<NativeRuntimeProfile> {
-    // Session version detection uses confirmed code-resource pairs,
-    // never graph encoding, Android target, an arbitrary ID or .exe execution.
-    // FNV64 is an identity/version hint, not a security signature; IO remains
-    // restricted regardless of this profile.
-    fn fingerprint(bytes: &[u8]) -> u64 {
-        bytes.iter().fold(0xcbf29ce484222325, |h, b| {
-            (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
-        })
-    }
-    let amachoco = NativeRuntimeProfile {
-        abi: ethornell_vm::NativeAbiProfile::Amachoco.into(),
-        ..NativeRuntimeProfile::default()
-    };
-    let expected_title = match (bootstrap.len(), fingerprint(bootstrap)) {
-        (10176, CONFIRMED_BOOTSTRAP_FNV) => {
-            Some((CONFIRMED_TITLE_LEN, CONFIRMED_TITLE_FNV, NativeRuntimeProfile {
-                known_getchar_layout: Some(GetcharLayout::WithByteCount),
-                ..amachoco
-            }))
-        }
-        // Animal Panic 48A5E0 -> 498990 -> 464000: the resource-mode
-        // selector matches, without importing unrelated later text signatures.
-        (7664, 0x8ba4d6240ac73523) => Some((26064, 0xec4630efb73656f1,
-            NativeRuntimeProfile { abi: ethornell_vm::NativeAbiProfile::Anipani.into(), ..NativeRuntimeProfile::default() })),
-        // Japanese retail release, system.arc dated 2019-12-10.
-        (7536, 0xaa1f17da017b7c27) => Some((24368, 0xe221d8b4be4f097a, amachoco)),
-        // Houkago Cinderella FD's validator sub_4A6C30 accepts SE 0..128.
-        // Its other new selectors remain unaudited; do not reuse Amachoco ABI.
-        (12608, 0x46f725982b5b8cd6) => Some((
-            20608,
-            0x603c84fe0ba8bc49,
-            NativeRuntimeProfile {
-                se_channels: 128,
-                main_code_bytes: 0x800000,
-                main_data_bytes: 0x400000,
-                ..NativeRuntimeProfile::default()
-            },
-        )),
-        // Houkago Cinderella 2 FD: sub_4ADB30 validates SE indices <128;
-        // startup sub_4A0DD0 allocates 8 MiB code / 4 MiB data.
-        (10144, 0x93e09e85cc7cc4b2) => Some((
-            14864,
-            0x2ae5953033ee96e5,
-            NativeRuntimeProfile {
-                se_channels: 128,
-                abi: ethornell_vm::NativeAbiProfile::HoukagoFd.into(),
-                modern_gradient_blur: true,
-                main_code_bytes: 0x800000,
-                main_data_bytes: 0x400000,
-                ..NativeRuntimeProfile::default()
-            },
-        )),
-        // Harem Kingdom (BGI 1.656.3) keeps the legacy pointer layout but
-        // scrmsg._bp calls Graph92:95, the one-argument text-extent query.
-        (11856, 0xdd5169ae43df328f) => Some((
-            15104,
-            0x0ea897ebfe086a0a,
-            NativeRuntimeProfile {
-                abi: ethornell_vm::NativeAbiProfile::HaremKingdom.into(),
-                known_getchar_layout: Some(GetcharLayout::WithByteCount),
-                ..NativeRuntimeProfile::default()
-            },
-        )),
-        // Lovepical 1.680 uses code/data tags 1/2 <<28, allocates 8 MiB
-        // code / 4 MiB data and 128 SE slots, returns zero on Sys81:39 success,
-        // and disables DCIPIconEx child drawing for item+0xC0 bit 0x40.
-        (14320, 0xce17f41f47bd9ebd) => Some((
-            13200, 0xe03d3384de352602,
-            NativeRuntimeProfile {
-                archive_enumeration_success_status: Some(0),
-                extended_icon_item_draw_disable: Some(true),
-                se_channels: 128,
-                abi: ethornell_vm::NativeAbiProfile::Modern.into(),
-                modern_gradient_blur: true,
-                modern_pointer_tags: true,
-                main_code_bytes: 0x800000,
-                main_data_bytes: 0x400000,
-                ..NativeRuntimeProfile::default()
-            },
-        )),
-        // dokai: original pointer resolver uses code/data tags 1/2 <<28;
-        // native startup still allocates 8 MiB code / 4 MiB data, 128 SE slots.
-        (14320, 0xc2ea2dbd2a040102) => Some((
-            13200, 0x23b31f6761fd962c,
-            NativeRuntimeProfile {
-                se_channels: 128,
-                abi: ethornell_vm::NativeAbiProfile::Modern.into(),
-                modern_gradient_blur: true,
-                modern_pointer_tags: true,
-                main_code_bytes: 0x800000,
-                main_data_bytes: 0x400000,
-                ..NativeRuntimeProfile::default()
-            },
-        )),
-        _ => None,
-    };
-    if let Some((title_len, title_hash, profile)) = expected_title {
-        if let Ok(title) = manager.read_decoded_from_archive("sysprg.arc", "title._bp") {
-            if title.len() == title_len && fingerprint(&title) == title_hash {
-                return Some(profile);
-            }
-        }
-    }
-    None
-}
-
-const CONFIRMED_BOOTSTRAP_FNV: u64 = 0x9f5e9248ec3ad577;
-const CONFIRMED_TITLE_FNV: u64 = 0xc6bdd0d97d4f4893;
-const CONFIRMED_TITLE_LEN: usize = 26272;
 
 pub struct AppConfig {
     /// Overrides the BCS code page from the environment or game configuration.
@@ -4859,6 +4762,16 @@ impl RuntimeTraceApi {
             .copied()
             .flatten()
             .unwrap_or((self.screen_width, self.screen_height))
+    }
+
+    fn apply_display_canvas(&mut self) {
+        let (width, height) = self.display_mode_size();
+        self.object_cache_budget_size = (width, height);
+        if width > 0 && height > 0 {
+            self.screen_width = width;
+            self.screen_height = height;
+            self.graph90_refresh_background_screen_layout();
+        }
     }
 
     /// The windowed half of sub_461670: the client size is the mode's size
@@ -10841,11 +10754,6 @@ impl RuntimeEngine {
             api: {
                 let mut api = RuntimeTraceApi::new_with_native_root(manager, native_root);
                 profile.configure_api(&mut api);
-                if profile.abi.graph90 == ethornell_vm::NativeAbiProfile::WaveMaster {
-                    // BGI 1.00 build 265.5 creates an 800x600 client at 413B48.
-                    (api.screen_width, api.screen_height) = (800, 600);
-                    api.apply_windowed_client_size();
-                }
                 api.native_dialog_presentation = native_dialog_presentation;
                 api
             },
@@ -12019,6 +11927,20 @@ mod input_tests {
         assert_eq!(ethornell_vm::SoundApi::user_font_families_for_charset(&api, 134), ["SimSun"]);
         assert_eq!(ethornell_vm::SoundApi::user_font_families_for_charset(&api, 136), ["MingLiU"]);
         assert!(ethornell_vm::SoundApi::user_font_families_for_charset(&api, 255).is_empty());
+    }
+
+    #[test]
+    fn legacy_host_queries_preserve_the_caller_and_extension_state() {
+        let manager = ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.native_abi.variants = super::known_game::CLASSIC_HANDLERS;
+        api.system_extension_state = 12;
+        let mut args = vec![Value::Int(42)];
+        assert_eq!(call_sys(&mut api, 0x80, 0xee, &mut args).unwrap(), Value::Int(0));
+        args.push(Value::Int(7));
+        assert_eq!(call_sys(&mut api, 0x80, 0xef, &mut args).unwrap(), Value::Int(0));
+        assert_eq!(args, [Value::Int(42)]);
+        assert_eq!(api.system_extension_state, 12);
     }
 
     #[test]
@@ -19520,6 +19442,28 @@ mod input_tests {
     }
 
     #[test]
+    fn bootstrap_canvas_matches_the_initial_display_mode_until_a_script_changes_it() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        super::NativeRuntimeProfile::default().configure_api(&mut api);
+        assert_eq!(api.display_mode_size(), (800, 600));
+        assert_eq!(super::snapshot::runtime_frame_size(&api), (800, 600));
+        assert_eq!(api.pending_window_size.take(), Some((800, 600)));
+        assert_eq!(api.object_cache_budget_size, (800, 600));
+        call_sys(
+            &mut api,
+            0x80,
+            0x60,
+            &mut vec![Value::Int(6), Value::Int(1), Value::Int(0)],
+        )
+        .unwrap();
+        assert_eq!(super::snapshot::runtime_frame_size(&api), (1280, 720));
+        assert_eq!(api.pending_window_size.take(), Some((1280, 720)));
+        assert_eq!(api.object_cache_budget_size, (1280, 720));
+    }
+
+    #[test]
     fn window_resolution_changes_preserve_the_display_mode_canvas() {
         let manager =
             ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
@@ -26872,14 +26816,7 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
                 self.display_pixel_mode = pixel_mode;
                 self.window_mode = i32::from(fullscreen);
                 self.pending_fullscreen = Some(fullscreen);
-                let (width, height) = self.display_mode_size();
-                // sub_46FB30 budgets the object cache for the mode's size.
-                self.object_cache_budget_size = (width, height);
-                if width > 0 && height > 0 {
-                    self.screen_width = width;
-                    self.screen_height = height;
-                    self.graph90_refresh_background_screen_layout();
-                }
+                self.apply_display_canvas();
                 if !fullscreen {
                     self.apply_windowed_client_size();
                 }
@@ -27081,6 +27018,15 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
                     "SystemExtensionQuery"
                 );
                 return Ok(ethornell_vm::Value::Int(self.system_extension_state));
+            }
+            // These two older host queries push one result each. The
+            // Windows service is unavailable on the portable backend.
+            (0x80, 0xee) if self.native_abi.variants.system_ee_result => {
+                return Ok(ethornell_vm::Value::Int(0));
+            }
+            (0x80, 0xef) if self.native_abi.variants.system_ef_result => {
+                let _argument = pop_int_value(stack);
+                return Ok(ethornell_vm::Value::Int(0));
             }
             (0x80, 0xee) => {
                 self.system_extension_state = 0;
@@ -31103,7 +31049,7 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 self.graph_defaults.caret_frame_delay_ms = delay_ms;
                 tracing::info!(delay_ms, "GraphSetCaretFrameDelay");
             }
-            (0x90, 0x9a) if self.native_abi.graph90 == ethornell_vm::NativeAbiProfile::WaveMaster => {
+            (0x90, 0x9a) if self.native_abi.arg_count(0x90, 0x9a) == Some(1) => {
                 // 40B1A0 changes only the follow-text flag, without X/Y.
                 self.graph_defaults.caret_mode = i32::from(pop_int_value(stack).unwrap_or(0) == 0);
                 return Ok(ethornell_vm::Value::None);
@@ -31112,7 +31058,7 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 let y = pop_int_value(stack).unwrap_or_default();
                 let x = pop_int_value(stack).unwrap_or_default();
                 let mode = pop_int_value(stack).unwrap_or_default();
-                if self.native_abi.graph90 == ethornell_vm::NativeAbiProfile::ModernFused {
+                if self.native_abi.lookup(0x90, 0x9a).is_some_and(|abi| abi.returns_value()) {
                     // NSM 1.686.4 sub_1400721C0 / Triple 1.687
                     // sub_140071F90 return 0x80000008; their BP wrappers
                     // translate it to success 1. An unsigned mode >4 resets
