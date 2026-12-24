@@ -426,6 +426,15 @@ impl Vm {
         let incremental = self.native_abi.system != NativeAbiProfile::Amachoco;
         let probe_limit = if modern { 6 } else { 3 };
         Ok(Some(match (group, id) {
+            // 43B840 calls the registration provider and pushes its boolean
+            // result. BP owns the retry and cancel dialog.
+            (0x80, 0xec) if self.native_abi.system == NativeAbiProfile::Legacy163 => {
+                let registered = api.verify_native_registration()?.unwrap_or_else(|| {
+                    tracing::warn!("BGI 1.63 registration verification is unavailable on this host");
+                    false
+                });
+                Value::Int(i32::from(registered))
+            }
             (0x80, 0xec..=0xee) if extended => self.execute_native_extension(api,id)?,
             (0x81, 0xb8|0xb9) => Value::Int(self.search_native_records(id == 0xb9)?),
             (0x81, 0x34) => {

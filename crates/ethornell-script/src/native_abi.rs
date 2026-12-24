@@ -25,6 +25,8 @@ pub enum NativeAbiProfile {
     Tayutama,
     /// Early BGI 1.00 runtime with the WaveMaster sound engine.
     WaveMaster,
+    /// Version 1.63, build 396.2, before window operations moved to Graph91/92.
+    Legacy163,
     Amachoco,
     Anipani,
     HoukagoFd,
@@ -112,6 +114,27 @@ impl GetcharLayout {
 }
 
 impl NativeAbiProfile {
+    /// Names for selectors whose reference-table labels would be misleading.
+    pub fn call_name_override(self, group: u8, id: u16) -> Option<&'static str> {
+        if self != Self::Legacy163 {
+            return None;
+        }
+        Some(match (group, id) {
+            (0x80, 0xec) => "VerifyNativeRegistration",
+            (0x90, 0x5a) => "GraphConfigureScaledSprite",
+            (0x90, 0x5b) => "GraphConfigureRotatedSprite",
+            (0x90, 0x87) => "GraphSetWindowFont",
+            (0x90, 0x8a) => "GraphSetWindowLineSpacing",
+            (0x90, 0x8b) => "GraphSetWindowIsolatedComposition",
+            (0x90, 0x8c) => "GraphSetWindowBackgroundEnabled",
+            (0x90, 0x8d) => "GraphDrawWindowBackground",
+            (0x91, 0x8d) => "GraphDrawWindowBitmap",
+            (0x91, 0x8e) => "GraphClearWindowText",
+            (0x91, 0x8f) => "GraphGetWindowTextCursor",
+            _ => return None,
+        })
+    }
+
     pub fn getchar_layout(self) -> GetcharLayout {
         match self {
             Self::Modern | Self::ModernFused => GetcharLayout::WithByteCount,
@@ -128,7 +151,7 @@ impl NativeAbiProfile {
     }
 
     pub fn supports_graph91_resource_mode(self) -> bool {
-        !matches!(self, Self::Tayutama | Self::WaveMaster)
+        !matches!(self, Self::Tayutama | Self::WaveMaster | Self::Legacy163)
     }
 
     pub fn supports_charset_font_enumeration(self) -> bool {
@@ -169,6 +192,21 @@ impl NativeCallAbi {
 /// semantics. Resolve genuine selector collisions before shared extensions.
 pub fn extension_contract(profile: NativeAbiProfile, group: u8, id: u16) -> Option<NativeCallAbi> {
     use NativeAbiProfile::{Anipani, ModernFused, WaveMaster};
+    if profile == NativeAbiProfile::Legacy163 {
+        let early = match (group, id) {
+            (0x80, 0xec) => Some((0, 1)),
+            (0x90, 0x5a | 0x5b) => Some((13, 0)),
+            (0x90, 0x87) => Some((7, 0)),
+            (0x90, 0x8a..=0x8c) => Some((2, 0)),
+            (0x90 | 0x91, 0x8d) => Some((6, 0)),
+            (0x91, 0x8e) => Some((1, 0)),
+            (0x91, 0x8f) => Some((1, 3)),
+            _ => None,
+        };
+        if let Some((args, results)) = early {
+            return Some(NativeCallAbi::direct(args, results));
+        }
+    }
     if profile == WaveMaster {
         let early = match (group, id) {
             (0x80, 0x11 | 0x12 | 0x59 | 0xf9) => Some((1, 0)),
@@ -630,7 +668,7 @@ mod tests {
     #[test]
     fn shared_extensions_preserve_stack_and_procedure_contracts() {
         use NativeAbiProfile::*;
-        for p in [Tayutama, WaveMaster, Amachoco, Anipani, HaremKingdom, HoukagoFd, Modern, ModernFused] {
+        for p in [Tayutama, WaveMaster, Legacy163, Amachoco, Anipani, HaremKingdom, HoukagoFd, Modern, ModernFused] {
             for (group, id, argc, outputs, procedure) in [
                 (0x81, 0x34, 2, 1, true),
                 (0x91, 0x04, 6, 0, true),
@@ -673,7 +711,7 @@ mod tests {
     #[test]
     fn presets_preserve_every_dispatch_slot() {
         use NativeAbiProfile::*;
-        for preset in [Tayutama, WaveMaster, Amachoco, Anipani, HoukagoFd, HaremKingdom, Modern, ModernFused] {
+        for preset in [Tayutama, WaveMaster, Legacy163, Amachoco, Anipani, HoukagoFd, HaremKingdom, Modern, ModernFused] {
             let abi = NativeAbi::from(preset);
             for group in [0x7f, 0x80, 0x81, 0x90, 0x91, 0x92, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0] {
                 for id in 0..=255 {

@@ -134,6 +134,21 @@ entire module body and string pool. Keep `80:4C` and `80:4D` distinct in
 this build. Its `90:9A` consumes one operand and returns nothing. The later
 three-operand forms follow the return conventions described above.
 
+Build 396.2 declares version 1.63 in its ASCII banner. Confirm the sparse
+x86 BP table and BP04 frame tag together with this banner. The build uses
+the legacy BP grammar. Its window operations still use Graph90 for font
+selection, line spacing, isolated composition and background visibility.
+Graph90 and Graph91 each have a six-argument bitmap operation at `8D`.
+Later runtimes reuse some of those slots for other operations. Keep each
+override local to its own dispatch group.
+
+System `80:EC` in this build takes no arguments and pushes the result of
+the installation registration check. The host must verify registration
+through a trusted provider. Without a provider, report the unavailable
+check and return failure to the script, which controls retry and cancel.
+A disc marker or a local file alone cannot establish registration.
+The portable host currently has no provider for this build.
+
 Instruction `76` formats a message with one argument and suspends until
 the dialog closes. It leaves no result. For packed immediate stores
 (`0E`), consume all bytes through the terminator and reproduce the original

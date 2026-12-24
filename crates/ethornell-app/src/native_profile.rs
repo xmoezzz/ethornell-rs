@@ -431,6 +431,41 @@ fn versions_compatible(detected: NativeVersion, companion: NativeVersion) -> boo
     engine_ok && compat_ok
 }
 
+fn inspect_legacy_163(exe: &Executable<'_>) -> Option<Capabilities> {
+    // Build 396.2 has no Ethornell VERSIONINFO. Require both its runtime
+    // banner and the matching pre-81 dispatcher with frame-relative BP04.
+    const BANNER: &[u8] = b"Ethornell - Buriko General Interpreter ver 1.63 ( build : 396.2 )";
+    if exe.width != 4 || !exe.pe.section_headers().iter().any(|s| {
+        s.Characteristics & 0x20000000 == 0
+            && exe.pe.get_section_bytes(s).is_ok_and(|data| {
+                data.windows(BANNER.len()).any(|window| window == BANNER)
+            })
+    }) {
+        return None;
+    }
+    let tables = exe.tables(
+        &[0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 12, 0x40, 0x48, 0x49,
+          0x80, 0x90, 0x91, 0x92, 0xa0, 0xb0, 0xc0],
+        &[3, 7, 0x3d, 0x41, 0x76, 0x81, 0xff],
+    );
+    let [table] = tables.as_slice() else { return None };
+    if !exe.code(table[4])?.get(..40)?.windows(5).any(|s| s == [0x0d, 0, 0, 0, 0x10]) {
+        return None;
+    }
+    Some(Capabilities {
+        version: NativeVersion { engine: Some([1, 63, 396, 2]), compatibility: None },
+        regions: exe.regions(),
+        sound: None,
+        display_modes: exe.display_modes(),
+        modern_tags: false,
+        wave_master: false,
+        fused_bp: false,
+        legacy_dispatch_with_bp76: false,
+        legacy_graph_extensions: false,
+        legacy_utf8_strings: false,
+    })
+}
+
 fn inspect_wave_master(exe: &Executable<'_>) -> Option<Capabilities> {
     // Build 265.5 predates the Ethornell VERSIONINFO identity. Its ASCII
     // banner and sparse x86 dispatch table identify the runtime together.
@@ -483,14 +518,11 @@ fn inspect_image(bytes: &[u8]) -> Result<InspectOutcome> {
     {
         return Ok(InspectOutcome::Ignored);
     }
-    if let pelite::Wrap::T32(header) = pe.optional_header()
-        && let Some(caps) = inspect_wave_master(&Executable {
-            pe,
-            base: u64::from(header.ImageBase),
-            width: 4,
-        })
-    {
-        return Ok(InspectOutcome::Detected(caps));
+    if let pelite::Wrap::T32(header) = pe.optional_header() {
+        let exe = Executable { pe, base: u64::from(header.ImageBase), width: 4 };
+        if let Some(caps) = inspect_wave_master(&exe).or_else(|| inspect_legacy_163(&exe)) {
+            return Ok(InspectOutcome::Detected(caps));
+        }
     }
     let Ok(resources) = pe.resources() else { return Ok(InspectOutcome::Ignored) };
     let Ok(version) = resources.version_info() else { return Ok(InspectOutcome::Ignored) };
@@ -951,6 +983,11 @@ impl Capabilities {
         use ethornell_vm::NativeAbiProfile::*;
 
         // These checks identify complete, audited dispatch generations.
+        if self.version.engine == Some([1, 63, 396, 2]) && self.version.compatibility.is_none()
+            && !self.modern_tags && !self.fused_bp
+        {
+            return Legacy163.into();
+        }
         if self.wave_master {
             return WaveMaster.into();
         }
@@ -1259,6 +1296,12 @@ mod tests {
         eprintln!("{caps:?}");
         match caps.version.engine {
             Some([1,685,3,0] | [1,686,4,0] | [1,687,0,0]) => assert!(caps.fused_bp),
+            Some([1, 63, 396, 2]) => {
+                let abi = caps.resolve_abi(NativeAbi::default());
+                assert_eq!(abi.system, ethornell_vm::NativeAbiProfile::Legacy163);
+                assert_eq!(abi.arg_count(0x80, 0xec), Some(0));
+                assert_eq!(abi.arg_count(0x90, 0x87), Some(7));
+            }
             Some([1,653,3,0] | [1,69,0,0]) => assert!(!caps.fused_bp),
             Some([1,663,3,0]) => assert!(caps.legacy_dispatch_with_bp76 && !caps.fused_bp),
             _ => (),

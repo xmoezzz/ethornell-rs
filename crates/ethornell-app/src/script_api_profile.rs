@@ -15,10 +15,11 @@ use std::{
 };
 
 // Bump when the selection rules or relevant API set contracts change.
-const ANALYSIS_REVISION: &[u8] = b"ethornell-bp-api-set-v4";
+const ANALYSIS_REVISION: &[u8] = b"ethornell-bp-api-set-v5";
 const API_SETS: &[(&str, NativeAbiProfile)] = &[
     ("tayutama", NativeAbiProfile::Tayutama),
     ("wave-master", NativeAbiProfile::WaveMaster),
+    ("legacy-163", NativeAbiProfile::Legacy163),
     ("amachoco", NativeAbiProfile::Amachoco),
     ("anipani", NativeAbiProfile::Anipani),
     ("houkago-fd", NativeAbiProfile::HoukagoFd),
@@ -38,7 +39,7 @@ impl DispatchEvidence {
         // A confirmed extended legacy dispatch excludes both the early
         // sparse WaveMaster table and the later fused decoder.
         matches!(self, Self::Unknown)
-            || !matches!(abi, NativeAbiProfile::ModernFused | NativeAbiProfile::WaveMaster)
+            || !matches!(abi, NativeAbiProfile::ModernFused | NativeAbiProfile::WaveMaster | NativeAbiProfile::Legacy163)
     }
 }
 
@@ -349,7 +350,7 @@ fn candidates_for(dispatch: DispatchEvidence) -> Vec<Candidate> {
 fn matches_registration(abi: NativeAbiProfile, group: u8, id: u16) -> bool {
     use NativeAbiProfile::*;
     match (group, id) {
-        (0x81, 0x00 | 0x21) | (0x92, 0x99) => !matches!(abi, Tayutama | HaremKingdom | WaveMaster),
+        (0x81, 0x00 | 0x21) | (0x92, 0x99) => !matches!(abi, Tayutama | HaremKingdom | WaveMaster | Legacy163),
         (0x81, 0x01..=0x03) | (0x91, 0x05) | (0x92, 0x0e) => {
             matches!(abi, HoukagoFd | Modern | ModernFused)
         }
@@ -425,6 +426,9 @@ fn incompatible_instruction(
                 _ => None,
             });
         let effect = if let Some((group, id)) = selector {
+            if abi == NativeAbiProfile::Legacy163 && group == 0x81 {
+                return Some(instruction.offset);
+            }
             if *matches_tables {
                 *matches_tables = matches_registration(abi, group, id);
             }
@@ -469,6 +473,17 @@ fn incompatible_instruction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_registration_and_window_calls_agree_across_modules() {
+        let mut candidates = candidates_for(DispatchEvidence::Unknown);
+        retain_candidates(&mut candidates, "ipl._bp", &[0x80, 0xec, 0x17], true);
+        retain_candidates(&mut candidates, "title._bp", &[0x90, 0x8b, 0x17], false);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].abi, NativeAbiProfile::Legacy163);
+        retain_candidates(&mut candidates, "later._bp", &[0x81, 0, 0x17], false);
+        assert!(candidates.is_empty());
+    }
 
     #[test]
     fn early_grammar_is_selected_only_by_distinguishing_evidence() {

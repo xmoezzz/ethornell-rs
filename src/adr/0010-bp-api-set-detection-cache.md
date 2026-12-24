@@ -31,14 +31,16 @@ For an audited wrapped build, the executable's version and a matching
 readable dispatch table can establish the layout when the handler code
 is unavailable.
 
-Analysis revision `v4` parses each module separately for WaveMaster,
+Analysis revision `v5` parses each module separately for WaveMaster,
 legacy and fused BP as needed. Reject candidates that violate instruction
 boundaries, confirmed dispatch constraints or known stack effects. After
 checking every module, use historical table registrations to break ties
 only if at least one surviving candidate matches those registrations.
 A movie call alone cannot identify fused BP. Explicitly configured sets
 must pass the same structural checks. The early WaveMaster API set uses
-the ID `wave-master`.
+the ID `wave-master`. Version 1.63 build 396.2 uses `legacy-163` and shares
+the legacy parser. A confirmed extended BP table or a System81 call
+excludes this earlier build.
 
 Select an API set when exactly one candidate matches. Cache a new result
 after the VM reaches a successful startup milestone. When analysis is

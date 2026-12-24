@@ -3147,9 +3147,15 @@ impl RuntimeTraceApi {
                 group: *group,
                 id: *id,
             };
-            let name = ethornell_vm::native_display_name(opcode);
-            let recovery = ethornell_vm::recovery_level(opcode);
-            let implementation = ethornell_vm::implementation_level(opcode);
+            let (name, recovery, implementation) = match self.native_abi.for_group(*group)
+                .call_name_override(*group, *id)
+            {
+                Some(name) => (name, ethornell_vm::NativeRecoveryLevel::TargetConfirmed,
+                               ethornell_vm::NativeImplementationLevel::Partial),
+                None => (ethornell_vm::native_display_name(opcode),
+                         ethornell_vm::recovery_level(opcode),
+                         ethornell_vm::implementation_level(opcode)),
+            };
             out.push_str(&format!(
                 "0x{group:02X},0x{id:02X},{name},{recovery:?},{implementation:?},{count}\n"
             ));
@@ -13231,6 +13237,60 @@ mod input_tests {
         assert!(!api.graph_object_enabled.contains_key(&filter));
         assert!(!api.graph_object_properties.contains_key(&filter));
         assert!(!api.display_tree.contains(filter));
+    }
+
+    #[test]
+    fn legacy_163_window_operations_use_the_original_stack_layout() {
+        use ethornell_vm::{NativeAbiProfile::Legacy163, Vm};
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.native_abi = Legacy163.into();
+        let mut size = vec![Value::Int(800), Value::Int(600)];
+        let Value::Int(window) = call_graph(&mut api, 0x90, 0x80, &mut size).unwrap() else {
+            panic!("window creation failed")
+        };
+        let Value::Int(sprite) = call_graph(&mut api, 0x90, 0x50, &mut Vec::new()).unwrap() else {
+            panic!("sprite creation failed")
+        };
+        let pixel = [20, 50, 100, 255];
+        store_test_bitmap(&mut api, 7, "test:legacy-source", pixel);
+        api.bitmap_formats.insert(7, 2);
+        let mut fill = vec![Value::Int(window), Value::Int(0)];
+        call_graph(&mut api, 0x92, 0x8a, &mut fill).unwrap();
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(Legacy163);
+        for (group, id, args) in [
+            (0x90, 0x87, vec![window, 0, 28, 100, 1, 1, 0]),
+            (0x90, 0x8a, vec![window, 50]),
+            (0x90, 0x8b, vec![window, 1]),
+            (0x90, 0x8c, vec![window, 0]),
+            (0x90, 0x8d, vec![window, 0, 0, 7, 128, 0]),
+            (0x91, 0x8d, vec![window, 4, 0, 7, 128, 0]),
+            (0x91, 0x8e, vec![window]),
+            (0x90, 0x5a, vec![sprite, 0, 0, 7, 0, 0, 65536, 131072, 0, 0, 1, 0, 16]),
+            (0x90, 0x5b, vec![sprite, 0, 0, 7, 0, 0, 65536, 0, 0, 0, 1, 0, 16]),
+        ] {
+            let p = ethornell_script::parse_bp_program_profile(None, &[group, id], Legacy163);
+            vm.stack = vec![Value::Int(123)];
+            vm.stack.extend(args.into_iter().map(Value::Int));
+            vm.dispatch(&p.instructions[0], &mut api).unwrap();
+            assert_eq!(vm.stack, [Value::Int(123)]);
+            if id == 0x8d {
+                let image = api.graph_bitmap_image(window).unwrap();
+                let offset = if group == 0x90 { 0 } else { 16 };
+                assert_eq!(&image.rgba[offset..offset + 4], &pixel);
+            }
+            if matches!(id, 0x5a | 0x5b) {
+                let properties = &api.graph_object_properties[&sprite].named_properties;
+                let expected = if id == 0x5a { 131072 } else { 65536 };
+                assert_eq!(properties["mode2-scale-y-16-16"], expected);
+            }
+        }
+        assert_eq!(api.graph_surfaces[&window].line_spacing_percent, 50);
+        assert_eq!(api.surface_text_states[&window].font_size, 28);
+        assert!(api.graph_surfaces[&window].isolated_group);
+        assert_eq!(api.graph_object_properties[&window].properties[&0x88].0, 0);
     }
 
     #[test]

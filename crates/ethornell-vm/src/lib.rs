@@ -415,6 +415,12 @@ pub trait SysApi {
     fn close_native_inspector(&mut self,_handle:u32)->VmResult<()> {Ok(())}
     fn take_native_inspector_events(&mut self,_handle:u32)->VmResult<Vec<NativeInspectorEvent>> {Ok(Vec::new())}
 
+    /// Ask the platform's trusted registration provider for the current
+    /// installation. Hosts without a provider must report unavailable.
+    fn verify_native_registration(&mut self) -> VmResult<Option<bool>> {
+        Ok(None)
+    }
+
     /// Load a maintained portable extension, not the game's executable DLL.
     /// Native failure statuses are 1 (not found) and 2 (missing entry point).
     /// An existing library without a portable implementation fails visibly.
@@ -18511,6 +18517,41 @@ mod tests {
         let updated = super::NativeAbi { sound: Modern, ..abi };
         vm.set_native_abi(updated);
         assert_eq!(vm.async_tasks[0].vm.native_abi(), updated);
+    }
+
+    #[test]
+    fn legacy_163_calls_preserve_arguments_and_output_counts() {
+        use super::NativeAbiProfile::*;
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(Legacy163);
+        for (group, selector, argc, returns) in [
+            (0x80, 0xec, 0, 1),
+            (0x90, 0x5a, 13, 0),
+            (0x90, 0x5b, 13, 0),
+            (0x90, 0x87, 7, 0),
+            (0x90, 0x8a, 2, 0),
+            (0x90, 0x8b, 2, 0),
+            (0x90, 0x8c, 2, 0),
+            (0x90, 0x8d, 6, 0),
+            (0x91, 0x8d, 6, 0),
+            (0x91, 0x8e, 1, 0),
+            (0x91, 0x8f, 1, 3),
+        ] {
+            let opcode = super::NativeOpcode { group, id: u16::from(selector) };
+            assert!(vm.effective_strict_support(opcode));
+            vm.stack = vec![Value::Int(123)];
+            vm.stack.extend(vec![Value::Int(0); argc]);
+            let instruction = test_instruction(0, group, "native", vec![group, selector], Vec::new());
+            vm.dispatch(&instruction, &mut TraceApi).unwrap();
+            assert_eq!(vm.stack[0], Value::Int(123));
+            assert_eq!(&vm.stack[1..], vec![Value::Int(0); returns], "{opcode:?}");
+        }
+        vm.set_native_abi_profile(Anipani);
+        assert_eq!(vm.effective_arg_count(0x80, 0xec), Some(2));
+        assert_eq!(vm.effective_arg_count(0x90, 0x87), Some(2));
+        assert_eq!(vm.effective_output_count(0x91, 0x8d), 3);
+        vm.set_native_abi_profile(WaveMaster);
+        assert_eq!(vm.effective_arg_count(0x90, 0x8c), Some(1));
     }
 
     #[test]

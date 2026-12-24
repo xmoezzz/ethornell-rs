@@ -60,7 +60,23 @@ impl Vm {
         id: u16,
         trace_events: bool,
     ) -> VmResult<Option<Value>> {
-        if self.native_abi.graph90 == NativeAbiProfile::WaveMaster {
+        let profile = self.native_abi.for_group(code);
+        let equivalent = if profile == NativeAbiProfile::Legacy163 {
+            // Build 396.2 stores the window background at +A8 and the
+            // message bitmap at +C8. The two 8D handlers target different layers.
+            match (code, id) {
+                (0x90, 0x5a | 0x5b) => Some((0x90, 0x59)),
+                (0x90, 0x87) => Some((0x91, 0x88)),
+                (0x90, 0x8a) => Some((0x91, 0x89)),
+                (0x90, 0x8b) => Some((0x90, 0x87)),
+                (0x90, 0x8c) => Some((0x92, 0x88)),
+                (0x90, 0x8d) => Some((0x92, 0x89)),
+                (0x91, 0x8d) => Some((0x92, 0x8d)),
+                (0x91, 0x8e) => Some((0x92, 0x8e)),
+                (0x91, 0x8f) => Some((0x91, 0x8d)),
+                _ => None,
+            }
+        } else if profile == NativeAbiProfile::WaveMaster {
             // 4192F0 -> 411080 reads a 16-byte tile header. Only the
             // trailing u16 tile grid is passed to the display backend.
             if (code, id) == (0x90, 0x76) {
@@ -75,8 +91,7 @@ impl Vm {
                 self.upload_map_grid(api, object, width, height, header.wrapping_add(16))?;
                 return Ok(Some(Value::None));
             }
-            // These WaveMaster calls have equivalents under later selectors.
-            let equivalent = match (code, id) {
+            match (code, id) {
                 (0x90, 0x19) => Some((0x92, 0x1c)),
                 (0x90, 0x1f) => Some((0x90, 0x0f)),
                 (0x90, 0x44) => Some((0x90, 0x4c)),
@@ -90,20 +105,35 @@ impl Vm {
                 // 419A20 -> 408660 pushes success, cursor X and cursor Y.
                 (0x90, 0x8e) => Some((0x91, 0x8d)),
                 _ => None,
-            };
-            if let Some((group, target)) = equivalent {
-                let mut args = self.take_dispatch_call_frame(code, id)?;
-                if (code, id) == (0x90, 0x19) {
-                    // 418640 -> 410860 reads the text through the guest
-                    // string resolver before drawing into the bitmap.
+            }
+        } else {
+            None
+        };
+        if let Some((group, target)) = equivalent {
+            let mut args = self.take_dispatch_call_frame(code, id)?;
+            match (code, id) {
+                (0x90, 0x19) => {
+                    // 418640 resolves the string before drawing into the bitmap.
                     args[3] = Value::Str(self.value_as_string_lossy(args[3].clone())?);
                 }
-                let mut call = NativeCallFrame::new(NativeOpcode { group, id: target }, args);
-                let result = api.call_graph(&mut call)?;
-                let mut remaining = call.into_args();
-                let result = self.settle_native_call_outputs(code, id, &mut remaining, result);
-                return Ok(Some(result));
+                // 410E00 takes independent X/Y stretch ratios. 4110F0 takes
+                // one stretch ratio followed by rotation. Both take a pivot.
+                // Adapt them to the later (rotation, scale_x, scale_y) form.
+                (0x90, 0x5a) => {
+                    args[6..=8].rotate_right(1);
+                    args[6] = Value::Int(0);
+                }
+                (0x90, 0x5b) => {
+                    args[8] = args[6].clone();
+                    args.swap(6, 7);
+                }
+                _ => {}
             }
+            let mut call = NativeCallFrame::new(NativeOpcode { group, id: target }, args);
+            let result = api.call_graph(&mut call)?;
+            let mut remaining = call.into_args();
+            let result = self.settle_native_call_outputs(code, id, &mut remaining, result);
+            return Ok(Some(result));
         }
         Ok(match (code, id) {
             (0x91, 0x04) => {

@@ -1472,6 +1472,15 @@ fn run_call_catalog(
     let mut summary = summarize_call_sites(sites);
     let inferred_by_key = summarize_inferred_arg_counts(inferred_arg_counts);
     for item in &mut summary {
+        let CallKey { group, id } = item.key;
+        if let Some(name) = abi.call_name_override(group, id) {
+            item.name = Some(name);
+            item.known = true;
+            item.generic = false;
+            item.registered = true;
+            item.arg_count = ethornell_script::native_abi::lookup_profile(abi, group, id)
+                .map(|contract| contract.argc);
+        }
         item.inferred_arg_counts = inferred_by_key.get(&item.key).cloned().unwrap_or_default();
     }
     if all_registered {
@@ -1634,10 +1643,12 @@ fn run_call_sites(
             println!(
                 "== {script} call #{shown} group=0x{group:02X} id=0x{id:02X} offset=0x{:08X} argc={} name={}",
                 instruction.offset,
-                key.arg_count()
+                ethornell_script::native_abi::lookup_profile(abi, group, id)
+                    .map(|contract| contract.argc)
+                    .or_else(|| key.arg_count())
                     .map(|count| count.to_string())
                     .unwrap_or_else(|| "?".to_string()),
-                key.name().unwrap_or("<unknown>")
+                abi.call_name_override(group, id).or_else(|| key.name()).unwrap_or("<unknown>")
             );
             for (row, inst) in program.instructions[start..end].iter().enumerate() {
                 let absolute = start + row;
