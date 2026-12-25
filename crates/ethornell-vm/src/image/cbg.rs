@@ -39,15 +39,17 @@ pub fn decode_native_buffer(data: &[u8]) -> Result<Vec<u8>> {
     }
     let meta = parse_cbg_metadata(data)?;
     let mut decoder = CbgV2Decoder::new(data)?;
-    let pixels = if meta.version.unwrap_or(0) < 2 {
-        let raw = decoder.unpack_v1_pixels()?;
-        if meta.bpp == 24 {
-            raw.chunks_exact(3)
-                .flat_map(|p| [p[0], p[1], p[2], 0])
-                .collect()
-        } else {
-            raw
+    let pixels: Vec<u8> = if meta.version.unwrap_or(0) < 2 {
+        // Only packed BGR needs expansion. Other native pixel layouts can
+        // be decoded directly after the original descriptor
+        if meta.bpp != 24 {
+            return decoder.unpack_v1_pixels(&data[16..32]);
         }
+        decoder
+            .unpack_v1_pixels(&[])?
+            .chunks_exact(3)
+            .flat_map(|p| [p[0], p[1], p[2], 0])
+            .collect()
     } else {
         let image = decode_cbg(data)?;
         match meta.bpp {
@@ -81,15 +83,20 @@ pub fn decode_native_buffer(data: &[u8]) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-fn pixels_to_rgba(sampled: &[u8], width: u32, height: u32, bpp: u32) -> Result<DecodedImage> {
+fn pixels_to_rgba(mut sampled: Vec<u8>, width: u32, height: u32, bpp: u32) -> Result<DecodedImage> {
+    if bpp == 32 {
+        for pixel in sampled.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        return Ok(DecodedImage {
+            width,
+            height,
+            rgba: sampled,
+        });
+    }
     let mut rgba = vec![0u8; width as usize * height as usize * 4];
     let dst_pixels = rgba.as_chunks_mut::<4>().0;
     match bpp {
-        32 => {
-            for (src, dst) in sampled.as_chunks::<4>().0.iter().zip(dst_pixels) {
-                *dst = [src[2], src[1], src[0], src[3]];
-            }
-        }
         24 => {
             for (src, dst) in sampled.as_chunks::<3>().0.iter().zip(dst_pixels) {
                 *dst = [src[2], src[1], src[0], 0xff];
@@ -172,35 +179,49 @@ impl<'a> CbgV2Decoder<'a> {
         self.unpack_v2()
     }
 
-    fn unpack_v1_pixels(&mut self) -> Result<Vec<u8>> {
+    fn unpack_v1_runs(&mut self) -> Result<Vec<u8>> {
         let encoded = self.read_encoded()?;
         let mut encoded_reader = Reader::new(&encoded);
         let weights = Self::read_weight_table(&mut encoded_reader, 0x100)?;
         let tree = HuffmanTree::new(&weights, false);
         let mut packed = vec![0u8; self.header.intermediate_length as usize];
         tree.decode_v1_bytes(self.input.remaining(), &mut packed)?;
+        Ok(packed)
+    }
 
+    fn unpack_v1_pixels(&mut self, descriptor: &[u8]) -> Result<Vec<u8>> {
+        let packed = self.unpack_v1_runs()?;
         let pixel_size = (self.header.bpp / 8) as usize;
         if pixel_size == 0 {
             return Err(EthornellError::Parse("CBG v1 pixel size is zero".into()));
         }
-        let stride = self.header.width as usize * pixel_size;
-        let mut sampled = vec![0u8; stride * self.header.height as usize];
-        Self::unpack_zeros(&packed, &mut sampled);
+        let overflow = || EthornellError::Parse("CBG v1 pixel buffer size overflows".into());
+        let stride = (self.header.width as usize)
+            .checked_mul(pixel_size)
+            .ok_or_else(overflow)?;
+        let len = stride
+            .checked_mul(self.header.height as usize)
+            .and_then(|bytes| bytes.checked_add(descriptor.len()))
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+            .ok_or_else(overflow)?;
+        let mut output = vec![0u8; len];
+        let (header, sampled) = output.split_at_mut(descriptor.len());
+        header.copy_from_slice(descriptor);
+        Self::unpack_zeros(&packed, sampled);
         Self::reverse_average_sampling(
-            &mut sampled,
+            sampled,
             self.header.width as usize,
             self.header.height as usize,
             stride,
             pixel_size,
         );
-        Ok(sampled)
+        Ok(output)
     }
 
     fn unpack_v1(&mut self) -> Result<DecodedImage> {
-        let sampled = self.unpack_v1_pixels()?;
+        let sampled = self.unpack_v1_pixels(&[])?;
         pixels_to_rgba(
-            &sampled,
+            sampled,
             self.header.width,
             self.header.height,
             self.header.bpp,
@@ -1609,6 +1630,16 @@ mod tests {
         let mut pixels = [0; 4];
         CbgV2Decoder::unpack_zeros(&packed, &mut pixels);
         assert_eq!(pixels, [7, 0, 0, 0]);
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn v1_rejects_an_image_that_overflows_the_pixel_buffer() {
+        let mut data = v1_picture(1, 1, 32, &[0; 4]);
+        data[16..18].copy_from_slice(&32768u16.to_le_bytes());
+        data[18..20].copy_from_slice(&32768u16.to_le_bytes());
+        assert!(decode_cbg(&data).is_err());
+        assert!(decode_native_buffer(&data).is_err());
     }
 
     #[test]

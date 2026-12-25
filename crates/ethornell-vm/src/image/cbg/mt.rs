@@ -4,7 +4,7 @@ use crate::core::{EthornellError, Result};
 
 pub(super) fn decode_cbg_mt(data: &[u8]) -> Result<DecodedImage> {
     let (width, height, bpp, sampled) = decode_cbg_mt_pixels(data)?;
-    pixels_to_rgba(&sampled, width, height, bpp)
+    pixels_to_rgba(sampled, width, height, bpp)
 }
 
 pub(super) fn decode_cbg_mt_native_buffer(data: &[u8]) -> Result<Vec<u8>> {
