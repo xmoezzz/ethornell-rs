@@ -1,7 +1,7 @@
 use crate::{FontFallback, FontProvider, TextureId};
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
-use ethornell_core::{EthornellError, Result};
-use ethornell_image::DecodedImage;
+use ethornell_vm::core::{EthornellError, Result};
+use ethornell_vm::image::DecodedImage;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]

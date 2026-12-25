@@ -2,7 +2,7 @@ use crate::{
     NativeCallFrame, NativeOpcode, SchedulerSignal, SysApi, Value, Vm, VmResult,
     native_call::opcodes, native_thread::InstalledCProcedure,
 };
-use ethornell_script::BpInstruction;
+use crate::script::BpInstruction;
 
 impl Vm {
     /// Dispatch native opcodes that directly control the cooperative BP

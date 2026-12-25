@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::native_background::NativeBackgroundState;
 use crate::native_display::CDspObjLayout32;
-use ethornell_core::composite_native_rgba;
-use ethornell_image::DecodedImage;
+use ethornell_vm::core::composite_native_rgba;
+use ethornell_vm::image::DecodedImage;
 
 pub(crate) const NATIVE_DISPLAY_Z: i32 = 100;
 // `sub_442850 -> sub_430570` passes 1024 as CObjectManager's +0x44
@@ -1435,7 +1435,7 @@ mod tests {
         blit_decoded_image_parameter, crossfade_decoded_images, native_draw_order,
         scale_decoded_image_fixed,
     };
-    use ethornell_image::DecodedImage;
+    use ethornell_vm::image::DecodedImage;
 
     #[test]
     fn mode5_arg13_selects_native_sampling_path() {
@@ -1918,7 +1918,7 @@ mod tests {
 #[cfg(test)]
 mod alpha_mask_tests {
     use super::apply_alpha_mask;
-    use ethornell_image::DecodedImage;
+    use ethornell_vm::image::DecodedImage;
 
     #[test]
     fn opaque_grayscale_mask_does_not_invent_luminance_coverage() {

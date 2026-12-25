@@ -1,4 +1,4 @@
-use ethornell_core::{EthornellError, Result};
+use ethornell_vm::core::{EthornellError, Result};
 use kira::dsp::Frame;
 use kira::manager::backend::Backend;
 #[cfg(not(any(target_arch = "wasm32", target_os = "vita", target_os = "horizon", target_os = "android", target_os = "ios")))]

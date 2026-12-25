@@ -12,15 +12,15 @@ pub(crate) struct NativeDiagnostics {
     allocation_sequence: u64,
 }
 
-fn registered(profile: NativeAbiProfile, group: u16) -> bool {
+fn registered(abi: crate::NativeAbi, group: u16) -> bool {
     matches!(
         group,
         0x80 | 0x81 | 0x90 | 0x91 | 0x92 | 0xa0 | 0xb0 | 0xc0 | 0xd0
-    ) || profile == NativeAbiProfile::ModernFused && group == 0x7f
+    ) || abi.has_7f_selector() && group == 0x7f
 }
 impl NativeDiagnostics {
-    pub(crate) fn count(&mut self, profile: NativeAbiProfile, group: u8, id: u16) {
-        if id < 256 && registered(profile, group as u16) {
+    pub(crate) fn count(&mut self, abi: crate::NativeAbi, group: u8, id: u16) {
+        if id < 256 && registered(abi, group as u16) {
             let count = self.counts.entry((group as u16) << 8 | id).or_default();
             *count = count.wrapping_add(1);
         }
@@ -178,7 +178,7 @@ impl Vm {
         } else if id == 0x93 || (!modern && id == 0x92) {
             let flags = self.pop_int()? as u32;
             let key = self.pop_int()? as u32;
-            let status = if !registered(self.native_abi.bp, (key >> 8) as u16) {
+            let status = if !registered(self.native_abi, (key >> 8) as u16) {
                 3
             } else {
                 self.system81_shared

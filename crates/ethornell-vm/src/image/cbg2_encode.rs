@@ -608,7 +608,7 @@ fn header(descriptor: &[u8; 16], quantizers: &Quantizers, key: u32) -> Vec<u8> {
     out.extend_from_slice(&[sum, xor]);
     out.extend_from_slice(&2u16.to_le_bytes());
     let mut stream = key;
-    out.extend(table.iter().map(|&byte| byte.wrapping_add(crate::cbg_encode::next_key(&mut stream) as u8)));
+    out.extend(table.iter().map(|&byte| byte.wrapping_add(crate::image::cbg_encode::next_key(&mut stream) as u8)));
     out
 }
 
@@ -771,7 +771,7 @@ mod tests {
                 }
             }
             let encoded = encode_cbg_v2(&header, &pixels, 90, 7).unwrap();
-            let image = crate::decode_cbg(&encoded).unwrap();
+            let image = crate::image::decode_cbg(&encoded).unwrap();
             assert_eq!((image.width, image.height), (u32::from(width), u32::from(height)));
             for (index, rgba) in image.rgba.chunks_exact(4).enumerate() {
                 let source = &pixels[index * bpp..index * bpp + bpp];

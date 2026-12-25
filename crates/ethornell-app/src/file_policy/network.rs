@@ -1,7 +1,7 @@
 //! Optional network resource half of the native scoped policy. The existing
 //! local descriptor policy continues to own user data and writer locking.
 use super::*;
-use ethornell_archive::ArchiveSource;
+use ethornell_vm::archive::ArchiveSource;
 use game_network::{Directory,File};
 use std::io::{Read,Seek,SeekFrom};
 #[derive(Debug)]
@@ -42,19 +42,19 @@ impl NetworkRoot {
         }Ok(())
     }
     pub fn validate(&self)->io::Result<()> {self.walk("",0,&mut 0,true,&mut |_,_|Ok(()))}
-    pub fn manager(&self,root:&Path,encoding:&'static encoding_rs::Encoding)->ethornell_core::Result<ethornell_archive::ResourceManager> {
+    pub fn manager(&self,root:&Path,encoding:&'static encoding_rs::Encoding)->ethornell_vm::core::Result<ethornell_vm::archive::ResourceManager> {
         let mut files:Vec<(PathBuf,Box<dyn ArchiveSource>)>=Vec::new();
         self.walk("",0,&mut 0,true,&mut |path,meta| {
             if meta.directory{return Ok(());}
             let mut source=self.directory.open(path)?;
             let mut header=[0;12];let n=source.read(&mut header)?;
-            if ethornell_archive::detect_archive_format_from_bytes(&header[..n])==ethornell_archive::ArchiveFormat::Unknown{return Ok(());}
+            if ethornell_vm::archive::detect_archive_format_from_bytes(&header[..n])==ethornell_vm::archive::ArchiveFormat::Unknown{return Ok(());}
             if files.len()>=512 {return Err(io::Error::other("network archive descriptor budget exceeded"));}
             source.seek(SeekFrom::Start(0))?;
             files.push((root.join(path),Box::new(Source(source))));Ok(())
         })?;
         files.sort_by(|a,b|a.0.cmp(&b.0));
-        ethornell_archive::ResourceManager::from_authorized_sources_with_encoding(root.to_owned(),files,ethornell_archive::ResourceBudget::android(),encoding)
+        ethornell_vm::archive::ResourceManager::from_authorized_sources_with_encoding(root.to_owned(),files,ethornell_vm::archive::ResourceBudget::android(),encoding)
     }
     pub fn enumerate(&self,pattern:&str,recursive:bool,max:usize,dirs:bool)->io::Result<Vec<String>> {
         let path=relative(pattern).ok_or_else(||io::Error::from(io::ErrorKind::PermissionDenied))?;

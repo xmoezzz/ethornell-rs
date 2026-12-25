@@ -1,6 +1,6 @@
 use byteorder::{ByteOrder, LittleEndian, ReadBytesExt};
 use encoding_rs::{Encoding, SHIFT_JIS};
-use ethornell_core::{EthornellError, GameRoot, Result};
+use crate::core::{EthornellError, GameRoot, Result};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;

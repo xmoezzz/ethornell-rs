@@ -78,12 +78,12 @@ pub(crate) fn target_decode_resource(bytes: &[u8], offset: u32, length: u32) -> 
         if size > RESOURCE_SIZE_LIMIT {
             return Err(6);
         }
-        match ethornell_archive::dsc_decode(bytes) {
+        match crate::archive::dsc_decode(bytes) {
             Ok(decoded) if decoded.len() == size => Cow::Owned(decoded),
             _ => return Err(5),
         }
-    } else if ethornell_image::is_cbg_header(bytes) {
-        match ethornell_image::decode_cbg_native_buffer(bytes) {
+    } else if crate::image::is_cbg_header(bytes) {
+        match crate::image::decode_cbg_native_buffer(bytes) {
             Ok(decoded) => Cow::Owned(decoded),
             Err(_) => return Err(5),
         }
@@ -98,6 +98,32 @@ pub(crate) fn target_decode_resource(bytes: &[u8], offset: u32, length: u32) -> 
     match offset.checked_add(count) {
         Some(end) if end <= total => Ok(decoded[offset as usize..end as usize].to_vec()),
         _ => Err(2),
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ResourceRange {
+    offset: u32,
+    length: u32,
+    raw: bool,
+}
+
+impl ResourceRange {
+    fn read(self, bytes: &[u8]) -> Result<Vec<u8>, i32> {
+        if !self.raw {
+            return target_decode_resource(bytes, self.offset, self.length);
+        }
+        let start = self.offset as usize;
+        let length = self.length as usize;
+        if length > bytes.len() {
+            return Err(3);
+        }
+        if length == 0 && start == 0 {
+            return Ok(bytes.to_vec());
+        }
+        bytes.get(start..start.checked_add(length).ok_or(2)?)
+            .map(<[u8]>::to_vec)
+            .ok_or(2)
     }
 }
 
@@ -122,8 +148,7 @@ impl Vm {
         &self,
         api: &mut A,
         path: &str,
-        offset: u32,
-        length: u32,
+        range: ResourceRange,
     ) -> Result<Vec<u8>, i32> {
         if !is_absolute_resource_path(path) && !std::path::Path::new(path).is_absolute() {
             return Err(RESOURCE_MISSING);
@@ -132,23 +157,22 @@ impl Vm {
         if bytes.len() > RESOURCE_SIZE_LIMIT {
             return Err(6);
         }
-        target_decode_resource(&bytes, offset, length)
+        range.read(&bytes)
     }
 
     /// sub_465E30: an absolute name as is, otherwise root + name and then, on
     /// a miss, every search directory (newest first) while Sys80:36 is on.
-    pub(crate) fn read_loose_resource<A: SysApi>(
+    fn read_loose_resource<A: SysApi>(
         &self,
         api: &mut A,
         root: &str,
         file: &str,
-        offset: u32,
-        length: u32,
+        range: ResourceRange,
     ) -> Result<Vec<u8>, i32> {
         if is_absolute_resource_path(file) {
-            return self.read_resource_path(api, file, offset, length);
+            return self.read_resource_path(api, file, range);
         }
-        let mut result = self.read_resource_path(api, &format!("{root}{file}"), offset, length);
+        let mut result = self.read_resource_path(api, &format!("{root}{file}"), range);
         if self.additional_resource_search_enabled {
             for directory in &self.additional_resource_paths {
                 if result != Err(RESOURCE_MISSING) {
@@ -157,8 +181,7 @@ impl Vm {
                 result = self.read_resource_path(
                     api,
                     &format!("{root}{directory}\\{file}"),
-                    offset,
-                    length,
+                    range,
                 );
             }
         }
@@ -200,8 +223,7 @@ impl Vm {
         from_media: bool,
         archive: &str,
         file: &str,
-        offset: u32,
-        length: u32,
+        range: ResourceRange,
     ) -> VmResult<Result<Vec<u8>, u32>> {
         if self.encode_native_string(file).len() >= 0x60 {
             return Err(VmError::Runtime(format!(
@@ -224,7 +246,7 @@ impl Vm {
         if bytes.len() > RESOURCE_SIZE_LIMIT {
             return Ok(Err(ARCHIVE_TOO_BIG));
         }
-        Ok(target_decode_resource(&bytes, offset, length).map_err(|status| match status {
+        Ok(range.read(&bytes).map_err(|status| match status {
             2 => ARCHIVE_RANGE,
             3 => ARCHIVE_LENGTH,
             6 => ARCHIVE_TOO_BIG,
@@ -262,14 +284,14 @@ impl Vm {
         self.clear_shadow_values(destination, 16);
 
         let primary = self.resource_primary_root(api);
-        let mut loaded = self.read_loose_resource(api, &primary, &file, 0, 0).ok();
+        let mut loaded = self.read_loose_resource(api, &primary, &file, ResourceRange::default()).ok();
         if let Some(archive) = archive.as_deref() {
             if loaded.is_none() {
-                let mut result = self.read_archive_resource(api, false, archive, &file, 0, 0)?;
+                let mut result = self.read_archive_resource(api, false, archive, &file, ResourceRange::default())?;
                 while matches!(result, Err(ARCHIVE_NOT_FOUND | ARCHIVE_NO_ENTRY)) {
                     let media = self.resource_media_root();
                     if !media.is_empty() {
-                        result = self.read_archive_resource(api, true, archive, &file, 0, 0)?;
+                        result = self.read_archive_resource(api, true, archive, &file, ResourceRange::default())?;
                     }
                     if matches!(result, Err(ARCHIVE_NOT_FOUND | ARCHIVE_NO_ENTRY)) {
                         self.resource_media_prompt(
@@ -283,7 +305,7 @@ impl Vm {
         } else {
             while loaded.is_none() {
                 let media = self.resource_media_root();
-                loaded = self.read_loose_resource(api, &media, &file, 0, 0).ok();
+                loaded = self.read_loose_resource(api, &media, &file, ResourceRange::default()).ok();
                 if loaded.is_none() {
                     self.resource_media_prompt(
                         api,
@@ -319,17 +341,23 @@ impl Vm {
             other => Some(self.value_as_string_lossy(other)?),
         };
         let primary = self.resource_primary_root(api);
-        let mut result = self.read_loose_resource(api, &primary, &file, offset, length);
+        let range = ResourceRange {
+            offset,
+            length,
+            raw: self.native_abi.variants.raw_range_read
+                || self.native_abi.system == NativeAbiProfile::Legacy163,
+        };
+        let mut result = self.read_loose_resource(api, &primary, &file, range);
         if result == Err(RESOURCE_MISSING) {
             let media = self.resource_media_root();
             result = match archive.as_deref() {
-                None => self.read_loose_resource(api, &media, &file, offset, length),
+                None => self.read_loose_resource(api, &media, &file, range),
                 Some(archive) => {
                     let mut status =
-                        self.read_archive_resource(api, false, archive, &file, offset, length)?;
+                        self.read_archive_resource(api, false, archive, &file, range)?;
                     if matches!(status, Err(ARCHIVE_NOT_FOUND | ARCHIVE_NO_ENTRY)) && !media.is_empty() {
                         status =
-                            self.read_archive_resource(api, true, archive, &file, offset, length)?;
+                            self.read_archive_resource(api, true, archive, &file, range)?;
                     }
                     status.map_err(|code| match code {
                         ARCHIVE_NOT_FOUND | ARCHIVE_NO_ENTRY => 1,
@@ -484,18 +512,18 @@ impl Vm {
         };
         let primary = self.resource_primary_root(api);
         let media = self.resource_media_root();
-        let size = match self.read_loose_resource(api, &primary, &file, 0, 0) {
+        let size = match self.read_loose_resource(api, &primary, &file, ResourceRange::default()) {
             Ok(bytes) => bytes.len(),
             Err(_) => match archive.as_deref() {
                 Some(archive) => {
-                    let mut result = self.read_archive_resource(api, false, archive, &file, 0, 0)?;
+                    let mut result = self.read_archive_resource(api, false, archive, &file, ResourceRange::default())?;
                     if result == Err(ARCHIVE_NOT_FOUND) && !media.is_empty() {
-                        result = self.read_archive_resource(api, true, archive, &file, 0, 0)?;
+                        result = self.read_archive_resource(api, true, archive, &file, ResourceRange::default())?;
                     }
                     result.map_or(0, |bytes| bytes.len())
                 }
                 None => self
-                    .read_loose_resource(api, &media, &file, 0, 0)
+                    .read_loose_resource(api, &media, &file, ResourceRange::default())
                     .map_or(0, |bytes| bytes.len()),
             },
         };

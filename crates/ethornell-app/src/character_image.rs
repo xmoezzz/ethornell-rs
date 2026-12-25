@@ -1,7 +1,7 @@
 use crate::resource_lookup::ResolvedResource;
-use ethornell_archive::ResourceManager;
-use ethornell_core::Result;
-use ethornell_image::{DecodedImage, decode_image};
+use ethornell_vm::archive::ResourceManager;
+use ethornell_vm::core::Result;
+use ethornell_vm::image::{DecodedImage, decode_image};
 
 pub(crate) fn decode_scenario_resource_image(
     manager: &ResourceManager,

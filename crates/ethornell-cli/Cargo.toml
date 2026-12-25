@@ -15,10 +15,6 @@ anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-ethornell-core = { path = "../ethornell-core" }
-ethornell-archive = { path = "../ethornell-archive" }
-ethornell-image = { path = "../ethornell-image" }
-ethornell-script = { path = "../ethornell-script" }
 ethornell-vm = { path = "../ethornell-vm" }
 ethornell-audio = { path = "../ethornell-audio" }
 ethornell-app = { path = "../ethornell-app" }

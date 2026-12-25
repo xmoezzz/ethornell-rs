@@ -52,6 +52,21 @@ including the Android and iOS apps and the console ports.
 The window uses the game's icon from `icon.png`, an `.ico` file, or the icon
 resources embedded in its Windows executable, in that order.
 
+## Embedding the VM
+
+Copy [`crates/ethornell-vm`](crates/ethornell-vm) into your project's `crates/`
+directory or point Cargo at the directory in this checkout.
+
+```toml
+[dependencies]
+ethornell-vm = { path = "crates/ethornell-vm" }
+```
+
+The crate exports `Vm` and `SysApi` at the root. Use `ethornell_vm::archive`
+for resource access, `ethornell_vm::script` for BP and BCS parsing,
+`ethornell_vm::image` for image codecs, and `ethornell_vm::core` for shared
+types. The application, renderer, and audio backend remain separate crates.
+
 ## Game configuration
 
 An optional `config.toml` sits in the game directory beside its ARC files.

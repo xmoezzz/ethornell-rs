@@ -1,10 +1,6 @@
 [workspace]
 members = [
   "crates/game-network",
-  "crates/ethornell-core",
-  "crates/ethornell-archive",
-  "crates/ethornell-image",
-  "crates/ethornell-script",
   "crates/ethornell-vm",
   "crates/ethornell-render",
   "crates/ethornell-audio",
@@ -29,13 +25,10 @@ erasing_op = "allow"
 
 [workspace.dependencies]
 anyhow = "1"
-thiserror = "1"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
-byteorder = "1"
 encoding_rs = "0.8"
 # Native renderers and Flash share one wgpu generation. Target crates select
 # native backends or browser WebGL2/WebGPU without duplicate WebGPU bindings.

@@ -1,6 +1,6 @@
 //! Console newlib lacks openat/dirfd; supply hosted files with separate saves.
 use ethornell_app::hosted_files::{ResourceFiles, UserStore};
-use ethornell_archive::ArchiveSource;
+use ethornell_vm::archive::ArchiveSource;
 use std::{
     io,
     path::{Component, Path, PathBuf},

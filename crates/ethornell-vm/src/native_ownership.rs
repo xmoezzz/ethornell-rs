@@ -216,7 +216,7 @@ mod tests {
             for id in 0..=u8::MAX {
                 if owns_before_host_dispatch(group, u16::from(id)) {
                     assert!(
-                        ethornell_script::native_abi::lookup(group, u16::from(id)).is_some(),
+                        crate::script::native_abi::lookup(group, u16::from(id)).is_some(),
                         "VM owns unregistered call 0x{group:02X}:0x{id:02X}"
                     );
                 }

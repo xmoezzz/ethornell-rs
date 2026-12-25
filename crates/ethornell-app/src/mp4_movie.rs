@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread::JoinHandle;
 
-use ethornell_image::DecodedImage;
+use ethornell_vm::image::DecodedImage;
 use rff_core::{CodecId, Error as DemuxError, MediaType, Rational};
 use rff_format::{Demuxer, FormatRegistry, Stream};
 use rust_h264::decoder::Frame;

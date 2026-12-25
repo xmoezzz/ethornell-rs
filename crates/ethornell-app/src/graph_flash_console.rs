@@ -1,6 +1,6 @@
 //! ActiveX Flash is unavailable on console targets. Preserve the native
 //! unsupported/load-failure status instead of allocating a blank fake control.
-use ethornell_image::DecodedImage;
+use ethornell_vm::image::DecodedImage;
 #[derive(Debug, Default)]
 pub(crate) struct RuntimeFlashRegistry;
 impl RuntimeFlashRegistry {

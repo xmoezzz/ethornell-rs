@@ -233,7 +233,7 @@ pub(crate) fn execute_audio_command(
     audio: Option<&mut ethornell_audio::AudioSystem>,
     command: AudioCommand,
     frontend: &'static str,
-) -> ethornell_core::Result<()> {
+) -> ethornell_vm::core::Result<()> {
     let result = execute_audio_command_checked(audio, command, frontend);
     if let Err(error) = &result {
         tracing::warn!(frontend, %error, "script audio command failed");
@@ -248,9 +248,9 @@ pub(crate) fn execute_audio_command_checked(
     audio: Option<&mut ethornell_audio::AudioSystem>,
     command: AudioCommand,
     frontend: &'static str,
-) -> ethornell_core::Result<()> {
+) -> ethornell_vm::core::Result<()> {
     let audio = audio
-        .ok_or_else(|| ethornell_core::EthornellError::Other("audio backend unavailable".into()))?;
+        .ok_or_else(|| ethornell_vm::core::EthornellError::Other("audio backend unavailable".into()))?;
     match command {
         AudioCommand::Play {
             asset,
@@ -303,7 +303,7 @@ pub(crate) fn execute_audio_command_checked(
                 )
             };
             let started = result.map_err(|error| {
-                ethornell_core::EthornellError::Other(format!(
+                ethornell_vm::core::EthornellError::Other(format!(
                     "audio playback failed on channel {channel}: {error}"
                 ))
             })?;
@@ -333,7 +333,7 @@ pub(crate) fn execute_audio_command_checked(
             audio
                 .play_stream_on_channel(channel, bytes.0.clone(), false, volume, start_ms)
                 .map_err(|error| {
-                    ethornell_core::EthornellError::Other(format!(
+                    ethornell_vm::core::EthornellError::Other(format!(
                         "movie audio playback failed on channel {channel}: {error}"
                     ))
                 })?;

@@ -1,6 +1,6 @@
 // BP interpreter: scheduler loop, opcode table and the base opcodes.
 // Cleaned from src/raw/text_448000.c (0x45C800, 0x473590..0x475530, 0x48CD70).
-// Names below are the ones the Rust port uses (crates/ethornell-script/src/vm_opcode.rs).
+// Names below are the ones the Rust port uses (crates/ethornell-vm/src/script/vm_opcode.rs).
 #include "../include/engine_types.h"
 
 // ---------------------------------------------------------------------------

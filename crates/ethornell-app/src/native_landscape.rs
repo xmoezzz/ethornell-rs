@@ -777,7 +777,7 @@ mod tests {
     #[test]
     fn landscape_statuses_use_target_texts_and_order() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = RuntimeTraceApi::new(manager);
         let object = GraphApi::call_graph(
             &mut api,

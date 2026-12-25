@@ -1,4 +1,4 @@
-use ethornell_image::DecodedImage;
+use ethornell_vm::image::DecodedImage;
 use ethornell_vm::Value;
 use std::collections::BTreeMap;
 
@@ -1109,7 +1109,7 @@ fn copy_values<const N: usize>(target: &mut [i32; N], values: &[i32]) {
 #[cfg(test)]
 mod tests {
     use super::{RuntimeEffects, VectorSample};
-    use ethornell_image::DecodedImage;
+    use ethornell_vm::image::DecodedImage;
     use ethornell_vm::Value;
 
     #[test]
@@ -1119,7 +1119,7 @@ mod tests {
         for v in &mut effects.vector_maps.get_mut(&1).unwrap().samples {
             *v = VectorSample { x:2,y:0,phase:0 };
         }
-        let image = ethornell_image::DecodedImage { width:2,height:2,rgba:vec![10,0,0,255,20,0,0,255,30,0,0,255,40,0,0,255] };
+        let image = ethornell_vm::image::DecodedImage { width:2,height:2,rgba:vec![10,0,0,255,20,0,0,255,30,0,0,255,40,0,0,255] };
         effects.clip_vectors_xy = true;
         let nearest = effects.warp_vector_map(1,&image,&[32767],[0,0],[2,2],false,false).unwrap();
         assert_eq!(&nearest.rgba[..8], &[20,0,0,255,0,0,0,0]);

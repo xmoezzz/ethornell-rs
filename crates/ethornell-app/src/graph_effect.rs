@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
-use ethornell_image::DecodedImage;
+use ethornell_vm::image::DecodedImage;
 use na_mpeg2_decoder::{Decoder, Frame, StreamType, frame_to_rgba_bt601_limited, packet_ranges};
 
 use crate::MovieBytes;

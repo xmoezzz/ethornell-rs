@@ -1058,7 +1058,7 @@ mod tests {
     #[test]
     fn presentation_query_requests_a_frame_without_changing_the_last_present_time() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.presentation_state = 42;
         api.engine_time_ms = 80;

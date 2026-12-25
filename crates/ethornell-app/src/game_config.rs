@@ -1,4 +1,4 @@
-use ethornell_core::{EthornellError, Result};
+use ethornell_vm::core::{EthornellError, Result};
 use std::io;
 use toml_edit::DocumentMut;
 

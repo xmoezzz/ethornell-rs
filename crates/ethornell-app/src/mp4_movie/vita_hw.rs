@@ -12,7 +12,7 @@ use std::mem::{size_of, zeroed};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ethornell_image::DecodedImage;
+use ethornell_vm::image::DecodedImage;
 use vitasdk_sys::{
     SCE_AVCDEC_PIXELFORMAT_RGBA8888, SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW,
     SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, SCE_SYSMODULE_AVCDEC,

@@ -801,6 +801,22 @@ impl RuntimeTraceApi {
             .collect()
     }
 
+    pub(super) fn stop_playback_on_minimize(&mut self) {
+        for channel in 0..self.bgm_channel_active.len() {
+            if self.bgm_channel_active[channel] {
+                self.bgm_channel_active[channel] = false;
+                self.set_bgm_clock_paused(channel as i32, true);
+                self.audio_requests.push_back(AudioCommand::Stop { channel: channel as i32, fade_ms: 0 });
+            }
+        }
+        for channel in 0..self.sound_channel_active.len() {
+            if self.sound_channel_active[channel] {
+                self.release_native_sound_playback(channel as i32);
+            }
+        }
+        self.stop_native_cd_audio();
+    }
+
     fn stop_music_room_other_channels(&mut self, selected_channel: i32) {
         for channel in self
             .music_room_bgm_channels()
@@ -1375,7 +1391,7 @@ const NATIVE_CD_AUDIO_CHANNEL: i32 = 0x1FE;
 const NATIVE_CD_AUDIO_EXTENSIONS: &[&str] = &["ogg", "wav"];
 
 fn discover_native_cd_audio_tracks(
-    manager: &ethornell_archive::ResourceManager,
+    manager: &ethornell_vm::archive::ResourceManager,
 ) -> std::collections::BTreeMap<u8, AudioAsset> {
     if file_policy::restricted() {
         return std::collections::BTreeMap::new();
@@ -1598,7 +1614,7 @@ mod tests {
 
     fn api_with_resident_channel() -> RuntimeTraceApi {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = RuntimeTraceApi::new(manager);
         let mut header = [0u8; 64];
         header[0..4].copy_from_slice(&64u32.to_le_bytes());
@@ -1896,7 +1912,7 @@ mod tests {
     fn owns_every_recovered_sound_dispatch_entry() {
         let registered = (0..=u8::MAX)
             .map(u16::from)
-            .filter(|id| ethornell_script::native_abi::lookup(0xA0, *id).is_some())
+            .filter(|id| ethornell_vm::script::native_abi::lookup(0xA0, *id).is_some())
             .collect::<Vec<_>>();
         assert_eq!(registered, OWNED_A0_IDS);
     }

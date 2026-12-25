@@ -7,7 +7,7 @@
 
 Edits crates/ethornell-vm/src/native_call.rs (status lists and the
 NativeOpcodeSpec notes/symbol) and the matching line of
-crates/ethornell-script/src/native_contract_reference.rs.
+crates/ethornell-vm/src/script/native_contract_reference.rs.
 """
 import argparse
 import re
@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 CALL = ROOT / "crates/ethornell-vm/src/native_call.rs"
-REF = ROOT / "crates/ethornell-script/src/native_contract_reference.rs"
+REF = ROOT / "crates/ethornell-vm/src/script/native_contract_reference.rs"
 
 
 def rust_str(text):

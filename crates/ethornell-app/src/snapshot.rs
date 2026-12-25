@@ -3,10 +3,10 @@ use crate::{
     graph::{RuntimeGraphDrawItem, RuntimeGraphLayer},
 };
 use ab_glyph::{Font, FontArc, PxScale, point};
-use ethornell_core::{
+use ethornell_vm::core::{
     EthornellError, NativeBlendPath, Result, classify_native_blend, composite_native_rgba,
 };
-use ethornell_image::{DecodedImage, write_rgba_png};
+use ethornell_vm::image::{DecodedImage, write_rgba_png};
 use ethornell_render::{FontFallback, FontProvider, ResolvedGlyph, ZERO_WIDTH_SPACE};
 use std::path::Path;
 
@@ -492,6 +492,7 @@ pub(crate) fn compose_graph_object(
     let selected_text = api
         .text_nodes
         .values()
+        .filter(|node| node.target_surface.is_none_or(|id| api.window_text_visible(id)))
         .filter(|node| {
             surface.is_some_and(|_| node.target_surface == Some(object))
                 || node.owner_object == Some(object)
@@ -2667,7 +2668,7 @@ mod font_session_tests {
 mod native_compositor_tests {
     use super::{composite_affine_mode5, composite_nearest, stable_framebuffer_hash};
     use crate::graph::RuntimeClipRect;
-    use ethornell_image::DecodedImage;
+    use ethornell_vm::image::DecodedImage;
 
     fn pixel(r: u8, g: u8, b: u8, a: u8) -> DecodedImage {
         DecodedImage {
@@ -2699,7 +2700,7 @@ mod native_compositor_tests {
                             let mut pixel: [u8; 4] = source.rgba[offset..offset + 4].try_into().unwrap();
                             if ignore_alpha { pixel[3] = 255; }
                             let target = ((dy * 9 + dx) * 4) as usize;
-                            ethornell_core::composite_native_rgba(
+                            ethornell_vm::core::composite_native_rgba(
                                 (&mut expected.rgba[target..target + 4]).try_into().unwrap(), pixel, 1.0, 128);
                         }
                     }
@@ -2853,7 +2854,7 @@ mod native_compositor_tests {
                             sample[3] = 255;
                         }
                         let mut destination = background_pixel;
-                        ethornell_core::composite_native_rgba(
+                        ethornell_vm::core::composite_native_rgba(
                             &mut destination,
                             sample,
                             opacity,
@@ -2956,7 +2957,7 @@ mod styled_text_snapshot_tests {
     use super::{TextNodeShadow, TextShadow, draw_text_node};
     use crate::text::{RuntimeFormattedTextLayout, RuntimeTextNode};
     use crate::text_anim::{RuntimeTextStyle, RuntimeTextStyleSpan};
-    use ethornell_image::DecodedImage;
+    use ethornell_vm::image::DecodedImage;
 
     #[test]
     fn message_glow_draws_a_light_halo_around_dark_text() {
@@ -3066,7 +3067,7 @@ mod styled_text_snapshot_tests {
 mod glyph_record_tests {
     use super::{TextShadow, rasterize_placed_glyph_records};
     use crate::text_layout::PlacedGlyph;
-    use ethornell_image::DecodedImage;
+    use ethornell_vm::image::DecodedImage;
 
     fn render(shadow: Option<TextShadow>) -> DecodedImage {
         let font = super::load_default_font().expect("test requires system CJK font");

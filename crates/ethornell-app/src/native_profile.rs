@@ -62,6 +62,9 @@ impl NativeVersion {
         } else {
             (text, None)
         };
+        let build = engine.split_once("( build :")
+            .and_then(|(_, s)| s.split_once(')'))
+            .and_then(|(s, _)| version_parts::<2>(s.trim()));
         let engine = engine.strip_prefix("Version : ")
             .or_else(|| engine.strip_prefix("ver ")).unwrap_or(engine)
             .split_whitespace().next().unwrap_or_default();
@@ -70,7 +73,16 @@ impl NativeVersion {
             let agrees = fixed.is_none_or(|fixed| fixed == parsed
                 || (compatibility.is_none() && fixed[..2] == parsed[..2]));
             if !agrees { return Err(unsupported("fixed and string file versions disagree")); }
-            result.engine = fixed.or(Some(parsed));
+            let mut identity = fixed.unwrap_or(parsed);
+            if let Some(build) = build
+                && compatibility.is_none() && parsed[2..] == [0, 0]
+            {
+                if identity[2..] != [0, 0] && identity[2..] != build {
+                    return Err(unsupported("fixed and string build numbers disagree"));
+                }
+                identity[2..].copy_from_slice(&build);
+            }
+            result.engine = Some(identity);
         } else if compatibility.is_some() {
             return Err(unsupported("malformed engine version"));
         }
@@ -85,8 +97,45 @@ impl NativeVersion {
         Ok(result)
     }
 
+    // Only the surveyed x86 builds select these contracts. A compatibility
+    // number alone does not identify the operand layout of any selector.
+    fn legacy_handlers(self) -> InstructionVariants {
+        let Some([1, minor, build, revision]) = self.engine else {
+            return InstructionVariants::default();
+        };
+        let version = (minor, build, revision);
+        let trial = version == (58, 389, 2);
+        let pre_169 = matches!(version, (58, 389, 2) | (63, 396, 2) | (64, 398, 3) | (66, 428, 6));
+        let early_169 = matches!(version, (69, 438, 1) | (69, 444, 2));
+        let retail = version == (69, 451, 3);
+        let hd = version == (69, 472, 2);
+        let raw = pre_169 || early_169 || retail;
+        let close_handle_only = matches!(version, (547, 0, 0) | (553, 3, 0));
+        let font_exists = close_handle_only
+            || matches!(version, (529, 2, 0) | (535, 1, 0) | (573, 2, 0));
+        InstructionVariants {
+            early_window: trial,
+            early_sprite_scale: trial,
+            early_text_layout: trial,
+            status_only_global_load: pre_169 || early_169,
+            error_on_unknown_thread: pre_169,
+            raw_range_read: raw,
+            stop_audio_on_minimize: raw,
+            synchronous_movie: retail,
+            unconditional_window_move: retail,
+            secondary_offset_92: hd,
+            program_path: version == (492, 1, 0),
+            muldiv_store: version == (492, 1, 0),
+            close_handle_only,
+            font_exists,
+            append_string: raw || hd || font_exists
+                || matches!(version, (492, 1, 0) | (494, 0, 0) | (588, 3, 0)),
+            ..Default::default()
+        }
+    }
+
     // BP 6C gained the byte-count result in engine 1.654. Both layouts occur
-    // under Compatibility 1.72 (OpenBGI Opcode_Getchar_653).
+    // under Compatibility 1.72.
     fn getchar_layout(self) -> Option<GetcharLayout> {
         self.engine.map(|version| {
             if version >= [1, 654, 0, 0] {
@@ -216,6 +265,7 @@ fn x86_variants(eq: &[u8], get: &[u8], ee: &[u8], ef: &[u8], caret: &[u8]) -> In
             && ef.get(12..14) == Some(&[0x50, 0xe8])
             && ef.get(18..25) == Some(&[0x83, 0xc4, 4, 0x8b, 0xce, 0x50, 0xe8])
             && ef.get(29..33) == Some(&[0x33, 0xc0, 0x5e, 0xc3]),
+        ..Default::default()
     }
 }
 
@@ -284,11 +334,34 @@ impl<'a> Executable<'a> {
             .collect()
     }
 
+    // Arcana 484AA0 and Amairo 2 484AF0 load the selector into ECX,
+    // check the target, then call it through EAX. Only slot zero is present.
+    fn x86_sort_dispatch(&self, code: &[u8]) -> Option<u32> {
+        if code.get(30..36) != Some(&[0x0f, 0xb6, 0xc8, 0x8b, 0x04, 0x8d])
+            || code.get(40..47) != Some(&[0x85, 0xc0, 0x74, 0x15, 0x56, 0xff, 0xd0])
+        {
+            return None;
+        }
+        let address = u32::from_le_bytes(code[36..40].try_into().ok()?);
+        let sort = self.x86_table_body(address)?;
+        // The worker takes four integers and a guest pointer, then pushes
+        // the status of the record sort (Arcana 4A2580, Amairo 2 4A25E0).
+        let matches = sort.starts_with(&[0x55, 0x8b, 0xec, 0x51, 0x8b, 0x4d, 8, 0x53, 0x56, 0x57])
+            && [10, 18, 25, 32, 39, 53, 65].iter().all(|&i| sort.get(i) == Some(&0xe8))
+            && sort.get(58..65) == Some(&[0x8b, 0x4d, 8, 0x83, 0xc4, 0x0c, 0x50])
+            && sort.get(70..79) == Some(&[0x5f, 0x5e, 0x33, 0xc0, 0x5b, 0x8b, 0xe5, 0x5d, 0xc3]);
+        matches.then_some(address)
+    }
+
     /// Follow the x86 dispatcher's checked table load and indirect call.
     /// Only use a selector when both instructions reference the same table.
     fn selector_body(&self, dispatcher: u64, id: u8) -> Option<&'a [u8]> {
         let code = self.code(dispatcher)?.get(..78)?;
         let address = x86_dispatch_address(code)?.checked_add(u32::from(id) * 4)?;
+        self.x86_table_body(address)
+    }
+
+    fn x86_table_body(&self, address: u32) -> Option<&'a [u8]> {
         let rva = address.checked_sub(u32::try_from(self.base).ok()?)?;
         let section = self.pe.section_headers().iter().find(|s| {
             s.Characteristics & 0x20000000 == 0
@@ -310,13 +383,36 @@ impl<'a> Executable<'a> {
         let handler = |group: usize, id| self.selector_body(table[group], id).unwrap_or_default();
         // 1.494 and 1.573.2 use the same x86 wrappers with relocated calls.
         // Check each body independently, including the return sequence.
-        x86_variants(
+        let mut variants = x86_variants(
             bp(0x69),
             bp(0x6c),
             handler(0x80, 0xee),
             handler(0x80, 0xef),
             handler(0x90, 0x9a),
-        )
+        );
+        // A direct return (46AD70, 4406D0) takes no BP operands.
+        let hook = bp(0x7f);
+        // Itsusora 43AE40 and KiraKira 43FE80 use only local buffers.
+        variants.bp_7f_no_operands = hook.starts_with(&[0x33, 0xc0, 0xc3])
+            || (hook.starts_with(&[0x81, 0xec, 8, 1, 0, 0, 0x8d, 0x44, 0x24, 0, 0x8d, 0x4c, 0x24, 4])
+                && hook.get(33..35) == Some(&[0xff, 0x15])
+                && hook.get(39..48) == Some(&[0x33, 0xc0, 0x81, 0xc4, 8, 1, 0, 0, 0xc3]));
+        if let Some(address) = self.x86_sort_dispatch(hook) {
+            variants.bp_7f_sort = true;
+            // Haruka CN 1.680 table 521878 also contains the binary and
+            // text buffer handlers, independent of fused BP instructions.
+            variants.bp_7f_buffers = (0x80..=0x86).chain(0x88..=0x8b).all(|id| {
+                address.checked_add(id * 4).and_then(|slot| self.x86_table_body(slot)).is_some()
+            });
+        }
+        // The older string-table insertion wrappers return immediately
+        // after cleaning the two host arguments, without pushing an index.
+        let add = handler(0x80, 0xdc);
+        variants.append_string = add.starts_with(&[0x56, 0x8b, 0x74, 0x24, 8, 0x57, 0x56, 0xe8])
+            && add.get(19) == Some(&0xe8)
+            && add.get(24..27) == Some(&[0x57, 0x50, 0xe8])
+            && add.get(31..39) == Some(&[0x83, 0xc4, 8, 0x33, 0xc0, 0x5f, 0x5e, 0xc3]);
+        variants
     }
 
     fn sound_bound(&self, function: u64) -> Option<usize> {
@@ -523,30 +619,49 @@ fn versions_compatible(detected: NativeVersion, companion: NativeVersion) -> boo
     engine_ok && compat_ok
 }
 
-fn inspect_legacy_163(exe: &Executable<'_>) -> Option<Capabilities> {
-    // Build 396.2 has no Ethornell VERSIONINFO. Require both its runtime
-    // banner and the matching pre-81 dispatcher with frame-relative BP04.
-    const BANNER: &[u8] = b"Ethornell - Buriko General Interpreter ver 1.63 ( build : 396.2 )";
-    if exe.width != 4 || !exe.pe.section_headers().iter().any(|s| {
-        s.Characteristics & 0x20000000 == 0
-            && exe.pe.get_section_bytes(s).is_ok_and(|data| {
-                data.windows(BANNER.len()).any(|window| window == BANNER)
-            })
-    }) {
+fn inspect_pre_169(exe: &Executable<'_>) -> Option<Capabilities> {
+    // These builds may lack VERSIONINFO. Match the full runtime banner,
+    // the pre-81 dispatcher and frame-relative BP04 together.
+    if exe.width != 4 {
         return None;
     }
+    let banners: &[(&[u8], [u16; 4])] = &[
+        (b"Ethornell - Buriko General Interpreter ver 1.58 ( build : 389.2 )", [1, 58, 389, 2]),
+        (b"Ethornell - Buriko General Interpreter ver 1.63 ( build : 396.2 )", [1, 63, 396, 2]),
+        (b"Ethornell - Buriko General Interpreter ver 1.64 ( build : 398.3 )", [1, 64, 398, 3]),
+        (b"Ethornell - Buriko General Interpreter ver 1.66 ( build : 428.6 )", [1, 66, 428, 6]),
+    ];
+    let mut matches = banners.iter().filter(|(banner, _)| {
+        exe.pe.section_headers().iter().any(|s| {
+            s.Characteristics & 0x20000000 == 0
+                && exe.pe.get_section_bytes(s).is_ok_and(|data| {
+                    data.windows(banner.len()).any(|window| window == *banner)
+                })
+        })
+    });
+    let engine = matches.next()?.1;
+    if matches.next().is_some() {
+        return None;
+    }
+    let version = NativeVersion { engine: Some(engine), compatibility: None };
     let tables = exe.tables(
         &[0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 12, 0x40, 0x48, 0x49,
           0x80, 0x90, 0x91, 0x92, 0xa0, 0xb0, 0xc0],
-        &[3, 7, 0x3d, 0x41, 0x76, 0x81, 0xff],
+        &[3, 7, 0x3d, 0x41, 0x76, 0x81],
     );
     let [table] = tables.as_slice() else { return None };
-    if !exe.code(table[4])?.get(..40)?.windows(5).any(|s| s == [0x0d, 0, 0, 0, 0x10]) {
+    // 1.66 adds the main FF dispatcher before the 81 family appears.
+    if (engine[1] == 66 && exe.code(table[0xff]).is_none())
+        || (engine[1] != 66 && table[0xff] != 0)
+        || !exe.code(table[4])?.get(..40)?.windows(5).any(|s| s == [0x0d, 0, 0, 0, 0x10])
+    {
         return None;
     }
+    let mut variants = version.legacy_handlers();
+    variants.bp_7f_no_operands = exe.instruction_variants(table).bp_7f_no_operands;
     Some(Capabilities {
-        variants: InstructionVariants::default(),
-        version: NativeVersion { engine: Some([1, 63, 396, 2]), compatibility: None },
+        variants,
+        version,
         regions: exe.regions(),
         sound: None,
         display_modes: exe.display_modes(),
@@ -633,7 +748,7 @@ fn inspect_image(bytes: &[u8]) -> Result<InspectOutcome> {
     }
     if let pelite::Wrap::T32(header) = pe.optional_header() {
         let exe = Executable { pe, base: u64::from(header.ImageBase), width: 4 };
-        if let Some(caps) = inspect_wave_master(&exe).or_else(|| inspect_legacy_163(&exe)) {
+        if let Some(caps) = inspect_wave_master(&exe).or_else(|| inspect_pre_169(&exe)) {
             return Ok(InspectOutcome::Detected(caps));
         }
     }
@@ -746,7 +861,11 @@ fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Insp
         return Err(unsupported("fused dispatch conflicts with BP pointer layout"));
     }
     let variants = match tables.as_slice() {
-        [table] if width == 4 => exe.instruction_variants(table),
+        [table] if width == 4 => {
+            let mut flags = exe.instruction_variants(table);
+            flags.merge(version.legacy_handlers());
+            flags
+        }
         _ => InstructionVariants::default(),
     };
     Ok(InspectOutcome::Detected(Capabilities {
@@ -962,7 +1081,7 @@ fn executable_names(root: &Path, policy: Option<&file_policy::FilePolicy>) -> Ve
     names
 }
 
-fn imported_archive_language(bytes: &[u8]) -> Option<ethornell_archive::ArchiveLanguage> {
+fn imported_archive_language(bytes: &[u8]) -> Option<ethornell_vm::archive::ArchiveLanguage> {
     use pelite::pe32::{Pe, imports::Import};
 
     let pelite::Wrap::T32(exe) = pelite::PeFile::from_bytes(bytes).ok()? else {
@@ -985,7 +1104,7 @@ fn imported_archive_language(bytes: &[u8]) -> Option<ethornell_archive::ArchiveL
             };
             let symbol = std::str::from_utf8(name.as_ref()).ok()?;
             let tag = symbol.strip_prefix("InitUtility_")?.strip_suffix('_')?;
-            ethornell_archive::ArchiveLanguage::from_tag(tag)
+            ethornell_vm::archive::ArchiveLanguage::from_tag(tag)
         });
     let first = languages.next()?;
     languages.all(|language| language == first).then_some(first)
@@ -994,7 +1113,7 @@ fn imported_archive_language(bytes: &[u8]) -> Option<ethornell_archive::ArchiveL
 pub(super) fn select_native_bootstrap(
     manager: &ResourceManager,
 ) -> Result<(ResourceManager, Option<TextEncoding>)> {
-    use ethornell_archive::ArchiveLanguage;
+    use ethornell_vm::archive::ArchiveLanguage;
 
     let fallback = manager.for_native_bootstrap(manager.archive_language())?;
     if manager.archive_language().is_some() || fallback.archive_language().is_none() {
@@ -1110,7 +1229,8 @@ impl Capabilities {
         use ethornell_vm::NativeAbiProfile::*;
 
         // These checks identify complete, audited dispatch generations.
-        if self.version.engine == Some([1, 63, 396, 2]) && self.version.compatibility.is_none()
+        if matches!(self.version.engine, Some([1, 58, 389, 2] | [1, 63, 396, 2] | [1, 64, 398, 3]))
+            && self.version.compatibility.is_none()
             && !self.modern_tags && !self.fused_bp
         {
             return Legacy163.into();
@@ -1150,6 +1270,30 @@ impl Capabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_builds_select_only_their_observed_handler_changes() {
+        let flags = |s| NativeVersion::read(None, Some(s)).unwrap().legacy_handlers();
+        let old = flags("ver 1.69 ( build : 444.2 )");
+        let retail = flags("ver 1.69 ( build : 451.3 )");
+        let hd = flags("ver 1.69 ( build : 472.2 )");
+        assert!(old.status_only_global_load && !retail.status_only_global_load);
+        assert!(retail.raw_range_read && !hd.raw_range_read);
+        assert!(retail.unconditional_window_move && retail.synchronous_movie);
+        assert!(!hd.unconditional_window_move && hd.secondary_offset_92);
+        assert!(flags("1.492.1").program_path && !flags("1.494").program_path);
+        assert!(flags("1.492.1").muldiv_store);
+        for version in ["1.492", "1.494", "1.662.1"] {
+            assert!(!flags(version).muldiv_store);
+        }
+        assert!(flags("1.547").close_handle_only && flags("1.553.3").close_handle_only);
+        assert!(flags("1.573.2").font_exists && !flags("1.573.2").close_handle_only);
+        assert!(!flags("1.588.3").font_exists && flags("1.588.3").append_string);
+        assert!(!flags("1.599").append_string);
+        assert_eq!(flags("1.69"), InstructionVariants::default());
+        assert_eq!(flags("1.69.451.4"), InstructionVariants::default());
+        assert!(NativeVersion::read(Some([1,69,444,2]), Some("ver 1.69 ( build : 451.3 )")).is_err());
+    }
 
     #[test]
     fn selector_evidence_requires_consistent_tables_and_complete_handlers() {
@@ -1449,12 +1593,24 @@ mod tests {
         eprintln!("{caps:?}");
         match caps.version.engine {
             Some([1,685,3,0] | [1,686,4,0] | [1,687,0,0]) => assert!(caps.fused_bp),
-            Some([1, 63, 396, 2]) => {
+            Some([1, 63, 396, 2] | [1, 64, 398, 3]) => {
                 let abi = caps.resolve_abi(NativeAbi::default());
                 assert_eq!(abi.system, ethornell_vm::NativeAbiProfile::Legacy163);
                 assert_eq!(abi.arg_count(0x80, 0xec), Some(0));
                 assert_eq!(abi.arg_count(0x90, 0x87), Some(7));
+                assert_eq!(abi.arg_count(0x90, 0x59), Some(10));
+                assert_eq!(abi.arg_count(0x91, 0x8c), Some(2));
+                assert_eq!(abi.lookup(0x80, 0x80).unwrap().stack_outputs, 1);
             }
+            Some([1, 494, 0, 0] | [1, 573, 2, 0]) => {
+                assert!(caps.variants.append_string);
+                assert!(caps.variants.bp_7f_no_operands);
+                assert_eq!(caps.variants.font_exists, caps.version.engine == Some([1, 573, 2, 0]));
+            }
+            Some([1, 667, 0 | 3, 0]) => {
+                assert!(caps.variants.bp_7f_sort && !caps.variants.bp_7f_buffers && !caps.fused_bp);
+            }
+            Some([1, 66, 428, 6]) => assert!(caps.variants.bp_7f_no_operands),
             Some([1,653,3,0] | [1,69,0,0]) => assert!(!caps.fused_bp),
             Some([1,663,3,0]) => assert!(caps.legacy_dispatch_with_bp76 && !caps.fused_bp),
             _ => (),

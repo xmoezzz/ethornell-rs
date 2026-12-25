@@ -1,7 +1,7 @@
 //! Explicit game code pages shared by desktop and hosted runtimes.
 
 use encoding_rs::{BIG5, Encoding, GBK, SHIFT_JIS, UTF_8};
-use ethornell_core::{EthornellError, Result};
+use ethornell_vm::core::{EthornellError, Result};
 use std::{io, path::Path};
 
 use crate::game_config::{self, CONFIG_FILE, invalid};
@@ -103,10 +103,10 @@ impl GameEncodings {
         self.native_graph_nls = encoding;
     }
 
-    pub(crate) fn open_game(self, root: &Path) -> Result<ethornell_archive::ResourceManager> {
-        ethornell_archive::ResourceManager::open_game_with_encoding(
+    pub(crate) fn open_game(self, root: &Path) -> Result<ethornell_vm::archive::ResourceManager> {
+        ethornell_vm::archive::ResourceManager::open_game_with_encoding(
             root,
-            ethornell_archive::ResourceBudget::default(),
+            ethornell_vm::archive::ResourceBudget::default(),
             self.system(),
         )
     }

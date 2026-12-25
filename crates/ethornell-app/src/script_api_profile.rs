@@ -1,7 +1,7 @@
 use crate::{NativeRuntimeProfile, file_policy, game_config};
-use ethornell_archive::{ResourceEntry, ResourceManager};
-use ethornell_core::Result;
-use ethornell_script::{
+use ethornell_vm::archive::{ResourceEntry, ResourceManager};
+use ethornell_vm::core::Result;
+use ethornell_vm::script::{
     BpOpcode, BpOperand, BpProgram,
     calls::{instruction_call_key, known_call_arg_count},
     native_abi::{InstructionVariants, NativeAbiProfile, lookup_profile},
@@ -15,7 +15,7 @@ use std::{
 };
 
 // Bump when the selection rules or relevant API set contracts change.
-const ANALYSIS_REVISION: &[u8] = b"ethornell-bp-api-set-v6";
+const ANALYSIS_REVISION: &[u8] = b"ethornell-bp-api-set-v7";
 const API_SETS: &[(&str, NativeAbiProfile)] = &[
     ("tayutama", NativeAbiProfile::Tayutama),
     ("wave-master", NativeAbiProfile::WaveMaster),
@@ -49,7 +49,8 @@ impl DispatchEvidence {
         // Only break a tie among structurally valid, registered candidates.
         // A version string alone cannot identify any individual handler.
         if let Self::Unfused { compatibility: Some([1, 69 | 71]), variants } = self
-            && variants == super::known_game::CLASSIC_HANDLERS
+            && variants.byte_string_equality && variants.getchar_three_results
+            && variants.caret_without_status && variants.system_ee_result && variants.system_ef_result
             && candidates.len() > 1
             && candidates.iter().any(|c| c.matches_tables && c.abi == NativeAbiProfile::Tayutama)
         {
@@ -527,7 +528,7 @@ mod tests {
 
     #[test]
     fn compatibility_only_breaks_ties_with_matching_handlers_and_scripts() {
-        let classic = crate::known_game::CLASSIC_HANDLERS;
+        let classic = crate::known_game::classic_handlers();
         for (minor, variants, choose) in [
             (69, classic, true),
             (71, classic, true),
@@ -560,7 +561,7 @@ mod tests {
             incompatible_instruction(&program, NativeAbiProfile::Tayutama, variants, true, &mut registered)
         };
         assert_eq!(check(InstructionVariants::default()), Some(2));
-        assert_eq!(check(crate::known_game::CLASSIC_HANDLERS), None);
+        assert_eq!(check(crate::known_game::classic_handlers()), None);
     }
 
     #[test]

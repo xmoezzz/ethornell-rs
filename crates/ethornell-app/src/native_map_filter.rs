@@ -962,7 +962,7 @@ mod tests {
         let mut vm = Vm::new();
         vm.set_native_abi(api.native_abi);
         let call = |vm: &mut Vm, api: &mut RuntimeTraceApi, id, args: &[i32]| {
-            let program = ethornell_script::parse_bp_program_profile(
+            let program = ethornell_vm::script::parse_bp_program_profile(
                 None, &[0x90, id], NativeAbiProfile::WaveMaster,
             );
             vm.stack.extend(args.iter().copied().map(Value::Int));

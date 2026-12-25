@@ -9,7 +9,7 @@
 //! left of or above the source make the target read before the pixel buffer;
 //! those samples count as transparent here.
 
-use ethornell_image::DecodedImage;
+use ethornell_vm::image::DecodedImage;
 
 const FIXED: f64 = 1.0 / 65536.0;
 /// Angles are 16.16 degrees: pi / (180 << 16).

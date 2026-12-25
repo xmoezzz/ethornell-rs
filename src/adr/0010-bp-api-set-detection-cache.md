@@ -31,7 +31,7 @@ For an audited wrapped build, the executable's version and a matching
 readable dispatch table can establish the layout when the handler code
 is unavailable.
 
-Analysis revision `v6` parses each module separately for WaveMaster,
+The analyzer parses each module separately for WaveMaster,
 legacy and fused BP as needed. Reject candidates that violate instruction
 boundaries, confirmed dispatch constraints or known stack effects. After
 checking every module, use historical table registrations to break ties

@@ -1,5 +1,5 @@
 use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont};
-use ethornell_core::{EthornellError, Result};
+use ethornell_vm::core::{EthornellError, Result};
 use std::{
     borrow::Cow,
     collections::{BTreeSet, HashMap},

@@ -57,7 +57,7 @@ impl NativeBuffers {
 
 impl Vm {
     pub(crate) fn native_buffer(&self, handle: u32) -> Option<Buffer> {
-        if self.native_abi.bp != NativeAbiProfile::ModernFused {
+        if !self.native_abi.has_7f_buffers() {
             return None;
         }
         self.system81_shared
@@ -799,13 +799,63 @@ mod tests {
         );
     }
     #[test]
+    fn x86_buffer_dispatch_is_independent_of_fused_instructions() {
+        let mut abi = NativeAbi::from(NativeAbiProfile::Modern);
+        abi.variants.bp_7f_buffers = true;
+        let mut vm = Vm::new();
+        vm.set_native_abi(abi);
+        let p = crate::script::parse_bp_program_with_abi(
+            None, &[0x7f, 0x80, 0x17], abi, abi.bp.getchar_layout(),
+        );
+        vm.start(&p);
+        vm.stack = vec![Value::Ptr(64), Value::Int(8)];
+        let report = vm.run_loaded(&mut TraceApi, &VmRunOptions::default());
+        assert_eq!(report.stop_reason, VmStopReason::Completed);
+        assert_eq!(vm.stack, [Value::Int(0)]);
+        let handle = vm.read_int(64, 2).unwrap();
+        vm.write_int(handle, 2, 99).unwrap();
+        assert_eq!(vm.read_int(handle, 2).unwrap(), 99);
+        assert_eq!(call(&mut vm, 0x81, vec![Value::Int(handle as i32)]), 0);
+        assert!(vm.native_buffer(handle).is_none());
+        assert_eq!(vm.native_abi.bp, NativeAbiProfile::Modern);
+    }
+
+    #[test]
+    fn sort_only_dispatch_preserves_boundaries_and_leaves_one_status() {
+        let mut abi = NativeAbi::from(NativeAbiProfile::Modern);
+        abi.variants.bp_7f_sort = true;
+        assert_eq!(abi.arg_count(0x7f, 0), Some(5));
+        assert!(abi.lookup(0x7f, 0x83).is_none());
+        let parse = |bytes: &[u8]| crate::script::parse_bp_program_with_abi(
+            None, bytes, abi, abi.bp.getchar_layout(),
+        );
+        let p = parse(&[0x7f, 0, 0x17]);
+        assert_eq!(&*p.instructions[0].raw, &[0x7f, 0]);
+        assert_eq!(p.instructions[1].offset, 2);
+        assert_eq!(crate::script::calls::scan_program_calls(&p).len(), 1);
+        let mut vm = Vm::new();
+        vm.set_native_abi(abi);
+        vm.start(&p);
+        vm.write_int(64, 2, 9).unwrap();
+        vm.write_int(68, 2, 1).unwrap();
+        vm.stack = vec![Value::Int(55), Value::Ptr(64), Value::Int(2), Value::Int(4), Value::Int(0), Value::Int(4)];
+        let options = VmRunOptions { fail_on_stub: true, ..Default::default() };
+        assert_eq!(vm.run_loaded(&mut TraceApi, &options).stop_reason, VmStopReason::Completed);
+        assert_eq!(vm.stack, [Value::Int(55), Value::Int(0)]);
+        assert_eq!(vm.read_int(64, 2).unwrap(), 1);
+        assert_eq!(vm.read_int(68, 2).unwrap(), 9);
+        vm.start(&parse(&[0x7f, 0x83, 0x17]));
+        assert_eq!(vm.run_loaded(&mut TraceApi, &options).stop_reason, VmStopReason::UnknownDispatch);
+    }
+
+    #[test]
     fn native_buffers_profile_grammar_preserves_following_instruction() {
         let bytes = [0x7f, 0x83, 0x17];
         let program =
-            ethornell_script::parse_bp_program_profile(None, &bytes, NativeAbiProfile::ModernFused);
+            crate::script::parse_bp_program_profile(None, &bytes, NativeAbiProfile::ModernFused);
         assert_eq!(&*program.instructions[0].raw, &[0x7f, 0x83]);
         assert_eq!(program.instructions[1].opcode.code(), 0x17);
-        let legacy = ethornell_script::parse_bp_program(None, &bytes);
+        let legacy = crate::script::parse_bp_program(None, &bytes);
         assert_eq!(&*legacy.instructions[0].raw, &[0x7f]);
         let mut vm = Vm::new();
         vm.set_native_abi_profile(NativeAbiProfile::ModernFused);

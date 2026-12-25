@@ -1,4 +1,4 @@
-use ethornell_core::Result;
+use ethornell_vm::core::Result;
 use objc2::{MainThreadMarker, rc::autoreleasepool};
 use objc2_app_kit::{
     NSButton, NSControlStateValueOff, NSControlStateValueOn, NSModalResponseOK, NSOpenPanel, NSView,

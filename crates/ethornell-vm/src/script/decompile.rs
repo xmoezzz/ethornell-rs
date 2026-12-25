@@ -1,6 +1,6 @@
-use crate::bcs::{BcsProgram, BcsValue};
-use crate::calls::instruction_call_key;
-use crate::{BpInstruction, BpOperand, BpProgram};
+use crate::script::bcs::{BcsProgram, BcsValue};
+use crate::script::calls::instruction_call_key;
+use crate::script::{BpInstruction, BpOperand, BpProgram};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default)]
@@ -81,7 +81,7 @@ struct BcsDecompileState<'a> {
 }
 
 impl BcsDecompileState<'_> {
-    fn visit(&mut self, command: &crate::bcs::BcsCommand) {
+    fn visit(&mut self, command: &crate::script::bcs::BcsCommand) {
         if let Some(name) = self.sub_names.get(&command.addr) {
             self.lines
                 .push(format!("\nsub_{:08X}_{name}:", command.addr));
@@ -218,7 +218,7 @@ impl BcsDecompileState<'_> {
         args
     }
 
-    fn emit(&mut self, command: &crate::bcs::BcsCommand, body: String) {
+    fn emit(&mut self, command: &crate::script::bcs::BcsCommand, body: String) {
         if self.show_stack {
             self.lines.push(format!(
                 "{:08X}: {body:<72} // stack=[{}]",
@@ -442,7 +442,10 @@ impl DecompileState {
                 let value = self.pop();
                 self.push(format!("{name}({value})"));
             }
-            "memcpy" | "memclr" | "memset" | "memory_equal" | "memrepeat" | "memfind"
+            "native_buffer" if instruction.known_call == Some("SortRecords") => {
+                self.emit_builtin(offset, "sort_records");
+            }
+            "muldiv_store" | "memcpy" | "memclr" | "memset" | "memory_equal" | "memrepeat" | "memfind"
             | "strfind" | "strreplace" | "strlen" | "streq" | "strcpy" | "strconcat"
             | "tolower" | "sprintf" | "malloc" | "free" | "addmemboundary"
             | "confirm" | "message_box" | "formatted_message" | "show_number" | "dumpmem" | "atan2" | "vec3_length"
@@ -505,13 +508,15 @@ impl DecompileState {
             "memclr" | "streq" | "strcpy" | "strfind" | "confirm" | "formatted_message" | "modal_list" | "atan2" => 2,
             "memcpy" | "memset" | "memory_equal" | "strconcat" | "sprintf" | "quote_string"
             | "addmemboundary" | "dumpmem" | "vec3_length" => 3,
-            "memrepeat" | "memfind" | "strreplace" => 4,
+            "muldiv_store" | "memrepeat" | "memfind" | "strreplace" => 4,
+            "sort_records" => 5,
             _ => 0,
         };
         let mut args = self.pop_args(arity);
         if matches!(
             name,
             "memory_equal"
+                | "sort_records"
                 | "memfind"
                 | "strfind"
                 | "strlen"
@@ -691,11 +696,11 @@ fn condition_for_jc(kind: u32, condition: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parse_bp_program;
+    use crate::script::parse_bp_program;
 
     #[test]
     fn getchar_layout_is_shared_by_decompilation_and_stack_analysis() {
-        use crate::native_abi::{GetcharLayout, NativeAbiProfile};
+        use crate::script::native_abi::{GetcharLayout, NativeAbiProfile};
         let bytes = [0x00, 1, 0x6c, 0x80, 0x35, 0x17];
         let three = "(t0, t1, t2) = getchar(1)";
         let four = "(t0, t1, t2, t3) = getchar(1)";
@@ -705,10 +710,10 @@ mod tests {
             (NativeAbiProfile::ModernFused, GetcharLayout::Legacy, three, 3),
             (NativeAbiProfile::ModernFused, GetcharLayout::WithByteCount, four, 4),
         ] {
-            let program = crate::parse_bp_program_with_layout(None, &bytes, profile, layout);
+            let program = crate::script::parse_bp_program_with_layout(None, &bytes, profile, layout);
             let output = decompile_bp(&program, &DecompileOptions::default());
             assert!(output.contains(expected), "{output}");
-            let calls = crate::calls::infer_program_call_arg_counts(&program);
+            let calls = crate::script::calls::infer_program_call_arg_counts(&program);
             assert_eq!(calls[0].arg_count, count);
         }
     }

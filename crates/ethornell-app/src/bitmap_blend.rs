@@ -29,7 +29,7 @@
 //! its format-2 sources are blended in pixel pairs (`sub_40B1B0`,
 //! `sub_40B330`, `sub_40BD00`), the odd last pixel of a row in integers.
 
-use ethornell_image::DecodedImage;
+use ethornell_vm::image::DecodedImage;
 
 /// Rectangle of `source` placed at `(x, y)` in `destination`, clipped like
 /// `sub_40A530` (`sub_409110` intersection, then `sub_4091B0` crop).

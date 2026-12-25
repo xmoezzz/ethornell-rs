@@ -7,7 +7,7 @@ edition.workspace = true
 workspace = true
 
 [dependencies]
-ethornell-core = { path = "../ethornell-core" }
+ethornell-vm = { path = "../ethornell-vm" }
 serde.workspace = true
 # Enables Symphonia's MPEG-1/2 Layer II decoder for kira, whose own features
 # stop at MP3 (BGI movies carry Layer II soundtracks), and decodes BGM pairs

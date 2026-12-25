@@ -1070,6 +1070,12 @@ impl RuntimeTraceApi {
                     ethornell_vm::Value::Int(1)
                 }
             }
+            0x03 if self.native_abi.variants.unconditional_window_move => {
+                let y = pop_int_value(stack).unwrap_or_default();
+                let x = pop_int_value(stack).unwrap_or_default();
+                self.pending_window_position = Some((x, y));
+                ethornell_vm::Value::None
+            }
             // sub_46F930 validates that the complete window remains inside
             // the selected monitor/work area before SetWindowPos.
             0x03 => {
@@ -1184,7 +1190,7 @@ impl RuntimeTraceApi {
                 let slot=NativeUserState::debug_slot(handle).unwrap();
                 self.native_user.debug_windows[slot].as_mut().unwrap().scroll_flags=flags;
                 self.store_runtime_bitmap(CHILD_BITMAP_BASE+slot as i32,DecodedImage {width:width as u32,height:height as u32,rgba:vec![0;(width*height*4) as usize]},1);
-                let handle=if self.native_abi.user==ethornell_script::native_abi::NativeAbiProfile::ModernFused {(0xf8000000|slot as u32) as i32} else {handle};
+                let handle=if self.native_abi.user==ethornell_vm::script::native_abi::NativeAbiProfile::ModernFused {(0xf8000000|slot as u32) as i32} else {handle};
                 ethornell_vm::Value::Int(handle)
             }
             0x11 => {

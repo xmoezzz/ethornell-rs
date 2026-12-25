@@ -349,6 +349,22 @@ impl Vm {
         group: u8,
         id: u16,
     ) -> VmResult<Option<Value>> {
+        if (group, id) == (0x81, 0x3f) && self.native_abi.variants.program_path {
+            let output = self.pop_ptr()?;
+            let path = format!("{}BGI.exe", self.resource_primary_root(api));
+            self.write_c_string(output, &path)?;
+            return Ok(Some(Value::None));
+        }
+        if group == 0x80 && self.native_abi.variants.early_window && matches!(id, 0x63 | 0x64 | 0x66) {
+            let (target, args) = match id {
+                0x63 => (0x65, vec![]),
+                0x64 => (0x66, vec![Value::Str(self.pop_string_lossy()?)]),
+                0x66 => (0x67, vec![Value::Int(self.pop_int()?)]),
+                _ => return Ok(None),
+            };
+            let mut call = NativeCallFrame::new(NativeOpcode { group, id: target }, args);
+            return Ok(Some(api.call_sys(&mut call)?));
+        }
         if group == 0x80 && (self.native_abi.system == NativeAbiProfile::WaveMaster
             || (self.native_abi.system == NativeAbiProfile::WaveMaster2
                 && matches!(id, 0x62 | 0x64 | 0xf2 | 0xf7..=0xf9 | 0xfc)))

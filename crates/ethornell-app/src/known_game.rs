@@ -2,17 +2,22 @@
 use super::{
     GetcharLayout, InstructionVariants, NativeRuntimeProfile, script_api_profile::runtime_profile,
 };
-use ethornell_archive::ResourceManager;
-use ethornell_script::native_abi::NativeAbiProfile;
-use ethornell_script::native_abi::NativeAbiProfile::*;
+use ethornell_vm::archive::ResourceManager;
+use ethornell_vm::script::native_abi::NativeAbiProfile;
+use ethornell_vm::script::native_abi::NativeAbiProfile::*;
 
-pub(super) const CLASSIC_HANDLERS: InstructionVariants = InstructionVariants {
-    byte_string_equality: true,
-    getchar_three_results: true,
-    system_ee_result: true,
-    system_ef_result: true,
-    caret_without_status: true,
-};
+pub(super) fn classic_handlers() -> InstructionVariants {
+    InstructionVariants {
+        byte_string_equality: true,
+        getchar_three_results: true,
+        system_ee_result: true,
+        system_ef_result: true,
+        caret_without_status: true,
+        append_string: true,
+        bp_7f_no_operands: true,
+        ..Default::default()
+    }
+}
 
 type Fingerprint = (usize, u64);
 
@@ -26,7 +31,7 @@ fn fingerprint(bytes: &[u8]) -> Fingerprint {
 #[derive(Clone, Copy)]
 enum Profile {
     Base(NativeAbiProfile),
-    LegacyStatus,
+    LegacyStatus { font_exists: bool },
     AmachocoByteCount,
     HoukagoFirst,
     Lovepical,
@@ -41,9 +46,10 @@ impl Profile {
                 ..runtime_profile(HaremKingdom)
             },
             Self::Base(abi) => runtime_profile(abi),
-            Self::LegacyStatus => {
+            Self::LegacyStatus { font_exists } => {
                 let mut profile = runtime_profile(Tayutama);
-                profile.abi.variants = CLASSIC_HANDLERS;
+                profile.abi.variants = classic_handlers();
+                profile.abi.variants.font_exists = font_exists;
                 profile
             }
             Self::AmachocoByteCount => NativeRuntimeProfile {
@@ -81,12 +87,12 @@ const GAMES: &[Game] = &[
     },
     Game {
         names: &["magical-charming", "magicha"],
-        profile: Profile::LegacyStatus,
+        profile: Profile::LegacyStatus { font_exists: true },
         scripts: Some(((4272, 0x5a5fd498a1348cbb), (10688, 0xd3d83a23d18e8aca))),
     },
     Game {
         names: &["prism-rhythm", "プリズムリズム"],
-        profile: Profile::LegacyStatus,
+        profile: Profile::LegacyStatus { font_exists: false },
         scripts: Some(((3888, 0x30e5b5b157177430), (10176, 0x2d6763928301f31b))),
     },
     Game {
@@ -213,10 +219,12 @@ mod tests {
         assert_eq!(lamb.se_channels, 32);
         assert_eq!(by_name("platinum-wind").unwrap().abi.bp, WaveMaster);
         let prism = by_name("PrismRhythm").unwrap();
-        assert_eq!(by_name("MAGICAL_charming！").unwrap().abi, prism.abi);
-        assert_eq!(by_name("magicha").unwrap().abi, prism.abi);
+        let mut magical = prism.abi;
+        magical.variants.font_exists = true;
+        assert_eq!(by_name("MAGICAL_charming！").unwrap().abi, magical);
+        assert_eq!(by_name("magicha").unwrap().abi, magical);
         assert_eq!(by_name("Prism Rhythm").unwrap().abi, prism.abi);
-        assert_eq!(by_name("MAGICAL-CHARMING").unwrap().abi, prism.abi);
+        assert_eq!(by_name("MAGICAL-CHARMING").unwrap().abi, magical);
         assert_eq!(by_name("プリズムリズム").unwrap().abi, prism.abi);
         assert_eq!(prism.abi.lookup(0x80, 0xee).unwrap().stack_outputs, 1);
         assert_eq!(

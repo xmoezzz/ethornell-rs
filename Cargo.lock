@@ -1609,12 +1609,8 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "encoding_rs",
- "ethornell-archive",
  "ethornell-audio",
- "ethornell-core",
- "ethornell-image",
  "ethornell-render",
- "ethornell-script",
  "ethornell-vm",
  "game-network",
  "getrandom 0.3.4",
@@ -1644,21 +1640,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "ethornell-archive"
-version = "0.1.0"
-dependencies = [
- "byteorder",
- "encoding_rs",
- "ethornell-core",
- "serde",
-]
-
-[[package]]
 name = "ethornell-audio"
 version = "0.1.0"
 dependencies = [
  "cpal",
- "ethornell-core",
+ "ethornell-vm",
  "kira 0.8.7",
  "serde",
  "symphonia",
@@ -1672,32 +1658,10 @@ dependencies = [
  "anyhow",
  "clap",
  "ethornell-app",
- "ethornell-archive",
  "ethornell-audio",
- "ethornell-core",
- "ethornell-image",
- "ethornell-script",
  "ethornell-vm",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "ethornell-core"
-version = "0.1.0"
-dependencies = [
- "thiserror 1.0.69",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "ethornell-image"
-version = "0.1.0"
-dependencies = [
- "byteorder",
- "ethornell-core",
- "image",
- "serde",
 ]
 
 [[package]]
@@ -1716,8 +1680,7 @@ dependencies = [
  "ab_glyph",
  "bytemuck",
  "core-foundation 0.10.1",
- "ethornell-core",
- "ethornell-image",
+ "ethornell-vm",
  "objc2-core-graphics",
  "objc2-quartz-core",
  "raw-window-handle 0.6.2",
@@ -1729,27 +1692,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "ethornell-script"
+name = "ethornell-vm"
 version = "0.1.0"
 dependencies = [
  "byteorder",
  "encoding_rs",
- "ethornell-core",
+ "image",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "ethornell-vm"
-version = "0.1.0"
-dependencies = [
- "encoding_rs",
- "ethornell-archive",
- "ethornell-core",
- "ethornell-image",
- "ethornell-script",
  "thiserror 1.0.69",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1758,10 +1711,9 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "ethornell-app",
- "ethornell-archive",
  "ethornell-audio",
- "ethornell-core",
  "ethornell-render",
+ "ethornell-vm",
  "getrandom 0.3.4",
  "js-sys",
  "wasm-bindgen",

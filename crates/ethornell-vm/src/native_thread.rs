@@ -1006,7 +1006,7 @@ mod tests {
     fn every_abi_procedure_has_an_explicit_target_class() {
         for group in [0x80, 0x81, 0x90, 0x91, 0x92, 0xA0, 0xB0, 0xC0] {
             for id in 0..=0xFF {
-                if ethornell_script::native_abi::installs_procedure(group, id) {
+                if crate::script::native_abi::installs_procedure(group, id) {
                     let opcode = NativeOpcode { group, id };
                     let evidence = crate::procedure_class_map::target_procedure_class(opcode)
                         .unwrap_or_else(|| panic!("missing class for 0x{group:02X}:0x{id:02X}"));

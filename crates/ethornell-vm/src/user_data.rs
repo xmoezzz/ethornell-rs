@@ -461,7 +461,7 @@ fn config_slot_name(slot: i32) -> String {
 }
 
 fn write_native_system_time(destination: &mut [u8]) {
-    let now = ethornell_core::clock::since_epoch();
+    let now = crate::core::clock::since_epoch();
     let seconds = now.as_secs();
     let days = (seconds / 86_400) as i64;
     let (year, month, day) = civil_from_days_for_save(days);

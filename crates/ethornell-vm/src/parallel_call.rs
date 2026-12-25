@@ -122,7 +122,7 @@ mod tests {
             0x02, 0, 1, 0, 0, 0x80, 0x46, 0x00, 4, 0x22, 0x20, 0x80, 0x46, 0x00, 10, 0x20, 0x09, 2,
             0x17,
         ];
-        let program = ethornell_script::parse_bp_program(Some("parallel._bp".into()), &code);
+        let program = crate::script::parse_bp_program(Some("parallel._bp".into()), &code);
         let mut vm = Vm::new();
         vm.start(&program);
         vm.set_native_abi_profile(NativeAbiProfile::ModernFused);

@@ -3743,7 +3743,20 @@ impl RuntimeTraceApi {
                 ethornell_vm::Value::None
             }
             (0x90, 0x59) => {
-                let args = Self::graph90_source_args(stack, 13);
+                // The 1.58 rescale changes the source and scale in place.
+                // Read the live state so intervening moves and fades survive.
+                let args = if self.native_abi.variants.early_sprite_scale && stack.len() == 4 {
+                    let input = Self::graph90_source_args(stack, 4);
+                    let object = input[0];
+                    let Some(p) = self.graph_object_properties.get(&object) else {
+                        return Some(Err(ethornell_vm::VmError::Runtime("Invalid sprite handle".into())));
+                    };
+                    let (x, y) = self.graph_native_base_position(object).unwrap_or_default();
+                    vec![object, x, y, input[1], 0, 0, 0, input[2], input[3], 0,
+                         p.blend_mode, p.transparency_parameter(), p.native.priority as i32]
+                } else {
+                    Self::graph90_source_args(stack, 13)
+                };
                 // sub_47D0D0: priority, transparency, blend mode, then
                 // sub_43EBB0: unknown sprite (255), bitmap (1), a scaled
                 // extent below two pixels (8).
@@ -4573,7 +4586,7 @@ impl RuntimeTraceApi {
                     ))));
                 };
                 let is_bg = self.manager.read_by_entry_raw(&entry).is_ok_and(|bytes| {
-                    ethornell_image::is_cbg_header(&bytes) || bytes.starts_with(b"BM")
+                    ethornell_vm::image::is_cbg_header(&bytes) || bytes.starts_with(b"BM")
                 });
                 if !is_bg || !self.load_graph_image_resource(target, &archive, &file) {
                     return Some(Err(ethornell_vm::VmError::Runtime(format!(
@@ -4680,7 +4693,7 @@ impl RuntimeTraceApi {
                         let path =
                             runtime_file_path_from_root(&self.manager, &self.native_root, &file)
                                 .unwrap_or_else(|| std::path::PathBuf::from(&file));
-                        if ethornell_image::write_rgba_png(&image, &path).is_ok() {
+                        if ethornell_vm::image::write_rgba_png(&image, &path).is_ok() {
                             0
                         } else {
                             5

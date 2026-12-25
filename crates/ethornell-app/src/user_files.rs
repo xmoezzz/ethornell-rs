@@ -1,4 +1,4 @@
-use ethornell_archive::ResourceManager;
+use ethornell_vm::archive::ResourceManager;
 use std::path::{Path, PathBuf};
 
 use super::find_runtime_resource;
@@ -10,7 +10,7 @@ pub(crate) fn indexed_archive_entry(
     manager: &ResourceManager,
     archive: &str,
     entry: &str,
-) -> Option<ethornell_archive::ResourceEntry> {
+) -> Option<ethornell_vm::archive::ResourceEntry> {
     if named_archive(archive) { return find_runtime_resource(manager, archive, entry); }
     let normalized = archive.replace('\\', "/");
     let relative = normalized.strip_prefix("bgi-resource/").unwrap_or(&normalized);
@@ -640,7 +640,7 @@ mod tests {
                    opcode: [u8; 2],
                    args,
                    expected| {
-            let program = ethornell_script::parse_bp_program(None, &opcode);
+            let program = ethornell_vm::script::parse_bp_program(None, &opcode);
             vm.start(&program);
             vm.stack = args;
             let report = vm.run_loaded(api, &VmRunOptions::default());
@@ -897,7 +897,7 @@ mod tests {
 
     #[test]
     fn wildcard_archive_uses_the_selected_language_family() {
-        use ethornell_archive::ArchiveLanguage;
+        use ethornell_vm::archive::ArchiveLanguage;
 
         let root = temporary_root("localized-wildcard-archive");
         let write_archive = |path: &str, name: &str, payload: &[u8]| {

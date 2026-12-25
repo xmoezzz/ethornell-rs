@@ -1,4 +1,4 @@
-use ethornell_image::DecodedImage;
+use ethornell_vm::image::DecodedImage;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -132,7 +132,7 @@ impl BurikoMovieRegistry {
         let Some(pixels) = destination_pixels else {
             return 6;
         };
-        match ethornell_image::decode_bf_movie_frame(&resource.bytes, frame_index as u32, pixels) {
+        match ethornell_vm::image::decode_bf_movie_frame(&resource.bytes, frame_index as u32, pixels) {
             Ok(()) => 0,
             Err(_) => 6,
         }

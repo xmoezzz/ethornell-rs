@@ -1,5 +1,5 @@
 use crate::{Value, VmError, VmResult};
-use ethornell_script::{candidate_call_name, native_abi};
+use crate::script::{candidate_call_name, native_abi};
 
 /// Canonical identifier for a native BGI dispatch entry.
 ///
@@ -7,7 +7,7 @@ use ethornell_script::{candidate_call_name, native_abi};
 /// for graph calls) and `id` selects an entry in that table. Runtime code must
 /// pass this value as one unit instead of carrying unrelated `group` and `id`
 /// integers through every layer.
-pub use ethornell_script::calls::CallKey as NativeOpcode;
+pub use crate::script::calls::CallKey as NativeOpcode;
 
 /// Canonical constants for opcodes whose semantics have been recovered well
 /// enough to have typed wrappers. New wrappers must add their constant here so
@@ -35439,7 +35439,7 @@ const DOCUMENTED_OPCODES: &[NativeOpcodeSpec] = &[
         parameters: GRAPH90_ENCODE_BITMAP_PARAMETERS,
         returns: "void",
         scheduling: NativeSchedulingEffect::Continue,
-        notes: "sub_4056F0: checks and texts are the target's. Format 0 (sub_46A320, CompressedBG v1) and format 1 (sub_4A1930 -> sub_49C200, CompressedBG v2: float YCbCr, AAN float DCT with the quality tables of sub_49BE00, Huffman DC/AC per strip, LZ alpha, then the target's decode-and-compare checks) are ported (ethornell_image::encode_cbg_v1 / encode_cbg_v2) and byte-exact under Unicorn, including the encodings the checks reject (narrow 32-bit images whose alpha copies itself -> -2). Key = GetTickCount (the app's sound tick).",
+        notes: "sub_4056F0: checks and texts are the target's. Format 0 (sub_46A320, CompressedBG v1) and format 1 (sub_4A1930 -> sub_49C200, CompressedBG v2: float YCbCr, AAN float DCT with the quality tables of sub_49BE00, Huffman DC/AC per strip, LZ alpha, then the target's decode-and-compare checks) are ported (crate::image::encode_cbg_v1 / encode_cbg_v2) and byte-exact under Unicorn, including the encodings the checks reject (narrow 32-bit images whose alpha copies itself -> -2). Key = GetTickCount (the app's sound tick).",
     },
     NativeOpcodeSpec {
         opcode: opcodes::GRAPH90_CREATE_KNOB_OBJECT,

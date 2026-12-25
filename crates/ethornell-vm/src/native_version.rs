@@ -10,7 +10,7 @@ impl Vm {
     fn native_bitmap_source_range(&self,source:u32,size:i32)->VmResult<std::ops::Range<usize>> {
         let prefix=self.resolve_range(source,16)?;
         let compressed=self.memory[prefix.clone()].starts_with(b"DSC FORMAT 1.00")
-            || ethornell_image::is_cbg_header(&self.memory[prefix.clone()]);
+            || crate::image::is_cbg_header(&self.memory[prefix.clone()]);
         if !compressed && size>0 {return self.resolve_range(source,size as usize)}
         let available=if let Some(buffer)=self.native_buffer(source) {Some(buffer.size as usize)}
             else if let Some((base,offset))=self.target_heap.translate(source) {
@@ -61,11 +61,21 @@ impl Vm {
         trace_events: bool,
     ) -> VmResult<Option<Value>> {
         let profile = self.native_abi.for_group(code);
-        let equivalent = if profile == NativeAbiProfile::Legacy163 {
+        let variants = self.native_abi.variants;
+        let equivalent = if variants.secondary_offset_92 && (code, id) == (0x92, 0x37) {
+            Some((0x91, 0x36))
+        } else if variants.early_text_layout && (code, id) == (0x91, 0x98) {
+            Some((0x91, 0x98))
+        } else if variants.early_sprite_scale && code == 0x90 && matches!(id, 0x5a | 0x5b) {
+            Some((0x90, 0x59))
+        } else if profile == NativeAbiProfile::Legacy163 {
             // Build 396.2 stores the window background at +A8 and the
             // message bitmap at +C8. The two 8D handlers target different layers.
             match (code, id) {
+                // The ten-operand ripple handler moved to 5B after 398.3.
+                (0x90, 0x59) => Some((0x90, 0x5b)),
                 (0x90, 0x5a | 0x5b) => Some((0x90, 0x59)),
+                (0x91, 0x8c) => Some((0x92, 0x8c)),
                 (0x90, 0x87) => Some((0x91, 0x88)),
                 (0x90, 0x8a) => Some((0x91, 0x89)),
                 (0x90, 0x8b) => Some((0x90, 0x87)),
@@ -132,6 +142,23 @@ impl Vm {
                 (0x90, 0x19 | 0x1a | 0x1b) => {
                     // 418640 resolves the string before drawing into the bitmap.
                     args[3] = Value::Str(self.value_as_string_lossy(args[3].clone())?);
+                }
+                (0x91, 0x98) if variants.early_text_layout => {
+                    args[0] = Value::Int((args[0].as_i32() as u32 / 10) as i32);
+                    args.insert(4, Value::Int(0));
+                }
+                (0x90, 0x5a | 0x5b) if variants.early_sprite_scale => {
+                    // 1.58 supplies scale factors followed by a clamp flag.
+                    let start = if id == 0x5a { 4 } else { 2 };
+                    if args.remove(start + 2).as_i32() != 0 {
+                        for scale in &mut args[start..start + 2] {
+                            *scale = Value::Int(scale.as_i32().min(1 << 16));
+                        }
+                    }
+                    if id == 0x5a {
+                        args.splice(4..4, [Value::Int(0), Value::Int(0), Value::Int(0)]);
+                        args.insert(9, Value::Int(0));
+                    }
                 }
                 // 410E00 takes independent X/Y stretch ratios. 4110F0 takes
                 // one stretch ratio followed by rotation. Both take a pivot.
@@ -368,7 +395,7 @@ mod tests {
     #[test]
     fn version_native_procedure_waits_for_host_and_pushes_one_deferred_result() {
         let mut vm = Vm::new();
-        vm.start(&ethornell_script::parse_bp_program(None, &[0x17]));
+        vm.start(&crate::script::parse_bp_program(None, &[0x17]));
         vm.install_cprocedure(
             InstalledCProcedure::graph(
                 vm.thread.thread_id(),
@@ -438,7 +465,7 @@ mod tests {
     fn version_native_bitmap_registration_decodes_guest_bytes_and_defers_status() {
         let mut vm = Vm::new();
         vm.set_native_abi_profile(NativeAbiProfile::ModernFused);
-        vm.start(&ethornell_script::parse_bp_program(None, &[0x91, 4, 0x17]));
+        vm.start(&crate::script::parse_bp_program(None, &[0x91, 4, 0x17]));
         let raw = [
             1, 0, 1, 0, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x22, 0x33,
         ];

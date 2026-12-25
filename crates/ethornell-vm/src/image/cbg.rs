@@ -1,5 +1,5 @@
-use crate::{DecodedImage, parse_cbg_metadata};
-use ethornell_core::{EthornellError, Result};
+use crate::image::{DecodedImage, parse_cbg_metadata};
+use crate::core::{EthornellError, Result};
 
 pub(crate) mod bf_movie;
 mod mt;

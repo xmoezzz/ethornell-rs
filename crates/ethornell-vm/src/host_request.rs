@@ -27,7 +27,7 @@ pub enum HostRequest {
 mod tests {
     use super::*;
     use crate::{GraphApi, NativeCallFrame, SoundApi, VmRunOptions, VmStopReason};
-    use ethornell_script::{BpInstruction, BpOpcode, BpProgram};
+    use crate::script::{BpInstruction, BpOpcode, BpProgram};
 
     #[derive(Default)]
     struct Host {
@@ -81,7 +81,7 @@ mod tests {
         for (profile, bytes) in [(Tayutama, &[0x76][..]), (Anipani, &[0x7f]), (WaveMaster, &[0x80, 0xff])] {
             let mut vm = Vm::new();
             vm.set_native_abi_profile(profile);
-            vm.start(&ethornell_script::parse_bp_program_profile(None, bytes, profile));
+            vm.start(&crate::script::parse_bp_program_profile(None, bytes, profile));
             vm.stack.push(Value::Int(123));
             if profile == WaveMaster {
                 vm.stack.push(Value::Str("Hello BP".into()));
@@ -177,8 +177,8 @@ mod tests {
         }}
         let mut old=Vm::new();
         assert_eq!(old.native_abi_profile(),crate::NativeAbiProfile::Tayutama);
-        assert!(ethornell_script::native_abi::lookup(0x81,0x21).is_none());
-        assert!(ethornell_script::native_abi::lookup(0x81,0xDA).is_none());
+        assert!(crate::script::native_abi::lookup(0x81,0x21).is_none());
+        assert!(crate::script::native_abi::lookup(0x81,0xDA).is_none());
         old.stack=vec![Value::Ptr(0x3100),Value::Str("old".into())];
         assert_eq!(old.try_builtin_sys_with_api(&mut DeclineHost(false),0x81,0x21).unwrap(),Some(Value::None));
         assert!(old.stack.is_empty());
@@ -189,10 +189,10 @@ mod tests {
         // DA leaves zero; jc(eq-zero) must execute the fallback21 and must
         // not fall through ret. Both actual source and destination are Ptrs.
         let raw=[0x81,0xDA,0x00,8,0x15,1,0x17,0,0x02,0,0x31,0,0,0x02,0,0x30,0,0,0x81,0x21,0x17];
-        let mut p=ethornell_script::parse_bp_program(Some("original-profile-fallback".into()),&raw);
+        let mut p=crate::script::parse_bp_program(Some("original-profile-fallback".into()),&raw);
         // Parser's conservative headerless code-end probe stops at the first
         // ret; explicitly model both valid branch targets for this unit BP.
-        let suffix=ethornell_script::parse_bp_program(None,&raw[8..]);
+        let suffix=crate::script::parse_bp_program(None,&raw[8..]);
         std::sync::Arc::make_mut(&mut p.instructions).extend(suffix.instructions.iter().cloned().map(|mut i|{i.offset+=8;i}));
         p.labels=std::sync::Arc::new(p.instructions.iter().enumerate().map(|(n,i)|(i.offset as u32,n)).collect());
         let mut root=Vm::new();root.set_native_abi_profile(crate::NativeAbiProfile::Amachoco);

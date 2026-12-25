@@ -1,8 +1,8 @@
 #[cfg(test)]
 use ab_glyph::Font;
 use ab_glyph::FontArc;
-use ethornell_core::{EthornellError, NativeBlendPath, Result, classify_native_blend};
-use ethornell_image::DecodedImage;
+use ethornell_vm::core::{EthornellError, NativeBlendPath, Result, classify_native_blend};
+use ethornell_vm::image::DecodedImage;
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "desktop-window")]
 use winit::window::Window;

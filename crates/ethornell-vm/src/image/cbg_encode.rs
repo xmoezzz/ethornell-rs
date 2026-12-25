@@ -209,7 +209,7 @@ mod tests {
             let count = usize::from(width) * usize::from(height) * usize::from(bits / 8);
             let pixels = (0..count).map(|i| if i % 5 < 2 { 0 } else { random() }).collect::<Vec<_>>();
             let encoded = encode_cbg_v1(&header, &pixels, 0x1234_5678);
-            let decoded = crate::decode_cbg_native_buffer(&encoded).unwrap();
+            let decoded = crate::image::decode_cbg_native_buffer(&encoded).unwrap();
             let expected: Vec<u8> = if bits == 24 {
                 pixels.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 0]).collect()
             } else {

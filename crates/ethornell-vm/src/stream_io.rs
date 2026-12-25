@@ -54,7 +54,8 @@ impl Vm {
 
     pub(crate) fn sys81_close_stream(&mut self) -> VmResult<Value> {
         let handle = self.pop_int()? as u32;
-        let output = self.pop_ptr()?;
+        let handle_only = self.native_abi.variants.close_handle_only;
+        let output = if handle_only { 0 } else { self.pop_ptr()? };
         let removed = self
             .system81_shared
             .lock()
@@ -63,7 +64,7 @@ impl Vm {
             .remove(&handle)
             .is_some();
         if !removed {
-            return Ok(Value::Int(4));
+            return Ok(Value::Int(if handle_only { -1 } else { 4 }));
         }
         if output != 0 {
             self.write_int(output, 2, 1)?;
@@ -76,6 +77,9 @@ impl Vm {
         let buffer = self.pop_ptr()?;
         let handle = self.pop_int()? as u32;
         let output = self.pop_ptr()?;
+        if self.native_abi.variants.close_handle_only && length == 0 {
+            return Ok(Value::Int(6));
+        }
         if buffer == 0 {
             return self.seek_stream(handle, output, length);
         }
@@ -118,7 +122,8 @@ impl Vm {
                 .insert(handle, stream);
         }
         if output != 0 {
-            self.write_int(output, 2, if count == 0 { u32::MAX } else { count as u32 })?;
+            let failure = if self.native_abi.variants.close_handle_only { -2 } else { -1 };
+            self.write_int(output, 2, if count == 0 { failure as u32 } else { count as u32 })?;
         }
         Ok(Value::Int(0))
     }
@@ -211,6 +216,19 @@ mod tests {
         assert_eq!(status, 0);
         vm.read_int(0x1200, 2).unwrap() as i32
     }
+    #[test]
+    fn legacy_stream_close_consumes_only_the_handle() {
+        let (mut vm, mut api) = (Vm::new(), Files::default());
+        vm.native_abi.variants.close_handle_only = true;
+        let handle = open(&mut vm, &mut api, 1);
+        assert_eq!(call(&mut vm, &mut api, 0x2a, ints(&[0x1204, handle, 0x1300, 0])), 6);
+        for expected in [0, -1] {
+            vm.stack = ints(&[77, handle]);
+            assert_eq!(vm.sys81_close_stream().unwrap(), Value::Int(expected));
+            assert_eq!(vm.stack, ints(&[77]));
+        }
+    }
+
     #[test]
     fn stream_create_append_reopen_read_and_completion_statuses() {
         let (mut vm, mut api) = (Vm::new(), Files::default());

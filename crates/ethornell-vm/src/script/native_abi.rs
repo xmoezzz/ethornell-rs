@@ -49,6 +49,38 @@ pub struct InstructionVariants {
     pub caret_without_status: bool,
     pub system_ee_result: bool,
     pub system_ef_result: bool,
+    pub bp_7f_no_operands: bool,
+    pub bp_7f_sort: bool,
+    pub bp_7f_buffers: bool,
+    pub early_window: bool,
+    pub early_sprite_scale: bool,
+    pub early_text_layout: bool,
+    pub status_only_global_load: bool,
+    pub append_string: bool,
+    pub close_handle_only: bool,
+    pub font_exists: bool,
+    pub synchronous_movie: bool,
+    pub unconditional_window_move: bool,
+    pub secondary_offset_92: bool,
+    pub program_path: bool,
+    pub muldiv_store: bool,
+    pub raw_range_read: bool,
+    pub error_on_unknown_thread: bool,
+    pub stop_audio_on_minimize: bool,
+}
+
+// Shared by 1.680 x86 and the later fused interpreters. Selectors
+// 8A/8B consume additional format arguments in the handler.
+fn buffer_contract(id: u16) -> Option<NativeCallAbi> {
+    let argc = match id {
+        0 => 5,
+        0x80 | 0x82 | 0x88 | 0x8b => 2,
+        0x81 | 0x83 | 0x89 => 1,
+        0x84..=0x86 => 4,
+        0x8a => 3,
+        _ => return None,
+    };
+    Some(NativeCallAbi::direct(argc, 1))
 }
 
 impl InstructionVariants {
@@ -58,10 +90,41 @@ impl InstructionVariants {
         self.caret_without_status |= other.caret_without_status;
         self.system_ee_result |= other.system_ee_result;
         self.system_ef_result |= other.system_ef_result;
+        self.bp_7f_no_operands |= other.bp_7f_no_operands;
+        self.bp_7f_sort |= other.bp_7f_sort;
+        self.bp_7f_buffers |= other.bp_7f_buffers;
+        self.early_window |= other.early_window;
+        self.early_sprite_scale |= other.early_sprite_scale;
+        self.early_text_layout |= other.early_text_layout;
+        self.status_only_global_load |= other.status_only_global_load;
+        self.append_string |= other.append_string;
+        self.close_handle_only |= other.close_handle_only;
+        self.font_exists |= other.font_exists;
+        self.synchronous_movie |= other.synchronous_movie;
+        self.unconditional_window_move |= other.unconditional_window_move;
+        self.secondary_offset_92 |= other.secondary_offset_92;
+        self.program_path |= other.program_path;
+        self.muldiv_store |= other.muldiv_store;
+        self.raw_range_read |= other.raw_range_read;
+        self.error_on_unknown_thread |= other.error_on_unknown_thread;
+        self.stop_audio_on_minimize |= other.stop_audio_on_minimize;
     }
 
     pub fn contract(self, group: u8, id: u16) -> Option<NativeCallAbi> {
         match (group, id) {
+            (0x7f, _) if self.bp_7f_buffers => buffer_contract(id),
+            (0x7f, 0) if self.bp_7f_sort => Some(NativeCallAbi::direct(5, 1)),
+            (0x80, 0x63) if self.early_window => Some(NativeCallAbi::direct(0, 0)),
+            (0x80, 0x80) if self.status_only_global_load => Some(NativeCallAbi::direct(0, 1)),
+            (0x80, 0xdc) if self.append_string => Some(NativeCallAbi::direct(2, 0)),
+            (0x81, 0x29) if self.close_handle_only => Some(NativeCallAbi::direct(1, 1)),
+            (0x81, 0x3f) if self.program_path => Some(NativeCallAbi::direct(1, 0)),
+            (0x90, 0x5a) if self.early_sprite_scale => Some(NativeCallAbi::direct(10, 0)),
+            (0x90, 0x5b) if self.early_sprite_scale => Some(NativeCallAbi::direct(5, 0)),
+            (0x90, 0xf4) if self.synchronous_movie => Some(NativeCallAbi::direct(4, 1)),
+            (0x91, 0x98) if self.early_text_layout => Some(NativeCallAbi::direct(5, 0)),
+            (0x92, 0x37) if self.secondary_offset_92 => Some(NativeCallAbi::direct(4, 0)),
+            (0xb0, 0x03) if self.unconditional_window_move => Some(NativeCallAbi::direct(2, 0)),
             (0x80, 0xee) if self.system_ee_result => Some(NativeCallAbi::direct(0, 1)),
             (0x80, 0xef) if self.system_ef_result => Some(NativeCallAbi::direct(1, 1)),
             (0x90, 0x9a) if self.caret_without_status => Some(NativeCallAbi::direct(3, 0)),
@@ -105,6 +168,14 @@ impl From<NativeAbiProfile> for NativeAbi {
 }
 
 impl NativeAbi {
+    pub fn has_7f_selector(self) -> bool {
+        self.has_7f_buffers() || self.variants.bp_7f_sort
+    }
+
+    pub fn has_7f_buffers(self) -> bool {
+        self.bp == NativeAbiProfile::ModernFused || self.variants.bp_7f_buffers
+    }
+
     pub const fn for_group(self, group: u8) -> NativeAbiProfile {
         match group {
             0x80 | 0x81 => self.system,
@@ -119,6 +190,29 @@ impl NativeAbi {
         }
     }
 
+    pub fn call_name_override(self, group: u8, id: u16) -> Option<&'static str> {
+        let v = self.variants;
+        Some(match (group, id) {
+            (0x7f, 0) if self.has_7f_selector() => "SortRecords",
+            (0x80, 0x31) if v.raw_range_read => "ReadRawFileRange",
+            (0x80, 0x63) if v.early_window => "MinimizeWindow",
+            (0x80, 0x64) if v.early_window => "SetWindowTitle",
+            (0x80, 0x66) if v.early_window => "SetCursorIndex",
+            (0x80, 0x80) if v.status_only_global_load => "LoadGlobalUserData",
+            (0x80, 0xdc) if v.append_string => "AppendStringToTable",
+            (0x81, 0x29) if v.close_handle_only => "CloseStreamHandle",
+            (0x81, 0x3f) if v.program_path => "GetProgramPath",
+            (0x90, 0x5a) if v.early_sprite_scale => "GraphSetSpriteScale",
+            (0x90, 0x5b) if v.early_sprite_scale => "GraphRescaleSprite",
+            (0x90, 0xf4) if v.synchronous_movie => "GraphLoadMovieSync",
+            (0x91, 0x98) if v.early_text_layout => "GraphSetEarlyTextLayout",
+            (0x92, 0x37) if v.secondary_offset_92 => "GraphSetSecondaryFixedOffset",
+            (0xb0, 0x03) if v.unconditional_window_move => "MoveWindow",
+            (0xb0, 0xc4) if v.font_exists => "FontExists",
+            _ => return self.for_group(group).call_name_override(group, id),
+        })
+    }
+
     pub fn lookup(self, group: u8, id: u16) -> Option<NativeCallAbi> {
         self.variants.contract(group, id)
             .or_else(|| lookup_profile(self.for_group(group), group, id))
@@ -127,7 +221,7 @@ impl NativeAbi {
     pub fn arg_count(self, group: u8, id: u16) -> Option<usize> {
         self.lookup(group, id)
             .map(|call| call.argc)
-            .or_else(|| crate::calls::known_call_arg_count(group, id))
+            .or_else(|| crate::script::calls::known_call_arg_count(group, id))
     }
 }
 
@@ -200,7 +294,12 @@ impl NativeAbiProfile {
             return None;
         }
         Some(match (group, id) {
+            (0x80, 0x80) => "LoadGlobalUserData",
+            (0x80, 0x31) => "ReadRawFileRange",
+            (0x80, 0xdc) => "AppendStringToTable",
             (0x80, 0xec) => "VerifyNativeRegistration",
+            (0x90, 0x59) => "GraphConfigureSpriteRipple",
+            (0x91, 0x8c) => "GraphSetWindowTextVisible",
             (0x90, 0x5a) => "GraphConfigureScaledSprite",
             (0x90, 0x5b) => "GraphConfigureRotatedSprite",
             (0x90, 0x87) => "GraphSetWindowFont",
@@ -274,7 +373,12 @@ pub fn extension_contract(profile: NativeAbiProfile, group: u8, id: u16) -> Opti
     use NativeAbiProfile::{Anipani, ModernFused, WaveMaster};
     if profile == NativeAbiProfile::Legacy163 {
         let early = match (group, id) {
+            // Builds 396.2 and 398.3 return only the global load status.
+            (0x80, 0x80) => Some((0, 1)),
             (0x80, 0xec) => Some((0, 1)),
+            (0x80, 0xdc) => Some((2, 0)),
+            (0x90, 0x59) => Some((10, 0)),
+            (0x91, 0x8c) => Some((2, 0)),
             (0x90, 0x5a | 0x5b) => Some((13, 0)),
             (0x90, 0x87) => Some((7, 0)),
             (0x90, 0x8a..=0x8c) => Some((2, 0)),
@@ -357,19 +461,7 @@ pub fn extension_contract(profile: NativeAbiProfile, group: u8, id: u16) -> Opti
         }
     }
     let (argc, outputs) = match (group, id) {
-        // Only the fused BP grammar consumes a selector after byte 7F.
-        // 8A/8B consume additional format arguments in the handler.
-        (0x7f, _) if profile == ModernFused => {
-            let argc = match id {
-                0 => 5,
-                0x80 | 0x82 | 0x88 | 0x8b => 2,
-                0x81 | 0x83 | 0x89 => 1,
-                0x84..=0x86 => 4,
-                0x8a => 3,
-                _ => return None,
-            };
-            (argc, 1)
-        }
+        (0x7f, _) if profile == ModernFused => return buffer_contract(id),
         (0x80, 0x03 | 0x9f) => (2, 1),
         // ED/EE also name the legacy extension-state query and reset.
         (0x80, 0xec..=0xee) if matches!(profile, Anipani | ModernFused) => {
@@ -822,7 +914,7 @@ mod tests {
 
     #[test]
     fn profile_free_stack_analysis_uses_shared_call_contracts() {
-        use crate::calls::{known_call_arg_count, known_call_returns_value, known_call_stack_output_count};
+        use crate::script::calls::{known_call_arg_count, known_call_returns_value, known_call_stack_output_count};
         for (group, id, args, outputs) in [
             (0x91, 0xf8, 3, 0),
             (0x91, 0xfa, 0, 1),

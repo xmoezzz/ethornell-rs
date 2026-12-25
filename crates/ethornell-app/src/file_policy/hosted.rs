@@ -7,7 +7,7 @@
 //! name tries the user root and then the resource root, and components match
 //! ignoring ASCII case.
 use super::{FilePolicy, PolicyMetadata, WriterLock, relative, user_data_alias};
-use ethornell_archive::ArchiveSource;
+use ethornell_vm::archive::ArchiveSource;
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::Path;
@@ -339,7 +339,7 @@ impl FilePolicy {
     pub fn open_manager_with_encoding(
         &self,
         encoding: &'static encoding_rs::Encoding,
-    ) -> ethornell_core::Result<ethornell_archive::ResourceManager> {
+    ) -> ethornell_vm::core::Result<ethornell_vm::archive::ResourceManager> {
         use std::io::{Seek, SeekFrom};
         let mut files = Vec::new();
         for (actual, len) in self.hosted.resource_tree.files.values() {
@@ -349,8 +349,8 @@ impl FilePolicy {
             let mut source = self.hosted.resources.open(actual)?;
             let mut header = [0u8; 12];
             source.read_exact(&mut header)?;
-            if ethornell_archive::detect_archive_format_from_bytes(&header)
-                == ethornell_archive::ArchiveFormat::Unknown
+            if ethornell_vm::archive::detect_archive_format_from_bytes(&header)
+                == ethornell_vm::archive::ArchiveFormat::Unknown
             {
                 continue;
             }
@@ -358,10 +358,10 @@ impl FilePolicy {
             files.push((self.resource.join(actual), source));
         }
         files.sort_by(|a, b| a.0.cmp(&b.0));
-        ethornell_archive::ResourceManager::from_authorized_sources_with_encoding(
+        ethornell_vm::archive::ResourceManager::from_authorized_sources_with_encoding(
             self.resource.clone(),
             files,
-            ethornell_archive::ResourceBudget::android(),
+            ethornell_vm::archive::ResourceBudget::android(),
             encoding,
         )
     }

@@ -1,4 +1,4 @@
-use ethornell_image::DecodedImage;
+use ethornell_vm::image::DecodedImage;
 use ruffle_core::limits::ExecutionLimit;
 use ruffle_core::tag_utils::SwfMovie;
 use ruffle_core::{FloatDuration, Player, PlayerBuilder};

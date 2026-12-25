@@ -16,12 +16,8 @@ console = ["host-driven", "ethornell-render/native-gpu"]
 
 [dependencies]
 game-network = { path = "../game-network", optional = true, default-features = false }
-ethornell-core = { path = "../ethornell-core" }
-ethornell-archive = { path = "../ethornell-archive" }
-ethornell-image = { path = "../ethornell-image" }
 ethornell-render = { path = "../ethornell-render", default-features = false }
 ethornell-audio = { path = "../ethornell-audio" }
-ethornell-script = { path = "../ethornell-script" }
 ethornell-vm = { path = "../ethornell-vm" }
 na_mpeg2_decoder = { path = "../na_mpeg2_decoder", default-features = false, features = ["video-only"] }
 rusty_vp9 = { version = "0.2.0" }

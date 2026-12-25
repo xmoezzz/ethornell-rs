@@ -207,7 +207,7 @@ impl Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ethornell_script::parse_bp_program;
+    use crate::script::parse_bp_program;
 
     #[test]
     fn fused_bp_indexed_loads_preserve_module_names_and_program_handles() {

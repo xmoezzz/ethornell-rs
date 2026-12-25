@@ -2,7 +2,7 @@
 //! omits video configuration records, so inspect only the bounded sample-entry
 //! metadata here. Sample tables, edit lists and packets remain demuxer-owned.
 use super::{Color, MAX_FRAME_PIXELS, MAX_PENDING_FRAMES, Planar, planar_to_image};
-use ethornell_image::DecodedImage;
+use ethornell_vm::image::DecodedImage;
 use rff_core::CodecId;
 
 pub(super) enum Picture {

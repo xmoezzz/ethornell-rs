@@ -176,7 +176,7 @@ impl Vm {
 mod tests {
     use super::*;
     use crate::{TraceApi, VmRunOptions};
-    use ethornell_script::parse_bp_program;
+    use crate::script::parse_bp_program;
 
     fn exec(vm: &mut Vm, bytes: &[u8]) -> VmResult<Option<u32>> {
         let program = parse_bp_program(None, bytes);

@@ -1,4 +1,4 @@
-use ethornell_archive::{ResourceEntry, ResourceManager};
+use ethornell_vm::archive::{ResourceEntry, ResourceManager};
 
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedResource {

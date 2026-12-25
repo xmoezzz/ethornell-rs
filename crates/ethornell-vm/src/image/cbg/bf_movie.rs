@@ -7,8 +7,8 @@
 use super::{
     BLOCK_FILL_ORDER, BlockDecoder, CbgV2Decoder, DCT_TABLE, HuffmanTree, MsbBitStream, Reader,
 };
-use crate::DecodedImage;
-use ethornell_core::{EthornellError, Result};
+use crate::image::DecodedImage;
+use crate::core::{EthornellError, Result};
 
 const MAGIC: &[u8; 16] = b"BF_Movie_______\0";
 /// sub_49B470/sub_49B550 read the luma and chroma quantization tables after

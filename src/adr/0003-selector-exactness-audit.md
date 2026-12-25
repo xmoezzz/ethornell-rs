@@ -334,7 +334,7 @@ Unicorn), then ADR 0004, then the VM.
 Kernel pass (2026-10-22): 90:0C, 90:CD, 91:18, 91:19, 91:1A..1E verified;
 90:CE format 0 done. Every kernel is a literal port in
 `crates/ethornell-app/src/bitmap_kernels.rs` (CBG v1 in
-`crates/ethornell-image/src/cbg_encode.rs`), checked byte for byte by the
+`crates/ethornell-vm/src/image/cbg_encode.rs`), checked byte for byte by the
 ignored test `bitmap_kernels::tests::kernels_match_the_target_vectors`
 against vectors from `src/tools/emu_kernels.py` (the 1.622 code under
 Unicorn; ~600 vectors, kinds 1..9 documented in the script). Notes:
@@ -360,7 +360,7 @@ Unicorn; ~600 vectors, kinds 1..9 documented in the script). Notes:
 * 90:0C: windows (0xB000000x) draw their own buffer only after 90:0C(1, t)
   (dword_565B54 starts at 0); senmomo calls 90:0C(1, 0) at boot.
 
-90:CE format 1 done the same day: `crates/ethornell-image/src/cbg2_encode.rs`
+90:CE format 1 done the same day: `crates/ethornell-vm/src/image/cbg2_encode.rs`
 ports sub_49C200 and its workers literally (x87 at 53-bit precision: every
 stack variable an f32, temporaries f64), kind 10 vectors. The emulation runs
 sub_49BBB0 / sub_49BE00 / sub_4A1E70 / sub_49C200 itself (sub_4A1930's SEH

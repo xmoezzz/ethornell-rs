@@ -1,6 +1,6 @@
 use super::{CbgV2Decoder, HuffmanTree, Reader, pixels_to_rgba};
-use crate::DecodedImage;
-use ethornell_core::{EthornellError, Result};
+use crate::image::DecodedImage;
+use crate::core::{EthornellError, Result};
 
 pub(super) fn decode_cbg_mt(data: &[u8]) -> Result<DecodedImage> {
     let (width, height, bpp, sampled) = decode_cbg_mt_pixels(data)?;
@@ -398,27 +398,27 @@ mod tests {
         }
         let mt32 = encode_cbg_mt(3, 5, 2, 32, &bgra);
         assert_eq!(
-            crate::detect_image_format(&mt32),
-            crate::ImageFormat::CompressedBgMt
+            crate::image::detect_image_format(&mt32),
+            crate::image::ImageFormat::CompressedBgMt
         );
-        let info = crate::probe_image(&mt32).unwrap();
+        let info = crate::image::probe_image(&mt32).unwrap();
         assert_eq!(info.width, Some(3));
         assert_eq!(info.height, Some(5));
         assert_eq!(info.bpp, Some(32));
         assert_eq!(info.cbg.as_ref().unwrap().native_bitmap_format(), Some(2));
-        let decoded32 = crate::decode_image(&mt32).unwrap();
+        let decoded32 = crate::image::decode_image(&mt32).unwrap();
         assert_eq!((decoded32.width, decoded32.height), (3, 5));
         assert_eq!(decoded32.rgba, expected_rgba);
 
         let bgr: Vec<u8> = (0..4 * 3 * 3).map(|i| ((i * 37) % 256) as u8).collect();
         let mt24 = encode_cbg_mt(4, 3, 2, 24, &bgr);
-        let meta24 = crate::parse_cbg_metadata(&mt24).unwrap();
+        let meta24 = crate::image::parse_cbg_metadata(&mt24).unwrap();
         assert_eq!(meta24.native_bitmap_format(), Some(1));
-        let decoded24 = crate::decode_image(&mt24).unwrap();
+        let decoded24 = crate::image::decode_image(&mt24).unwrap();
         for (src, dst) in bgr.chunks_exact(3).zip(decoded24.rgba.chunks_exact(4)) {
             assert_eq!(dst, &[src[2], src[1], src[0], 0xff]);
         }
-        let native24 = crate::decode_cbg_native_buffer(&mt24).unwrap();
+        let native24 = crate::image::decode_cbg_native_buffer(&mt24).unwrap();
         assert_eq!(native24.len(), 16 + 4 * 3 * 4);
         assert_eq!(u16::from_le_bytes([native24[4], native24[5]]), 32);
         assert_eq!(u16::from_le_bytes([native24[8], native24[9]]), 7);
@@ -426,20 +426,20 @@ mod tests {
         let gray = vec![0, 0, 12, 12, 0, 0, 0, 255, 128, 128, 0, 64];
         let mt8 = encode_cbg_mt(4, 3, 2, 8, &gray);
         assert_eq!(
-            crate::parse_cbg_metadata(&mt8)
+            crate::image::parse_cbg_metadata(&mt8)
                 .unwrap()
                 .native_bitmap_format(),
             Some(3)
         );
-        let decoded8 = crate::decode_image(&mt8).unwrap();
+        let decoded8 = crate::image::decode_image(&mt8).unwrap();
         for (&g, dst) in gray.iter().zip(decoded8.rgba.chunks_exact(4)) {
             assert_eq!(dst, &[g, g, g, 0xff]);
         }
 
-        assert!(crate::decode_image(&mt8[..0x20]).is_err());
+        assert!(crate::image::decode_image(&mt8[..0x20]).is_err());
         let mut bad_offset = mt8.clone();
         bad_offset[0x30..0x34].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
-        assert!(crate::decode_image(&bad_offset).is_err());
+        assert!(crate::image::decode_image(&bad_offset).is_err());
     }
 
     #[test]
@@ -458,7 +458,7 @@ mod tests {
             }
         }
         let encoded = encode_cbg_mt(width, height, stripe_height, 32, &bgra);
-        let decoded = crate::decode_image(&encoded).unwrap();
+        let decoded = crate::image::decode_image(&encoded).unwrap();
         assert_eq!((decoded.width, decoded.height), (width, height));
         assert_eq!(decoded.rgba, expected_rgba);
     }

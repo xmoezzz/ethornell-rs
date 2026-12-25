@@ -1,5 +1,5 @@
 use ab_glyph::{Font, FontArc, FontVec, PxScale, ScaleFont};
-use ethornell_core::{EthornellError, Result};
+use ethornell_vm::core::{EthornellError, Result};
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -502,11 +502,11 @@ mod tests {
         symlink(&fonts, fonts.join("loop")).unwrap();
 
         let files = discovered_font_files(&[std::fs::canonicalize(&fonts).unwrap()]);
+        let canonical_root = std::fs::canonicalize(&root).unwrap();
         let _ = std::fs::remove_dir_all(&root);
         let names: Vec<_> = files
             .iter()
-            .map(|path| path.strip_prefix(std::fs::canonicalize(&root).unwrap_or(root.clone())))
-            .map(|path| path.unwrap().to_string_lossy().into_owned())
+            .map(|path| path.strip_prefix(&canonical_root).unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(
             names,
@@ -622,8 +622,8 @@ mod tests {
         let family = face
             .names()
             .into_iter()
-            .find(|name| name.name_id == ttf_parser::name_id::FAMILY)
-            .and_then(|name| name.to_string())
+            .filter(|name| name.name_id == ttf_parser::name_id::FAMILY)
+            .find_map(|name| name.to_string())
             .expect("family name");
         let mut search = SystemFontSearch::new("A");
         assert!(search.first_match(Some(&family.to_lowercase())).is_some());

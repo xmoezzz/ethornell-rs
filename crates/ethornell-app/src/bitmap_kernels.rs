@@ -1135,13 +1135,13 @@ mod tests {
                 // an empty one stands for a rejected encoding (p2 = 1).
                 10 => {
                     let header: [u8; 16] = source.pixels[..16].try_into().unwrap();
-                    let encoded = ethornell_image::encode_cbg_v2(&header, &source.pixels[16..], p1, p0);
+                    let encoded = ethornell_vm::image::encode_cbg_v2(&header, &source.pixels[16..], p1, p0);
                     assert_eq!(encoded.is_none(), p2 == 1, "{}", path.display());
                     destination.pixels = encoded.unwrap_or_default();
                 }
                 9 => {
                     let header: [u8; 16] = source.pixels[..16].try_into().unwrap();
-                    destination.pixels = ethornell_image::encode_cbg_v1(&header, &source.pixels[16..], p0);
+                    destination.pixels = ethornell_vm::image::encode_cbg_v1(&header, &source.pixels[16..], p0);
                 }
                 5 => grayscale_mask(&mut destination, p2 >> 8 & 0xFF, &source, p2 & 0xFF, p0 as i32, p1 as i32),
                 4 => process(&mut destination, p2 >> 8 & 0xFF, &source, p2 & 0xFF, p2 >> 16, p0, p1),

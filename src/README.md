@@ -30,7 +30,7 @@ visible to the closure walk and must be followed through the vtables by hand.
 | Subsystem | C | Rust |
 |---|---|---|
 | `CThread` (0x444000–0x445500): operand ring, code/data regions, modules, reservations, callbacks | `engine/cthread.c` | `ethornell-vm/src/target_thread.rs` is the tested reference; its limits are enforced on the live thread (see below) |
-| BP interpreter: scheduler loop, 89-entry opcode table, base opcodes, call/ret/jmp/jc | `engine/bp_interp.c` | `ethornell-vm/src/lib.rs` (verified opcode by opcode; see `ethornell-script/src/vm_opcode.rs` for evidence addresses) |
+| BP interpreter: scheduler loop, 89-entry opcode table, base opcodes, call/ret/jmp/jc | `engine/bp_interp.c` | `ethornell-vm/src/lib.rs` (verified opcode by opcode; see `ethornell-vm/src/script/vm_opcode.rs` for evidence addresses) |
 | Message markup / ruby registry / reveal timeline | ported straight from `raw/` | `ethornell-app/src/{ruby_registry,text_anim,text}.rs` |
 
 ## How the live VM follows the target thread

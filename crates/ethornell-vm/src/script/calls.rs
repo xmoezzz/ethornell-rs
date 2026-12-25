@@ -1,8 +1,8 @@
-use crate::{BpInstruction, BpOperand, BpProgram, candidate_call_name};
+use crate::script::{BpInstruction, BpOperand, BpProgram, candidate_call_name};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const DISPATCH_GROUPS: [u8; 8] = [0x80, 0x81, 0x90, 0x91, 0x92, 0xa0, 0xb0, 0xc0];
+pub const DISPATCH_GROUPS: [u8; 9] = [0x7f, 0x80, 0x81, 0x90, 0x91, 0x92, 0xa0, 0xb0, 0xc0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum CallDomain {
@@ -15,7 +15,7 @@ pub enum CallDomain {
 impl CallDomain {
     pub fn from_group(group: u8) -> Option<Self> {
         match group {
-            0x80 | 0x81 => Some(Self::System),
+            0x7f | 0x80 | 0x81 => Some(Self::System),
             0x90..=0x92 => Some(Self::Graph),
             0xa0 => Some(Self::Sound),
             0xb0 | 0xc0 => Some(Self::User),
@@ -141,7 +141,7 @@ pub fn summarize_call_sites(sites: impl IntoIterator<Item = CallSite>) -> Vec<Ca
                 inferred_arg_counts: Vec::new(),
                 scripts: scripts.into_iter().take(12).collect(),
                 known: name.is_some(),
-                registered: crate::native_abi::lookup(key.group, key.id).is_some(),
+                registered: crate::script::native_abi::lookup(key.group, key.id).is_some(),
                 generic: is_generic_native_name(key),
                 used: true,
             }
@@ -150,9 +150,25 @@ pub fn summarize_call_sites(sites: impl IntoIterator<Item = CallSite>) -> Vec<Ca
 }
 
 pub fn registered_call_summary(key: CallKey) -> Option<CallSummary> {
-    crate::native_abi::lookup(key.group, key.id)?;
+    crate::script::native_abi::lookup(key.group, key.id)?;
+    Some(empty_summary(key))
+}
+
+pub fn registered_call_summary_for(key: CallKey, abi: crate::script::native_abi::NativeAbi) -> Option<CallSummary> {
+    let contract = abi.lookup(key.group, key.id)?;
+    let mut summary = empty_summary(key);
+    summary.arg_count = Some(contract.argc);
+    if let Some(name) = abi.call_name_override(key.group, key.id) {
+        summary.name = Some(name);
+        summary.known = true;
+        summary.generic = false;
+    }
+    Some(summary)
+}
+
+fn empty_summary(key: CallKey) -> CallSummary {
     let name = key.name();
-    Some(CallSummary {
+    CallSummary {
         key,
         domain: key.domain(),
         name,
@@ -164,11 +180,11 @@ pub fn registered_call_summary(key: CallKey) -> Option<CallSummary> {
         registered: true,
         generic: is_generic_native_name(key),
         used: false,
-    })
+    }
 }
 
 fn is_generic_native_name(key: CallKey) -> bool {
-    key.name() == crate::native_abi::generic_name(key.group, key.id)
+    key.name() == crate::script::native_abi::generic_name(key.group, key.id)
 }
 
 pub fn infer_program_call_arg_counts(program: &BpProgram) -> Vec<CallSiteArgCount> {
@@ -237,6 +253,11 @@ impl StackEffectState {
                 key,
                 arg_count: inferred,
             });
+            if (key.group, key.id) == (0x7f, 0) {
+                self.pop(5);
+                self.push(1);
+                return;
+            }
             let argc = key.arg_count().unwrap_or(inferred);
             self.pop(argc);
             if key.returns_value() {
@@ -276,6 +297,7 @@ impl StackEffectState {
             }
             "not" | "bool_zero" | "sin" | "cos" => {}
             "ternary" | "muldiv" => self.pop(2),
+            "muldiv_store" => self.pop(4),
             name => {
                 if let Some((pops, pushes)) = builtin_stack_effect(name) {
                     self.pop(pops);
@@ -396,7 +418,7 @@ fn native_corrected_call_arg_count(group: u8, id: u16) -> Option<usize> {
 }
 
 pub fn known_call_arg_count(group: u8, id: u16) -> Option<usize> {
-    if let Some(abi) = crate::native_abi::lookup_profile(Default::default(), group, id) {
+    if let Some(abi) = crate::script::native_abi::lookup_profile(Default::default(), group, id) {
         return Some(abi.argc);
     }
     if let Some(count) = native_corrected_call_arg_count(group, id) {
@@ -736,14 +758,14 @@ pub fn known_call_arg_count(group: u8, id: u16) -> Option<usize> {
 /// recovered directly from the eight native secondary dispatch tables and
 /// call `sub_4450D0` more than once on their successful path.
 pub fn known_call_stack_output_count(group: u8, id: u16) -> usize {
-    if let Some(abi) = crate::native_abi::lookup_profile(Default::default(), group, id) {
+    if let Some(abi) = crate::script::native_abi::lookup_profile(Default::default(), group, id) {
         return abi.stack_outputs;
     }
     usize::from(known_call_returns_value(group, id))
 }
 
 pub fn known_call_returns_value(group: u8, id: u16) -> bool {
-    if let Some(abi) = crate::native_abi::lookup_profile(Default::default(), group, id) {
+    if let Some(abi) = crate::script::native_abi::lookup_profile(Default::default(), group, id) {
         return abi.returns_value();
     }
     matches!(

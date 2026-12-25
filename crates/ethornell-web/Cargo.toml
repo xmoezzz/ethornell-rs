@@ -12,10 +12,9 @@ crate-type = ["cdylib", "rlib"]
 workspace = true
 
 [dependencies]
+ethornell-vm = { path = "../ethornell-vm" }
 ethornell-app = { path = "../ethornell-app", default-features = false, features = ["host-driven"] }
-ethornell-archive = { path = "../ethornell-archive" }
 ethornell-audio = { path = "../ethornell-audio" }
-ethornell-core = { path = "../ethornell-core" }
 ethornell-render = { path = "../ethornell-render", default-features = false }
 ab_glyph.workspace = true
 

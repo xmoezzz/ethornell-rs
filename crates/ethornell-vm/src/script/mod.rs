@@ -1,6 +1,6 @@
 use byteorder::{LittleEndian, ReadBytesExt};
 use encoding_rs::SHIFT_JIS;
-use ethornell_core::Result;
+use crate::core::Result;
 use serde::{Serialize, Serializer, ser::SerializeStruct};
 use std::collections::HashMap;
 use std::fmt;
@@ -913,8 +913,7 @@ pub fn parse_bp_program(script_name: Option<String>, buf: &[u8]) -> BpProgram {
     parse_bp_program_profile(script_name,buf,native_abi::NativeAbiProfile::Tayutama)
 }
 
-/// Runtime-specific instruction grammar. In 1.687, 7F gained a secondary
-/// byte; older tables retain their one-byte 7F operation.
+/// Decode using the default instruction grammar for a named profile.
 pub fn parse_bp_program_profile(script_name: Option<String>, buf: &[u8], profile:native_abi::NativeAbiProfile) -> BpProgram {
     parse_bp_program_with_layout(script_name, buf, profile, profile.getchar_layout())
 }
@@ -925,6 +924,17 @@ pub fn parse_bp_program_with_layout(
     profile: native_abi::NativeAbiProfile,
     getchar_layout: native_abi::GetcharLayout,
 ) -> BpProgram {
+    parse_bp_program_with_abi(script_name, buf, profile.into(), getchar_layout)
+}
+
+/// Decode both the base grammar and build-specific opcode variants.
+pub fn parse_bp_program_with_abi(
+    script_name: Option<String>,
+    buf: &[u8],
+    abi: native_abi::NativeAbi,
+    getchar_layout: native_abi::GetcharLayout,
+) -> BpProgram {
+    let profile = abi.bp;
     let (image, module_size) = declared_bp_image(buf).unwrap_or((
         CodeRange {
             start: 0,
@@ -985,6 +995,7 @@ pub fn parse_bp_program_with_layout(
 
         match opcode_byte {
             0x40 if wave_master => opcode_name_override = Some("sin"),
+            0x47 if abi.variants.muldiv_store => opcode_name_override = Some("muldiv_store"),
             0x6c if getchar_layout == native_abi::GetcharLayout::WithByteCount => {
                 opcode_name_override = Some(GETCHAR_WITH_BYTE_COUNT);
             }
@@ -992,12 +1003,18 @@ pub fn parse_bp_program_with_layout(
             0x6c if profile.getchar_layout() != getchar_layout => {
                 opcode_name_override = Some(GETCHAR_WITHOUT_BYTE_COUNT);
             }
+            0x7f if abi.has_7f_selector() => {
+                opcode_name_override = Some("native_buffer");
+                if let Some(id) = read_u8_operand(&mut cursor, &mut raw_len, &mut warning) {
+                    operands.push(BpOperand::U8(id));
+                    known_call = abi.call_name_override(0x7f, u16::from(id));
+                }
+            }
+            0x7f if abi.variants.bp_7f_no_operands || profile == native_abi::NativeAbiProfile::Legacy163 => {
+                opcode_name_override = Some("debug_hook");
+            }
             0x7f if profile == native_abi::NativeAbiProfile::Anipani => {
                 opcode_name_override = Some("formatted_message");
-            }
-            0x7f if profile==native_abi::NativeAbiProfile::ModernFused => {
-                opcode_name_override=Some("native_buffer");
-                if let Some(id)=read_u8_operand(&mut cursor,&mut raw_len,&mut warning) {operands.push(BpOperand::U8(id));}
             }
             // Triple Pairing 1.687: fused frame operations. H is a raw
             // u16, P is the existing width-tagged signed LEB encoding, and
@@ -1474,6 +1491,17 @@ mod tests {
             assert!(instructions[0].operands.is_empty());
             assert!(instructions[0].warning.is_some());
         }
+    }
+
+    #[test]
+    fn build_492_muldiv_store_is_distinct_from_lerp() {
+        let mut abi = native_abi::NativeAbi::default();
+        abi.variants.muldiv_store = true;
+        let bytes = [0x47, 0x17];
+        let program = parse_bp_program_with_abi(None, &bytes, abi, abi.bp.getchar_layout());
+        assert_eq!(program.instructions[0].opcode.name(), "muldiv_store");
+        assert_eq!(program.instructions[1].offset, 1);
+        assert_eq!(parse_bp_program(None, &bytes).instructions[0].opcode.name(), "lerp_fixed");
     }
 
     #[test]

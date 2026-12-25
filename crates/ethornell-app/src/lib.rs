@@ -1,12 +1,12 @@
-use ethornell_archive::{MagicKind, ResourceManager, detect_magic, scan_game_root};
+use ethornell_vm::archive::{MagicKind, ResourceManager, detect_magic, scan_game_root};
 use ethornell_audio::AudioSystem;
-use ethornell_core::{EthornellError, GameRoot, Result};
-use ethornell_image::{
+use ethornell_vm::core::{EthornellError, GameRoot, Result};
+use ethornell_vm::image::{
     DecodedImage, decode_image, parse_cbg_metadata, raw_bgi_embedded_point,
     raw_bgi_native_bitmap_format,
 };
 use ethornell_render::{RenderCommand, Renderer, TextStyleSpan, TextureHandle};
-use ethornell_script::native_abi::{GetcharLayout, InstructionVariants, NativeAbi};
+use ethornell_vm::script::native_abi::{GetcharLayout, InstructionVariants, NativeAbi};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -246,7 +246,7 @@ const INPUT_DESCRIPTOR_MOUSE_WHEEL_UP: i32 = 14;
 const INPUT_DESCRIPTOR_MOUSE_WHEEL_DOWN: i32 = 15;
 const DEFAULT_GAME_ID: &str = "Tayutama2TV";
 
-fn detect_game_id_from_bootstrap(program: &ethornell_script::BpProgram) -> Option<String> {
+fn detect_game_id_from_bootstrap(program: &ethornell_vm::script::BpProgram) -> Option<String> {
     for (index, instruction) in program.instructions.iter().enumerate() {
         if instruction.known_call != Some("GetGameId") {
             continue;
@@ -261,7 +261,7 @@ fn detect_game_id_from_bootstrap(program: &ethornell_script::BpProgram) -> Optio
                 }
                 break;
             }
-            if let [ethornell_script::BpOperand::String(value)] = instruction.operands.as_ref()
+            if let [ethornell_vm::script::BpOperand::String(value)] = instruction.operands.as_ref()
                 && !value.is_empty()
             {
                 candidate = Some(value.clone());
@@ -273,7 +273,7 @@ fn detect_game_id_from_bootstrap(program: &ethornell_script::BpProgram) -> Optio
 
 fn configured_game_id(manager: &ResourceManager) -> (String, &'static str) {
     if let Ok(bytes) = manager.read_decoded_from_archive("system.arc", "ipl._bp") {
-        let program = ethornell_script::parse_bp_program(Some("system.arc:ipl._bp".into()), &bytes);
+        let program = ethornell_vm::script::parse_bp_program(Some("system.arc:ipl._bp".into()), &bytes);
         if let Some(game_id) = detect_game_id_from_bootstrap(&program) {
             return (game_id, "system.arc:ipl._bp");
         }
@@ -356,10 +356,15 @@ impl NativeProfileResolution {
 
     /// Retain version-derived opcode layouts when the full runtime ABI is unavailable.
     pub fn for_bp_inspection(self) -> (ethornell_vm::NativeAbiProfile, GetcharLayout) {
+        let (abi, layout) = self.for_native_inspection();
+        (abi.bp, layout)
+    }
+
+    pub fn for_native_inspection(self) -> (NativeAbi, GetcharLayout) {
         if let Some(error) = self.missing_layout {
             tracing::warn!(%error, "using the default BP grammar for inspection");
         }
-        (self.profile.abi.bp, self.profile.getchar_layout())
+        (self.profile.abi, self.profile.getchar_layout())
     }
 
     pub fn for_bp_execution(self) -> Result<(ethornell_vm::NativeAbiProfile, GetcharLayout)> {
@@ -914,7 +919,7 @@ enum MovieReadBuffer {
 #[derive(Debug, Clone)]
 pub(crate) enum MovieBytes {
     Heap(std::sync::Arc<[u8]>),
-    ArchiveSlice(ethornell_archive::ResourceSliceReader),
+    ArchiveSlice(ethornell_vm::archive::ResourceSliceReader),
     #[cfg(not(target_arch = "wasm32"))]
     LooseFile {
         file: std::sync::Arc<std::sync::Mutex<std::fs::File>>,
@@ -1063,7 +1068,7 @@ impl MovieReadBuffer {
     fn load_decoded(
         &mut self,
         manager: &ResourceManager,
-        entry: &ethornell_archive::ResourceEntry,
+        entry: &ethornell_vm::archive::ResourceEntry,
     ) -> Result<MovieBytes> {
         match self {
             Self::Heap(buffer) => {
@@ -1165,7 +1170,7 @@ impl Drop for VitaMovieReadBuffer {
 #[derive(Debug, Clone)]
 pub(crate) enum LazyGraphImage {
     Archive {
-        entry: ethornell_archive::ResourceEntry,
+        entry: ethornell_vm::archive::ResourceEntry,
         width: u32,
         height: u32,
     },
@@ -1516,7 +1521,7 @@ struct RuntimeTraceApi {
     audio_requests: VecDeque<AudioCommand>,
     /// Movie soundtracks as last sent to the audio frontend, by movie handle.
     movie_audio_sent: BTreeMap<i32, graph_effect::MovieAudioSent>,
-    program_cache: HashMap<String, ethornell_script::BpProgram>,
+    program_cache: HashMap<String, ethornell_vm::script::BpProgram>,
     file_exists_cache: HashMap<String, bool>,
     file_size_cache: HashMap<String, i32>,
     title_ui_resources_loaded: bool,
@@ -3050,8 +3055,7 @@ impl RuntimeTraceApi {
                 group: *group,
                 id: *id,
             };
-            let (name, recovery, implementation) = match self.native_abi.for_group(*group)
-                .call_name_override(*group, *id)
+            let (name, recovery, implementation) = match self.native_abi.call_name_override(*group, *id)
             {
                 Some(name) => (name, ethornell_vm::NativeRecoveryLevel::TargetConfirmed,
                                ethornell_vm::NativeImplementationLevel::Partial),
@@ -3135,17 +3139,17 @@ impl RuntimeTraceApi {
         archive: &str,
         file: &str,
         syscall: &'static str,
-    ) -> ethornell_script::BpProgram {
+    ) -> ethornell_vm::script::BpProgram {
         let key = format!("{archive}:{file}");
         if let Some(program) = self.program_cache.get(&key) {
             tracing::debug!(archive, file, syscall, "LoadProgram cache hit");
             return program.clone();
         }
         let program = match self.manager.read_decoded_from_archive(archive, file) {
-            Ok(bytes) => ethornell_script::parse_bp_program_with_layout(
+            Ok(bytes) => ethornell_vm::script::parse_bp_program_with_abi(
                 Some(key.clone()),
                 &bytes,
-                self.native_abi.bp,
+                self.native_abi,
                 self.getchar_layout,
             ),
             Err(err) => {
@@ -3441,7 +3445,7 @@ impl RuntimeTraceApi {
             && let Some(target_id) = target_id.filter(|_| self.graph_bitmap_unblend_color == 0)
         {
             if let Ok((prefix, total_len)) = self.manager.read_by_entry_decoded_prefix(&entry, 32) {
-                if let Some(header) = ethornell_image::probe_raw_bgi_header(&prefix, total_len) {
+                if let Some(header) = ethornell_vm::image::probe_raw_bgi_header(&prefix, total_len) {
                     self.graph_image_formats
                         .insert(key.clone(), header.native_bitmap_format);
                     if let Some(pair) = header.embedded_point {
@@ -3516,7 +3520,7 @@ impl RuntimeTraceApi {
         // header. sub_401EF0 accepts embedded-point flags 0/1 and, for flag 1,
         // copies +0x1C/+0x1E into bitmap-registry DWORDs +0x28/+0x2C.
         let (native_bitmap_format, auxiliary_pair, cbg_format_trace) =
-            if ethornell_image::is_cbg_header(&bytes) {
+            if ethornell_vm::image::is_cbg_header(&bytes) {
                 let Ok(metadata) = parse_cbg_metadata(&bytes) else {
                     return false;
                 };
@@ -3550,7 +3554,7 @@ impl RuntimeTraceApi {
                     Some((metadata.bpp, metadata.image_subtype)),
                 )
             } else if bytes.starts_with(b"BM") {
-                let Ok(native_format) = ethornell_image::bmp_native_bitmap_format(&bytes) else {
+                let Ok(native_format) = ethornell_vm::image::bmp_native_bitmap_format(&bytes) else {
                     return false;
                 };
                 (native_format, None, None)
@@ -10098,6 +10102,12 @@ impl RuntimeTraceApi {
         true
     }
 
+    fn window_text_visible(&self, surface: i32) -> bool {
+        self.graph_object_properties.get(&surface)
+            .and_then(|p| p.properties.get(&0x8c))
+            .is_none_or(|flag| flag.0 != 0)
+    }
+
     fn should_draw_text_node(&self, node: &RuntimeTextNode) -> bool {
         if !node.enabled
             || !self.object_enabled_for_layer(node.owner_object)
@@ -10107,7 +10117,7 @@ impl RuntimeTraceApi {
             return false;
         }
         if node.target_surface.is_some_and(|surface| {
-            self.graph_surfaces
+            !self.window_text_visible(surface) || self.graph_surfaces
                 .get(&surface)
                 .is_none_or(|record| !self.surface_display_chain_visible(surface, record))
         }) {
@@ -10761,10 +10771,10 @@ impl RuntimeEngine {
         encoding: GameEncodings,
     ) -> Result<Self> {
         let (profile, pending_api_profile) = confirmed_native_profile(&manager, script, bytes)?;
-        let program = ethornell_script::parse_bp_program_with_layout(
+        let program = ethornell_vm::script::parse_bp_program_with_abi(
             Some(script.to_string()),
             bytes,
-            profile.abi.bp,
+            profile.abi,
             profile.getchar_layout(),
         );
         let mut vm = ethornell_vm::Vm::with_main_thread_regions(
@@ -11364,7 +11374,7 @@ mod directshow_movie_tests {
     #[test]
     fn a_playing_directshow_movie_covers_the_frame() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = RuntimeTraceApi::new(manager);
         // The state open_runtime_movie leaves: playing in the global slot,
         // at the size the script asked for.
@@ -11433,7 +11443,7 @@ mod directshow_movie_tests {
         use super::presentation::CpuPresenter;
         use ethornell_vm::{GraphApi, NativeCallFrame, NativeOpcode, Value};
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = RuntimeTraceApi::new(manager);
         api.screen_width = 4;
         api.screen_height = 3;
@@ -11585,7 +11595,7 @@ mod rain_screen_tests {
     #[test]
     fn a_rain_screen_takes_graph90_fades_and_priority() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = RuntimeTraceApi::new(manager);
         api.store_graph_image(
             "test:rain-drop".to_string(),
@@ -11660,7 +11670,7 @@ mod input_tests {
         detect_game_id_from_bootstrap, input_class_state_for_descriptor,
         input_state_for_descriptor,
     };
-    use ethornell_script::{BpInstruction, BpOpcode, BpOperand, BpProgram};
+    use ethornell_vm::script::{BpInstruction, BpOpcode, BpOperand, BpProgram};
     use ethornell_vm::{
         GraphApi, GraphIconRecord, GraphInputDescriptor, GraphInputGroup, GraphInputRegion, SysApi,
         Value,
@@ -11687,7 +11697,7 @@ mod input_tests {
     #[test]
     fn unknown_native_host_calls_fail_without_acknowledgement() {
         use ethornell_vm::{NativeCallFrame, NativeOpcode, VmError};
-        let manager = ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let manager = ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let mut call = NativeCallFrame::new(NativeOpcode { group:0x80,id:u16::MAX },vec![]);
         assert!(matches!(ethornell_vm::SysApi::call_sys(&mut api,&mut call),Err(VmError::UnknownDispatch { group:0x80,id:u16::MAX })));
@@ -11741,7 +11751,7 @@ mod input_tests {
         };
         let run = |release: bool| {
             let manager =
-                ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+                ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
             let mut api = super::RuntimeTraceApi::new(manager);
             let window = api.alloc_window_surface(320, 96).unwrap();
             let mut instructions = Vec::new();
@@ -11809,7 +11819,7 @@ mod input_tests {
             warning: None,
         };
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let window = api.alloc_window_surface(388, 800).unwrap();
         let program = BpProgram {
@@ -11923,16 +11933,16 @@ mod input_tests {
     #[test]
     fn recovered_native_registry_is_structurally_complete_without_host_side_effects() {
         let mut recovered = 0usize;
-        for group in ethornell_script::calls::DISPATCH_GROUPS {
+        for group in ethornell_vm::script::calls::DISPATCH_GROUPS {
             for id in 0..=u8::MAX {
                 let id = u16::from(id);
-                if ethornell_script::native_abi::lookup(group, id).is_none() {
+                if ethornell_vm::script::native_abi::lookup(group, id).is_none() {
                     continue;
                 }
                 recovered += 1;
-                assert!(ethornell_script::candidate_call_name(group, id).is_some());
+                assert!(ethornell_vm::script::candidate_call_name(group, id).is_some());
                 if ethornell_vm::native_ownership::owns_before_host_dispatch(group, id) {
-                    assert!(ethornell_script::native_abi::lookup(group, id).is_some());
+                    assert!(ethornell_vm::script::native_abi::lookup(group, id).is_some());
                 }
             }
         }
@@ -11942,7 +11952,7 @@ mod input_tests {
     #[test]
     fn font_enumeration_keeps_stock_faces_stable_after_interning() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let families = ethornell_vm::SoundApi::user_font_families(&api);
         assert_eq!(families, ["ＭＳ ゴシック", "ＭＳ 明朝"]);
@@ -11959,9 +11969,9 @@ mod input_tests {
 
     #[test]
     fn legacy_host_queries_preserve_the_caller_and_extension_state() {
-        let manager = ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let manager = ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
-        api.native_abi.variants = super::known_game::CLASSIC_HANDLERS;
+        api.native_abi.variants = super::known_game::classic_handlers();
         api.system_extension_state = 12;
         let mut args = vec![Value::Int(42)];
         assert_eq!(call_sys(&mut api, 0x80, 0xee, &mut args).unwrap(), Value::Int(0));
@@ -11973,7 +11983,7 @@ mod input_tests {
 
     #[test]
     fn native_caret_status_preserves_legacy_and_fused_contracts() {
-        let manager = ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let manager = ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.native_abi.graph90 = ethornell_vm::NativeAbiProfile::Modern;
         let mut args = vec![Value::Int(1), Value::Int(20), Value::Int(30)];
@@ -11991,7 +12001,7 @@ mod input_tests {
     #[test]
     fn request_window_close_posts_through_native_close_gate_instead_of_quitting_immediately() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
 
         let mut args = Vec::new();
@@ -12015,7 +12025,7 @@ mod input_tests {
     #[test]
     fn title_resources_do_not_render_opaque_before_native_sprite_configuration() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.title_ui_active = true;
         api.title_ui_resources_loaded = true;
@@ -12051,7 +12061,7 @@ mod input_tests {
     #[test]
     fn title_sprite_rebuilt_after_departure_follows_native_visibility() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let key = "sysgrp.arc:SGTitle000100";
         let bitmap = 2052;
@@ -12087,7 +12097,7 @@ mod input_tests {
     #[test]
     fn title_composite_remains_present_across_frames() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.title_ui_active = true;
         api.title_ui_resources_loaded = true;
@@ -12177,7 +12187,7 @@ mod input_tests {
     #[test]
     fn native_input_edge_is_consumed_only_once_per_tick() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         super::apply_runtime_input_event(
             &mut api,
@@ -12205,7 +12215,7 @@ mod input_tests {
     #[test]
     fn input_message_serial_tracks_host_events_not_diagnostics() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.call_coverage_enabled = true;
         api.call_coverage.insert((0x80, 0x13), 99);
@@ -12257,7 +12267,7 @@ mod input_tests {
     #[test]
     fn configured_input_gates_produce_only_the_target_high_bit() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
 
         SysApi::set_input_master_gate(&mut api, 1);
@@ -12301,7 +12311,7 @@ mod input_tests {
 
         // Wonderful Everyday binds the skip gate to Ctrl and Space (Sys80:1B).
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.window_focused = true;
         SysApi::register_input_class_descriptors(&mut api, i32::MIN, &[0x11, 0x20]);
@@ -12325,7 +12335,7 @@ mod input_tests {
     #[test]
     fn registered_input_class_descriptors_drive_event_and_level_queries() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         SysApi::register_input_class_descriptors(&mut api, 0x100, &[INPUT_DESCRIPTOR_ENTER]);
         SysApi::register_input_scope(&mut api, 1808);
@@ -12374,7 +12384,7 @@ mod input_tests {
     #[test]
     fn input_accumulator_is_independent_from_the_consumed_event_counter() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         super::apply_runtime_input_event(
             &mut api,
@@ -12400,7 +12410,7 @@ mod input_tests {
     #[test]
     fn registering_input_scope_runs_the_target_discarded_stateful_query() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         super::apply_runtime_input_event(
             &mut api,
@@ -12427,7 +12437,7 @@ mod input_tests {
     #[test]
     fn reset_input_configuration_preserves_target_non_consuming_accumulator() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         super::apply_runtime_input_event(
             &mut api,
@@ -12451,7 +12461,7 @@ mod input_tests {
     #[test]
     fn resetting_message_surface_preserves_script_glyph_delay() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.graph_defaults.text_animation.glyph_delay_ms = 39;
 
@@ -12467,7 +12477,7 @@ mod input_tests {
     #[test]
     fn ordinary_input_queries_do_not_reveal_native_message_text() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.graph_defaults.text_animation.glyph_delay_ms = 39;
         api.start_native_message("message procedure owns reveal".to_string(), None);
@@ -12489,7 +12499,7 @@ mod input_tests {
     #[test]
     fn item_grid_lays_items_out_in_window_columns() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let window = api.alloc_window_surface(320, 96).unwrap();
         {
@@ -12551,7 +12561,7 @@ mod input_tests {
     #[test]
     fn native_message_uses_window_local_text_without_compatibility_ui() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let window = api.alloc_window_surface(320, 96).unwrap();
         api.set_graph_object_draw_enabled(window, true);
@@ -12590,7 +12600,7 @@ mod input_tests {
         // sub_433F40: frame 0 at the text cursor, the next frame every
         // Graph90:99 delay, a -1 frame hides the sprite, hidden at the end.
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let window = api.alloc_window_surface(320, 96).unwrap();
         api.set_graph_object_draw_enabled(window, true);
@@ -12680,7 +12690,7 @@ mod input_tests {
         // by the message window, follows the window's buffer (and not the
         // other way round).
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let window = api.alloc_window_surface(320, 96).unwrap();
         api.set_graph_object_draw_enabled(window, true);
@@ -12719,7 +12729,7 @@ mod input_tests {
     #[test]
     fn input_class_poll_and_direct_poll_share_one_consumption_token() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         SysApi::register_input_scope(&mut api, 0);
         super::apply_runtime_input_event(
@@ -12738,7 +12748,7 @@ mod input_tests {
     #[test]
     fn unconsumed_input_edge_expires_at_the_native_tick_boundary() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         super::apply_runtime_input_event(
             &mut api,
@@ -12759,7 +12769,7 @@ mod input_tests {
     #[test]
     fn base_object_enabled_and_sprite_draw_enabled_are_independent_native_states() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let object = 100;
         let node = 200;
@@ -12845,7 +12855,7 @@ mod input_tests {
     #[test]
     fn sprite_draw_gate_does_not_latch_indicator_hidden_across_bitmap_replacement() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.scenario_bootstrapped = true;
 
@@ -12930,7 +12940,7 @@ mod input_tests {
     #[test]
     fn sprite_constructor_sort_index_is_monotonic_across_slot_reuse() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
 
         let first = match call_graph(&mut api, 0x90, 0x50, &mut Vec::new()).unwrap() {
@@ -12956,7 +12966,7 @@ mod input_tests {
     #[test]
     fn graph90_38_sort_bias_reorders_the_gui_display_chain() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
 
         let first = match call_graph(&mut api, 0x90, 0x50, &mut Vec::new()).unwrap() {
@@ -12987,7 +12997,7 @@ mod input_tests {
     #[test]
     fn sys90_base_object_setters_update_target_layout_and_display_chain() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let object = 0x8000_0042_u32 as i32;
         api.set_current_graph_object(object);
@@ -13030,7 +13040,7 @@ mod input_tests {
     #[test]
     fn sys90_global_policy_raster_and_font_contracts_use_recovered_fields() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
 
         let mut redraw_policy = vec![Value::Int(1), Value::Int(1)];
@@ -13082,7 +13092,7 @@ mod input_tests {
     #[test]
     fn sys90_pointer_hit_test_is_not_object_existence_and_extension_is_error() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let object = 100;
         let layer = 200;
@@ -13130,7 +13140,7 @@ mod input_tests {
 
     #[test]
     fn native_filter_reuses_pixels_and_invalidates_on_parameter_change() {
-        let manager = ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let manager = ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.screen_width = 8;
         api.screen_height = 8;
@@ -13170,7 +13180,7 @@ mod input_tests {
     #[test]
     fn native_filter_release_removes_owned_state() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let Value::Int(filter) = call_graph(&mut api, 0x90, 0x60, &mut Vec::new()).unwrap() else {
             panic!("filter creation did not return a handle");
@@ -13190,10 +13200,88 @@ mod input_tests {
     }
 
     #[test]
+    fn legacy_window_variants_preserve_stack_and_host_state() {
+        use ethornell_vm::Vm;
+        let manager =
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let mut vm = Vm::new();
+        let Value::Int(sprite) = call_graph(&mut api, 0x90, 0x50, &mut Vec::new()).unwrap() else {
+            panic!("sprite creation failed")
+        };
+        api.native_abi.variants.early_window = true;
+        api.native_abi.variants.stop_audio_on_minimize = true;
+        api.native_abi.variants.unconditional_window_move = true;
+        api.native_abi.variants.secondary_offset_92 = true;
+        api.bgm_channel_active[0] = true;
+        api.sound_channel_active[3] = true;
+        vm.set_native_abi(api.native_abi);
+        for (group, id, args) in [
+            (0x80, 0x64, vec![Value::Str("Test title".into())]),
+            (0x80, 0x66, vec![Value::Int(3)]),
+            (0x80, 0x63, vec![]),
+            (0xb0, 0x03, vec![Value::Int(-10), Value::Int(20)]),
+            (0x92, 0x37, vec![Value::Int(sprite), Value::Int(1), Value::Int(2), Value::Int(3)]),
+        ] {
+            let p = ethornell_vm::script::parse_bp_program_profile(None, &[group, id], api.native_abi.bp);
+            vm.stack = vec![Value::Int(42)];
+            vm.stack.extend(args);
+            vm.dispatch(&p.instructions[0], &mut api).unwrap();
+            assert_eq!(vm.stack, [Value::Int(42)], "{group:x}:{id:x}");
+        }
+        assert_eq!(api.pending_window_title.as_deref(), Some("Test title"));
+        assert_eq!(api.native_system.cursor_index, 3);
+        assert!(api.pending_window_minimize);
+        assert!(!api.bgm_channel_active[0]);
+        assert!(!api.sound_channel_active[3]);
+        assert_eq!(api.pending_window_position, Some((-10, 20)));
+        assert_eq!(api.graph91_object_transforms[&sprite].secondary_vector, [1, 2, 3]);
+    }
+
+    #[test]
+    fn legacy_158_rescale_preserves_live_position_and_rich_text_uses_five_operands() {
+        use ethornell_vm::{NativeAbiProfile::Legacy163, Vm};
+        let manager =
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.native_abi = Legacy163.into();
+        api.native_abi.variants.early_sprite_scale = true;
+        api.native_abi.variants.early_text_layout = true;
+        let mut vm = Vm::new();
+        vm.set_native_abi(api.native_abi);
+        let Value::Int(sprite) = call_graph(&mut api, 0x90, 0x50, &mut Vec::new()).unwrap() else {
+            panic!("sprite creation failed")
+        };
+        store_test_bitmap(&mut api, 7, "legacy:scale", [0, 0, 0, 255]);
+        for (group, id, args) in [
+            (0x90, 0x5a, vec![sprite, 10, 20, 7, 131072, 65536, 1, 1, 12, 17]),
+            (0x90, 0x5b, vec![sprite, 7, 131072, 65536, 0]),
+            (0x91, 0x98, vec![253, 1, 2, 80, 1]),
+        ] {
+            let p = ethornell_vm::script::parse_bp_program_profile(None, &[group, id], Legacy163);
+            vm.stack = vec![Value::Int(42)];
+            vm.stack.extend(args.into_iter().map(Value::Int));
+            vm.dispatch(&p.instructions[0], &mut api).unwrap();
+            assert_eq!(vm.stack, [Value::Int(42)]);
+            if id == 0x5a {
+                assert_eq!(api.graph_object_properties[&sprite].named_properties["mode2-scale-x-16-16"], 65536);
+                api.graph90_set_position_recursive(sprite, 50, 60);
+            }
+        }
+        let properties = &api.graph_object_properties[&sprite];
+        assert_eq!(properties.named_properties["mode2-scale-x-16-16"], 131072);
+        assert_eq!(properties.native.priority, 17);
+        assert_eq!(properties.transparency_parameter(), 12);
+        assert_eq!(api.graph_native_base_position(sprite), Some((50, 60)));
+        assert_eq!(api.graph_defaults.text_layout.layout_advance, 25);
+        assert_eq!(api.graph_defaults.text_layout.boundary_offset, 0);
+    }
+
+    #[test]
     fn legacy_163_window_operations_use_the_original_stack_layout() {
         use ethornell_vm::{NativeAbiProfile::Legacy163, Vm};
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.native_abi = Legacy163.into();
         let mut size = vec![Value::Int(800), Value::Int(600)];
@@ -13206,6 +13294,10 @@ mod input_tests {
         let pixel = [20, 50, 100, 255];
         store_test_bitmap(&mut api, 7, "test:legacy-source", pixel);
         api.bitmap_formats.insert(7, 2);
+        store_test_bitmap(&mut api, 8, "test:legacy-vector", [0; 4]);
+        api.bitmap_formats.insert(8, 6);
+        api.effects.create_vector_map(8, 4, 3);
+        assert!(api.effects.configure_compact_wave_table(&[2, 1, 4, 1, 0].map(Value::Int)));
         let mut fill = vec![Value::Int(window), Value::Int(0)];
         call_graph(&mut api, 0x92, 0x8a, &mut fill).unwrap();
         let mut vm = Vm::new();
@@ -13216,12 +13308,14 @@ mod input_tests {
             (0x90, 0x8b, vec![window, 1]),
             (0x90, 0x8c, vec![window, 0]),
             (0x90, 0x8d, vec![window, 0, 0, 7, 128, 0]),
+            (0x91, 0x8c, vec![window, 0]),
             (0x91, 0x8d, vec![window, 4, 0, 7, 128, 0]),
             (0x91, 0x8e, vec![window]),
+            (0x90, 0x59, vec![sprite, 0, 0, 7, 8, 1, 0, 128, 0, 16]),
             (0x90, 0x5a, vec![sprite, 0, 0, 7, 0, 0, 65536, 131072, 0, 0, 1, 0, 16]),
             (0x90, 0x5b, vec![sprite, 0, 0, 7, 0, 0, 65536, 0, 0, 0, 1, 0, 16]),
         ] {
-            let p = ethornell_script::parse_bp_program_profile(None, &[group, id], Legacy163);
+            let p = ethornell_vm::script::parse_bp_program_profile(None, &[group, id], Legacy163);
             vm.stack = vec![Value::Int(123)];
             vm.stack.extend(args.into_iter().map(Value::Int));
             vm.dispatch(&p.instructions[0], &mut api).unwrap();
@@ -13230,6 +13324,10 @@ mod input_tests {
                 let image = api.graph_bitmap_image(window).unwrap();
                 let offset = if group == 0x90 { 0 } else { 16 };
                 assert_eq!(&image.rgba[offset..offset + 4], &pixel);
+            }
+            if id == 0x59 {
+                assert_eq!(api.graph90_sprite_mode(sprite), Some(4));
+                assert!(api.graph_images.contains_key(&format!("runtime:vm-effect:{sprite}")));
             }
             if matches!(id, 0x5a | 0x5b) {
                 let properties = &api.graph_object_properties[&sprite].named_properties;
@@ -13241,12 +13339,18 @@ mod input_tests {
         assert_eq!(api.surface_text_states[&window].font_size, 28);
         assert!(api.graph_surfaces[&window].isolated_group);
         assert_eq!(api.graph_object_properties[&window].properties[&0x88].0, 0);
+        assert!(!api.window_text_visible(window));
+        vm.stack.extend([Value::Int(window), Value::Int(1)]);
+        let p = ethornell_vm::script::parse_bp_program_profile(None, &[0x91, 0x8c], Legacy163);
+        vm.dispatch(&p.instructions[0], &mut api).unwrap();
+        assert!(api.window_text_visible(window));
+        assert_eq!(api.graph_object_properties[&window].properties[&0x88].0, 0);
     }
 
     #[test]
     fn native_surface_text_and_group_options_preserve_validated_values() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let surface = 0xB000_0000_u32 as i32;
         api.graph_surfaces
@@ -13290,7 +13394,7 @@ mod input_tests {
     #[test]
     fn graph91_88_raises_target_errors_and_reserves_a_vertical_column() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let surface = 0xB000_0002_u32 as i32;
         let mut record = RuntimeSurface::display(surface, 400.0, 300.0);
@@ -13324,7 +13428,7 @@ mod input_tests {
     #[test]
     fn window_valid_region_is_not_bitmap_viewport_and_compact_icons_keep_its_origin() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let surface = 0xB000_0001_u32 as i32;
         let normal = 20_101;
@@ -13437,7 +13541,7 @@ mod input_tests {
     #[test]
     fn extended_icon_coordinates_do_not_add_window_valid_origin() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let surface = 0xB000_0002_u32 as i32;
         let bitmap = 20_103;
@@ -13493,7 +13597,7 @@ mod input_tests {
     #[test]
     fn native_surface_release_removes_surface_and_detaches_children() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let parent = 0xB000_0000_u32 as i32;
         let child = 0xB000_0001_u32 as i32;
@@ -13518,7 +13622,7 @@ mod input_tests {
     #[test]
     fn released_window_backings_do_not_exhaust_native_slots() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let bitmap = 1900;
         let source_key = "test:window-backing-source";
@@ -13553,7 +13657,7 @@ mod input_tests {
     #[test]
     fn slash_resource_names_are_synthesized_like_dcprocimagesynth() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let image = |rgba: [u8; 4], width: u32| DecodedImage {
             width,
@@ -13577,7 +13681,7 @@ mod input_tests {
     #[test]
     fn reloading_a_bitmap_before_blitting_discards_the_previous_expression() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let skin = [240, 200, 160, 255];
         let first_face = [0, 0, 0, 255];
@@ -13628,7 +13732,7 @@ mod input_tests {
     #[test]
     fn synchronous_load_window_follows_sub_402080() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         // Without a hold and without the configured gate every load yields.
         assert!(!api.graph_sync_load_active());
@@ -13647,7 +13751,7 @@ mod input_tests {
     #[test]
     fn graph90_51_refuses_attached_or_missing_sprites() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let Value::Int(sprite) = call_graph(&mut api, 0x90, 0x50, &mut Vec::new()).unwrap() else {
             panic!("sprite creation did not return a handle");
@@ -13664,7 +13768,7 @@ mod input_tests {
     #[test]
     fn graph90_11_accepts_slot_zero_maps_format_seven_and_rejects_bad_arguments() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let mut create = vec![Value::Int(0), Value::Int(4), Value::Int(2), Value::Int(7)];
         call_graph(&mut api, 0x90, 0x11, &mut create).unwrap();
@@ -13684,7 +13788,7 @@ mod input_tests {
         let font = super::snapshot::load_default_font().unwrap();
         let _font_session = super::snapshot::enter_font_session(&font);
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let mut create = vec![Value::Int(5), Value::Int(64), Value::Int(16), Value::Int(1)];
         call_graph(&mut api, 0x90, 0x11, &mut create).unwrap();
@@ -13740,7 +13844,7 @@ mod input_tests {
     #[test]
     fn bitmap_pixel_bridge_uses_target_dib_byte_order_per_format() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         // sub_4080B0 packs format-1 bytes as B,G,R into XRGB dwords.
         assert!(api.create_bitmap_from_rgb(10, 2, 1, 1, &[1, 2, 3, 4, 5, 6]));
@@ -13760,7 +13864,7 @@ mod input_tests {
     #[test]
     fn native_graph_scheduler_and_work_bitmap_follow_validated_configuration() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
 
         let mut scheduler = vec![Value::Int(0)];
@@ -13823,7 +13927,7 @@ mod input_tests {
     #[test]
     fn native_bitmap_validation_returns_status_and_converts_format_two_to_one() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.bitmap_formats.insert(12, 2);
 
@@ -13844,7 +13948,7 @@ mod input_tests {
     #[test]
     fn graph90_1f_allocates_a_detached_source_format_region_canvas() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let source = 120;
         let destination = 121;
@@ -13915,7 +14019,7 @@ mod input_tests {
     #[test]
     fn graph90_18_rejects_missing_destination_and_incompatible_formats() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.recreate_native_bitmap(130, 1, 1, 2);
 
@@ -13950,7 +14054,7 @@ mod input_tests {
     #[test]
     fn native_sprite_relation_uses_source_order_arguments() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let Value::Int(first) = call_graph(&mut api, 0x90, 0x50, &mut Vec::new()).unwrap() else {
             panic!("first sprite creation did not return a handle");
@@ -13998,7 +14102,7 @@ mod input_tests {
     #[test]
     fn native_graph_initialization_calls_preserve_recovered_state() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
 
         let mut center = vec![Value::Int(640), Value::Int(360)];
@@ -14032,7 +14136,7 @@ mod input_tests {
     #[test]
     fn native_color_lut_blit_transforms_the_destination_bitmap() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let source = 501;
         let destination = 502;
@@ -14076,7 +14180,7 @@ mod input_tests {
     #[test]
     fn graph90_4c_inactive_background_draws_black_instead_of_its_content() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.store_graph_image(
             "test:back".to_string(),
@@ -14137,7 +14241,7 @@ mod input_tests {
     #[test]
     fn wave_master_ii_background_uses_the_last_operand_as_transparency() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.native_abi = ethornell_vm::NativeAbiProfile::WaveMaster2.into();
         activate_backgrounds(&mut api);
@@ -14150,7 +14254,7 @@ mod input_tests {
     #[test]
     fn graph90_43_backf_draws_its_secondary_beneath_the_primary() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         activate_backgrounds(&mut api);
         store_test_bitmap(&mut api, 128, "test:backf-new", [200, 100, 50, 255]);
@@ -14177,7 +14281,7 @@ mod input_tests {
     #[test]
     fn graph90_05_capture_starts_from_the_background_above_its_bound() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         activate_backgrounds(&mut api);
         store_test_bitmap(&mut api, 3791, "test:background", [200, 100, 50, 255]);
@@ -14217,7 +14321,7 @@ mod input_tests {
     #[test]
     fn graph92_89_takes_mode_then_parameter_like_graph90_18() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         // A half-transparent window background and a copy of a patch of it,
         // as Wonderful Everyday's scrmsg._bp makes for the name area of a
@@ -14249,7 +14353,7 @@ mod input_tests {
     #[test]
     fn mode_128_copies_pixels_also_when_a_bitmap_format_is_untracked() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         // The name patch is cloned from a region of the window background
         // and has no recorded format, so the portable compositor runs.
@@ -14279,7 +14383,7 @@ mod input_tests {
     #[test]
     fn graph90_23_pans_backf_from_its_source_origin_to_the_top_of_a_tall_image() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.screen_width = 4;
         api.screen_height = 2;
@@ -14325,7 +14429,7 @@ mod input_tests {
     #[test]
     fn graph90_43_materializes_backf_layer_and_motion_fades_it_in() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         activate_backgrounds(&mut api);
         let bitmap = 128;
@@ -14445,7 +14549,7 @@ mod input_tests {
     #[test]
     fn graph90_43_backf_validates_secondary_mask_and_preserves_independent_alpha() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         activate_backgrounds(&mut api);
         for (handle, key, rgba) in [
@@ -14593,7 +14697,7 @@ mod input_tests {
     #[test]
     fn graph90_43_backf_normal_secondary_uses_target_selector1_weight_and_raw_alpha_state() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         activate_backgrounds(&mut api);
         for (handle, key, pixel) in [
@@ -14646,7 +14750,7 @@ mod input_tests {
     #[test]
     fn graph90_43_backf_format2_pair_keeps_selector1_instead_of_format1_surrogate() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         activate_backgrounds(&mut api);
         for (handle, key, pixel) in [
@@ -14688,7 +14792,7 @@ mod input_tests {
     #[test]
     fn graph90_43_backf_format1_secondary_does_not_use_legacy_high_byte_as_gpu_alpha() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         activate_backgrounds(&mut api);
         for (handle, key, pixel) in [
@@ -14735,7 +14839,7 @@ mod input_tests {
     #[test]
     fn graph90_43_backf_format2_sentinel_keeps_raw_c0_selector() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         activate_backgrounds(&mut api);
         api.store_graph_image(
@@ -14775,7 +14879,7 @@ mod input_tests {
     #[test]
     fn graph90_43_backf_format2_mask_path_is_native_noop() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         activate_backgrounds(&mut api);
         api.store_graph_image(
@@ -14830,7 +14934,7 @@ mod input_tests {
     #[test]
     fn graph90_43_backf_constructor_selector1_controls_get_mask_alpha() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         activate_backgrounds(&mut api);
         for (handle, key) in [
@@ -14876,7 +14980,7 @@ mod input_tests {
     #[test]
     fn graph90_43_backf_mask_samples_destination_coordinates_without_scaling() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.store_graph_image(
             "test:backf-mask-align-primary".to_string(),
@@ -14928,7 +15032,7 @@ mod input_tests {
     #[test]
     fn graph90_43_backf_sentinel_paths_materialize_target_black_and_white_fades() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         activate_backgrounds(&mut api);
         let primary = 501;
@@ -15012,7 +15116,7 @@ mod input_tests {
     #[test]
     fn graph90_38_backf_mask_control_and_position_use_subclass_vtable_semantics() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         for (handle, key, rgba) in [
             (511, "test:backf-control-primary", [240, 10, 20, 255]),
@@ -15090,7 +15194,7 @@ mod input_tests {
     #[test]
     fn graph90_background_selector_switch_reconstructs_class_and_preserves_noop_position_vtable() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         activate_backgrounds(&mut api);
         api.graph_default_priority = 901;
@@ -15204,7 +15308,7 @@ mod input_tests {
     #[test]
     fn graph90_41_backb_preserves_dual_resource_generations_and_draw_order() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         activate_backgrounds(&mut api);
         let primary = 301;
@@ -15275,7 +15379,7 @@ mod input_tests {
     #[test]
     fn graph90_42_backs_uses_target_quad_seam_and_generation_checks() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         activate_backgrounds(&mut api);
         api.screen_width = 8;
@@ -15402,7 +15506,7 @@ mod input_tests {
     #[test]
     fn graph90_56_materializes_mode0_sprite_at_object_position() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let bitmap = 1262;
         let key = "test:message-backing".to_string();
@@ -15453,7 +15557,7 @@ mod input_tests {
     #[test]
     fn graph90_56_clears_stale_mode1_selector_before_applying_title_fade_alpha() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
 
         for (bitmap, key, rgba) in [
@@ -15531,7 +15635,7 @@ mod input_tests {
     #[test]
     fn graph90_56_format1_sprite_ignores_legacy_high_byte_as_gpu_alpha() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let bitmap = 1262;
         let key = "test:format1-xrgb-message-backing".to_string();
@@ -15582,7 +15686,7 @@ mod input_tests {
     #[test]
     fn graph90_58_modern_leaves_mismatched_bitmap_transitions_unconfigured() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.bitmap_dimensions.insert(501, (1920, 1440));
         api.bitmap_dimensions.insert(502, (1920, 1080));
@@ -15606,7 +15710,7 @@ mod input_tests {
     #[test]
     fn graph90_58_mode1_keeps_transition_value_separate_from_object_alpha() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.scenario_bootstrapped = true;
 
@@ -15691,7 +15795,7 @@ mod input_tests {
     #[test]
     fn graph90_20_uses_explicit_sprite_handle_and_sprite_getalpha_semantics() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.scenario_bootstrapped = true;
         for (bitmap, key, rgba) in [
@@ -15770,7 +15874,7 @@ mod input_tests {
     #[test]
     fn graph90_5c_materializes_target_mode5_sprite_for_motion() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         activate_backgrounds(&mut api);
         api.configure_screen_size(1280, 720);
@@ -15993,7 +16097,7 @@ mod input_tests {
     #[test]
     fn fresh_sprite_starts_in_target_mode0_and_accepts_primary_replacement() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let bitmap = 1150;
         api.store_graph_image(
@@ -16041,7 +16145,7 @@ mod input_tests {
     #[test]
     fn graph90_57_rejects_bad_handles_and_missing_bitmaps_only_for_bitmap_modes() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let mut create = Vec::new();
         let sprite = match call_graph(&mut api, 0x90, 0x50, &mut create).unwrap() {
@@ -16068,7 +16172,7 @@ mod input_tests {
     #[test]
     fn graph90_57_replaces_mode0_sprite_bitmap_without_losing_display_state() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         for (bitmap, key, width, height) in [
             (1151, "test:sprite-before", 1280, 240),
@@ -16123,7 +16227,7 @@ mod input_tests {
     #[test]
     fn graph90_38_primary_bitmap_property_rebuilds_and_obeys_mode_gating() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         assert!(api.create_bitmap_from_rgb(501, 4, 6, 2, &[255; 4 * 6 * 4]));
         assert!(api.create_bitmap_from_rgb(502, 8, 10, 2, &[255; 8 * 10 * 4]));
@@ -16175,7 +16279,7 @@ mod input_tests {
     fn replaced_projected_sprite_retains_new_bitmap_when_moved_again() {
         for selector in [0x38, 0x57] {
             let manager =
-                ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+                ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
             let mut api = super::RuntimeTraceApi::new(manager);
             api.configure_screen_size(1280, 720);
             for (bitmap, width, height) in [(501, 8, 8), (502, 16, 12)] {
@@ -16235,7 +16339,7 @@ mod input_tests {
     #[test]
     fn graph90_05_captures_only_display_objects_through_its_priority() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         for (id, z, key, rgba) in [
             (10, 100, "test:priority-low", [255, 0, 0, 255]),
@@ -16291,7 +16395,7 @@ mod input_tests {
     #[test]
     fn native_knob_base_position_moves_the_target_layer() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let target = 601;
         api.graph_layers.insert(
@@ -16342,7 +16446,7 @@ mod input_tests {
     #[test]
     fn knob_position_virtual_survives_mode0_primary_bitmap_replacement() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         for (bitmap, key) in [(6201, "knob-thumb-before"), (6202, "knob-thumb-after")] {
             api.store_graph_image(
@@ -16425,7 +16529,7 @@ mod input_tests {
     #[test]
     fn knob_control_pointer_is_not_a_native_parent_and_parenting_the_knob_moves_its_target() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let target = 611;
         api.graph_layers.insert(
@@ -16510,7 +16614,7 @@ mod input_tests {
     #[test]
     fn knob_target_must_not_have_an_owner_and_multiple_knobs_may_reference_it() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let target = 612;
         let real_parent = 613;
@@ -16565,7 +16669,7 @@ mod input_tests {
     #[test]
     fn knob_alpha_virtual_forwards_to_controlled_target_without_faking_membership() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let target = 614;
         api.graph_layers.insert(
@@ -16615,7 +16719,7 @@ mod input_tests {
     #[test]
     fn watched_knob_consumes_mouse_wheel_and_reports_boundary_delta_through_da() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let target = 615;
         api.graph_layers.insert(
@@ -16711,7 +16815,7 @@ mod input_tests {
     #[test]
     fn knob_event_selectors_reach_the_target_confirmed_state_machine() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let first = 0xF000_0001_u32 as i32;
         let second = 0xF000_0002_u32 as i32;
@@ -16761,7 +16865,7 @@ mod input_tests {
     #[test]
     fn knob_draw_enable_propagates_to_the_controlled_thumb_sprite() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let target = 603;
         api.graph_layers.insert(
@@ -16816,7 +16920,7 @@ mod input_tests {
     #[test]
     fn pointer_object_nodes_block_lower_scopes_only_under_the_cursor() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.input_configuration_enabled = 1;
         let object = 605;
@@ -16867,7 +16971,7 @@ mod input_tests {
     #[test]
     fn knob_mouse_capture_drag_changed_and_active_handle_follow_target_manager() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.input_configuration_enabled = 1;
         let target = 604;
@@ -17117,7 +17221,7 @@ mod input_tests {
     #[test]
     fn graph92_9c_rasterizes_config_help_text_into_bitmap_pixels() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.text_state.font_size = 28.0;
         api.text_state.line_height = 36.0;
@@ -17192,7 +17296,7 @@ mod input_tests {
     #[test]
     fn graph90_f6_draws_a_buriko_movie_frame_into_its_destination_bitmap() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let (movie, _) = api
             .graph_buriko_movies
@@ -17245,7 +17349,7 @@ mod input_tests {
             (Tayutama, 0x24, &[10, 4, 20, 0, 0, 0, 150, 120, 9, 0, 0], false),
         ] {
             let manager =
-                ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+                ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
             let mut api = super::RuntimeTraceApi::new(manager);
             api.native_abi = profile.into();
             let window = api.alloc_window_surface(608, 128).unwrap();
@@ -17277,7 +17381,7 @@ mod input_tests {
     #[test]
     fn native_group_uses_tagged_handle_and_preserves_member_ownership() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let object = 602;
         api.graph_layers.insert(
@@ -17358,7 +17462,7 @@ mod input_tests {
     #[test]
     fn group_late_member_attachment_uses_live_animated_position() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let object = api.alloc_window_surface(1280, 240).unwrap();
         api.graph_layers.insert(
@@ -17425,7 +17529,7 @@ mod input_tests {
     #[test]
     fn graph90_32_rejects_out_of_range_alpha_and_missing_objects() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let object = api.alloc_window_surface(320, 180).unwrap();
 
@@ -17453,7 +17557,7 @@ mod input_tests {
     #[test]
     fn graph90_32_accepts_sprite_slot_zero_and_repairs_display_tree_mirror() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
 
         let mut create = Vec::new();
@@ -17480,7 +17584,7 @@ mod input_tests {
     #[test]
     fn graph90_33_propagates_absolute_position_through_target_child_offsets() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let parent = api.alloc_window_surface(320, 180).unwrap();
         let child = api.alloc_window_surface(160, 90).unwrap();
@@ -17557,7 +17661,7 @@ mod input_tests {
     #[test]
     fn graph90_33_uses_group_member_offsets_instead_of_materialized_coordinates() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let object = api.alloc_window_surface(100, 50).unwrap();
 
@@ -17596,7 +17700,7 @@ mod input_tests {
     #[test]
     fn graph90_34_35_39_propagate_only_through_native_member_hierarchy() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let parent = api.alloc_window_surface(320, 180).unwrap();
         let native_member = 0x8000_0042_u32 as i32;
@@ -17652,7 +17756,7 @@ mod input_tests {
     #[test]
     fn graph90_3a_validates_registered_objects_and_reinserts_by_priority() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let first = api.alloc_window_surface(320, 180).unwrap();
         let second = api.alloc_window_surface(320, 180).unwrap();
@@ -17681,7 +17785,7 @@ mod input_tests {
     #[test]
     fn graph90_36_37_copy_offsets_through_children_and_reject_missing_objects() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let parent = api.alloc_window_surface(320, 180).unwrap();
         let Value::Int(child) = call_graph(&mut api, 0x90, 0x50, &mut Vec::new()).unwrap() else {
@@ -17736,7 +17840,7 @@ mod input_tests {
     #[test]
     fn graph91_attached_sprite_keeps_materialized_absolute_position() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let window = api.alloc_window_surface(897, 110).unwrap();
         api.set_graph_object_position(window, 205.0, 612.0);
@@ -17790,7 +17894,7 @@ mod input_tests {
     #[test]
     fn graph91_40_and_graph90_33_share_backml_fixed_position_state() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let bitmap = 412;
         let key = "test:backml-primary".to_string();
@@ -17870,7 +17974,7 @@ mod input_tests {
     #[test]
     fn se_play_and_query_report_the_length_like_sub_4943e0() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let mut header = vec![0u8; 0x40];
         header[0..4].copy_from_slice(&0x40u32.to_le_bytes());
@@ -17915,7 +18019,7 @@ mod input_tests {
     #[test]
     fn graph90_55_aux_bitmap_masks_the_sprite_in_screen_space() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         // 2x1 opaque ARGB sprite bitmap and a 16x2 8-bit mask.
         assert!(api.create_bitmap_from_rgb(600, 2, 1, 2, &[255; 8]));
@@ -17974,7 +18078,7 @@ mod input_tests {
     #[test]
     fn graph90_88_checks_each_corner_like_sub_42b900() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let mut create = vec![Value::Int(100), Value::Int(50)];
         let Value::Int(window) = call_graph(&mut api, 0x90, 0x80, &mut create).unwrap() else {
@@ -18004,7 +18108,7 @@ mod input_tests {
     #[test]
     fn graph90_81_refuses_attached_and_missing_windows() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let mut window = |api: &mut super::RuntimeTraceApi| {
             let mut create = vec![Value::Int(32), Value::Int(32)];
@@ -18030,7 +18134,7 @@ mod input_tests {
         // it. The next question's Window usually gets the same slot; it was
         // drawn over the previous question, which showed around the new one.
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         for (bitmap, key) in [(201, "test:question-a"), (202, "test:question-b")] {
             api.store_graph_image(
@@ -18087,7 +18191,7 @@ mod input_tests {
     #[test]
     fn window_buffers_are_drawn_only_after_graph90_0c() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let mut create = vec![Value::Int(320), Value::Int(180)];
         let window = match call_graph(&mut api, 0x90, 0x80, &mut create).unwrap() {
@@ -18129,7 +18233,7 @@ mod input_tests {
     #[test]
     fn window_constructor_starts_draw_enabled_like_target() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let mut create = vec![Value::Int(320), Value::Int(180)];
         let window = match call_graph(&mut api, 0x90, 0x80, &mut create).unwrap() {
@@ -18166,7 +18270,7 @@ mod input_tests {
     #[test]
     fn graph91_33_preserves_target_fixed_position_fields() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let mut create = vec![Value::Int(320), Value::Int(180)];
         let object = match call_graph(&mut api, 0x90, 0x80, &mut create).unwrap() {
@@ -18197,7 +18301,7 @@ mod input_tests {
     #[test]
     fn graph91_33_applies_target_fixed_position_rounding_policy() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let mut create = vec![Value::Int(320), Value::Int(180)];
         let object = match call_graph(&mut api, 0x90, 0x80, &mut create).unwrap() {
@@ -18243,7 +18347,7 @@ mod input_tests {
     #[test]
     fn issue141_window_background_fill_and_gate_preserve_text() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let mut create = vec![Value::Int(800), Value::Int(600)];
         let Value::Int(window) = call_graph(&mut api, 0x90, 0x80, &mut create).unwrap() else {
@@ -18274,7 +18378,7 @@ mod input_tests {
     #[test]
     fn issue141_message_alignment_is_per_line_and_stable_during_reveal() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let window = 0xb0000000_u32 as i32;
         let mut surface = super::RuntimeSurface::display(window, 800.0, 600.0);
@@ -18308,7 +18412,7 @@ mod input_tests {
     #[test]
     fn window_configuration_uses_cdspobj_alpha_without_surface_double_application() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let mut create = vec![Value::Int(1280), Value::Int(720)];
         let window = match call_graph(&mut api, 0x90, 0x80, &mut create).unwrap() {
@@ -18344,7 +18448,7 @@ mod input_tests {
     #[test]
     fn title_departure_text_cleanup_keeps_bitmap_backing_and_message_text() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let node = |text: &str, screen_attached: bool| RuntimeTextNode {
             text: text.into(),
@@ -18382,7 +18486,7 @@ mod input_tests {
         use super::text_anim::{RuntimeTextStyle, RuntimeTextStyleSpan};
 
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let window = -1_342_177_280;
         api.graph_surfaces
@@ -18445,7 +18549,7 @@ mod input_tests {
     #[test]
     fn formatted_ruby_reserves_the_target_band_without_moving_plain_text() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.graph_defaults
             .text_layout
@@ -18496,7 +18600,7 @@ mod input_tests {
     #[test]
     fn graph92_91_direct_formatted_draw_preserves_ruby_and_style_spans() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let target = 12_345;
         let mut args = vec![
@@ -18548,7 +18652,7 @@ mod input_tests {
         // Wonderful Everyday draws a skipped line at once with Graph92:91
         // into its message window (handle 0xB0000000, priority 117).
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let window = 0xB000_0000_u32 as i32;
         let mut surface = RuntimeSurface::display(window, 1128.0, 200.0);
@@ -18572,7 +18676,7 @@ mod input_tests {
     #[test]
     fn graph92_91_text_beside_another_windows_message_is_drawn_at_its_window_priority() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let window = message_window(&mut api);
         let other = 0xB000_0001_u32 as i32;
@@ -18596,7 +18700,7 @@ mod input_tests {
     #[test]
     fn graph92_91_draws_in_the_colour_and_style_it_is_given() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let target = 12_345;
         // Wonderful Everyday's scrmsg._bp: the text colour setting (black)
@@ -18646,7 +18750,7 @@ mod input_tests {
         layout_suffix: &str,
     ) {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.native_abi = profile.into();
         let window = message_window(&mut api);
@@ -18715,7 +18819,7 @@ mod input_tests {
     #[test]
     fn a_message_continues_the_text_its_window_already_shows() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let window = message_window(&mut api);
         let home = api.surface_text_states[&window];
@@ -18748,7 +18852,7 @@ mod input_tests {
     #[test]
     fn a_reset_or_a_page_feed_starts_a_new_page() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let window = message_window(&mut api);
         let home = api.surface_text_states[&window];
@@ -18788,7 +18892,7 @@ mod input_tests {
     fn legacy_graph91_messages_match_skipped_text_colour_and_shadow() {
         for (selector, disable_shadow) in [(0x90, false), (0x92, false), (0x92, true)] {
             let render = |immediate: bool| {
-                let manager = ethornell_archive::ResourceManager::open_game(
+                let manager = ethornell_vm::archive::ResourceManager::open_game(
                     env!("CARGO_MANIFEST_DIR"),
                 ).unwrap();
                 let mut api = super::RuntimeTraceApi::new(manager);
@@ -18826,7 +18930,7 @@ mod input_tests {
     fn graph91_window_text_preserves_nvl_paragraphs_and_cursor() {
         for selector in [0x91, 0x93] {
             let manager =
-                ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+                ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
             let mut api = super::RuntimeTraceApi::new(manager);
             let window = message_window(&mut api);
             api.surface_text_states.entry(window).or_default().font_size = 24;
@@ -18908,7 +19012,7 @@ mod input_tests {
     #[test]
     fn a_page_feed_clears_the_text_graph92_91_drew_on_the_window() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let window = message_window(&mut api);
         let home = api.surface_text_states[&window];
@@ -18934,7 +19038,7 @@ mod input_tests {
     #[test]
     fn graph92_91_draws_on_its_window_page_at_the_text_cursor() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let window = message_window(&mut api);
         let home = api.surface_text_states[&window];
@@ -18983,7 +19087,7 @@ mod input_tests {
     #[test]
     fn graph92_91_from_a_cursor_in_mid_line_keeps_all_its_glyphs() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let window = 0xB000_0000_u32 as i32;
         api.graph_surfaces
@@ -19009,7 +19113,7 @@ mod input_tests {
     #[test]
     fn graph92_91_leaves_another_windows_message_where_it_is() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let window = message_window(&mut api);
         let other = 0xB000_0001_u32 as i32;
@@ -19029,7 +19133,7 @@ mod input_tests {
     #[test]
     fn graph92_8e_preserves_another_windows_message_after_drawing_the_name_area() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let main = message_window(&mut api);
         let name_area = main + 1;
@@ -19058,7 +19162,7 @@ mod input_tests {
     #[test]
     fn window_messages_keep_their_own_text_when_another_window_shows_a_message() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let windows = [
             0xB000_0003_u32 as i32,
@@ -19137,7 +19241,7 @@ mod input_tests {
     #[test]
     fn wave_master_ii_icon_batches_restore_the_bound_xrgb_background() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.native_abi = ethornell_vm::NativeAbiProfile::WaveMaster2.into();
         let window = api.alloc_window_surface(8, 4).unwrap();
@@ -19161,7 +19265,7 @@ mod input_tests {
     #[test]
     fn graph_icon_batch_rebuilds_window_backing_in_record_order() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let window = 0xB000_0000_u32 as i32;
         api.graph_surfaces
@@ -19230,7 +19334,7 @@ mod input_tests {
     #[test]
     fn native_surface_retains_and_renders_released_bitmap_backing() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let bitmap = 11;
         let surface = 0xB000_0000_u32 as i32;
@@ -19346,7 +19450,7 @@ mod input_tests {
     #[test]
     fn alpha_mask_conversion_uses_second_argument_as_source() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let destination = 21;
         let source = 22;
@@ -19379,7 +19483,7 @@ mod input_tests {
     #[test]
     fn preload_store_follows_graph92_14_90_c7_and_92_15() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.store_graph_image(
             "Data.arc:pic".to_string(),
@@ -19451,7 +19555,7 @@ mod input_tests {
         let font = super::snapshot::load_default_font().unwrap();
         let _font_session = super::snapshot::enter_font_session(&font);
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let bitmap = 41;
         api.recreate_native_bitmap(bitmap, 320, 96, 2);
@@ -19490,7 +19594,7 @@ mod input_tests {
     #[test]
     fn graph91_9c_backlog_text_is_committed_to_bitmap_pixels() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let bitmap = 1833;
         api.recreate_native_bitmap(bitmap, 1175, 172, 2);
@@ -19531,7 +19635,7 @@ mod input_tests {
     #[test]
     fn font_override_does_not_clobber_persistent_ruby_style_globals() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let mut ruby_style = vec![
             Value::Int(0),
@@ -19593,7 +19697,7 @@ mod input_tests {
     #[test]
     fn bootstrap_canvas_matches_the_initial_display_mode_until_a_script_changes_it() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         super::NativeRuntimeProfile::default().configure_api(&mut api);
         assert_eq!(api.display_mode_size(), (800, 600));
@@ -19615,7 +19719,7 @@ mod input_tests {
     #[test]
     fn window_resolution_changes_preserve_the_display_mode_canvas() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         for (width, height) in [(960, 540), (1920, 1080), (1280, 720)] {
             // Sys81:64 reaches the host through SysApi (the VM pops it).
@@ -19658,7 +19762,7 @@ mod input_tests {
     #[test]
     fn display_toggle_runs_on_the_frame_step_only_while_keys_are_enabled() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         super::toggle_native_display_mode(&mut api);
         api.sync_host_window_state(true, false);
@@ -19676,7 +19780,7 @@ mod input_tests {
     #[test]
     fn message_bitmap_transparency_preserves_straight_rgb() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.store_runtime_bitmap(
             1151,
@@ -19713,7 +19817,7 @@ mod input_tests {
     #[test]
     fn bitmap_tile_composition_preserves_the_allocated_destination_canvas() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let destination = 30;
         let source = 31;
@@ -19756,7 +19860,7 @@ mod input_tests {
     #[test]
     fn mode128_format1_to_format2_does_not_leak_source_fourth_byte_as_alpha() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let source = 1151;
         let destination = 1262;
@@ -19822,7 +19926,7 @@ mod input_tests {
         archive.extend(image);
         std::fs::write(root.join("ui.arc"), archive).unwrap();
 
-        let manager = ethornell_archive::ResourceManager::open_game(&root).unwrap();
+        let manager = ethornell_vm::archive::ResourceManager::open_game(&root).unwrap();
         let entry = manager.find_in_archive("ui.arc", "sheet").unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         assert!(api.load_graph_image_resource(101, "ui.arc", "sheet"));
@@ -19871,7 +19975,7 @@ mod input_tests {
     #[test]
     fn cached_resource_load_preserves_recovered_native_bitmap_format() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let key = "cached.arc:format1".to_string();
         api.store_graph_image(
@@ -19892,7 +19996,7 @@ mod input_tests {
     #[test]
     fn bitmap_zero_load_clone_and_cache_only_lookup_preserve_pixels() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let pixels = DecodedImage {
             width: 2,
@@ -19924,7 +20028,7 @@ mod input_tests {
     #[test]
     fn clearing_message_window_preserves_font_and_restores_valid_origin() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let window = api.alloc_window_surface(1280, 206).unwrap();
         let surface = api.graph_surfaces.get_mut(&window).unwrap();
@@ -19988,7 +20092,7 @@ mod input_tests {
             )
         };
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let (text, halo) = (1429, 1431);
         let mut glyph = DecodedImage {
@@ -20036,7 +20140,7 @@ mod input_tests {
         // logwnd._bp: 92:1B(B, X, 1), then B blended over X at (-8, -8) with
         // transparency 64 (90:18 mode 1). The stub drew nothing.
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let (text, halo) = (1429, 1431);
         let mut glyph = DecodedImage {
@@ -20095,7 +20199,7 @@ mod input_tests {
     #[test]
     fn graph90_11_replaces_stale_same_handle_bitmap_storage() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let bitmap = 128;
         let stale_key = format!("runtime:bitmap:{bitmap}");
@@ -20143,7 +20247,7 @@ mod input_tests {
     #[test]
     fn cloned_bitmaps_own_independent_pixel_storage() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let source = 40;
         let destination = 41;
@@ -20190,7 +20294,7 @@ mod input_tests {
     #[test]
     fn transition_nodes_keep_text_drawn_into_runtime_bitmaps() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let run = RuntimeTextNode {
             text: "history text".into(),
@@ -20231,7 +20335,7 @@ mod input_tests {
     #[test]
     fn surface_control_layers_keep_bitmap_text_on_the_same_surface() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let surface = 20_007;
         let bitmap = 1856;
@@ -20321,7 +20425,7 @@ mod input_tests {
     #[test]
     fn base_icon_hover_uses_dedicated_resource_and_keeps_layer_identity() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let surface = 20_008;
         let normal = 1900;
@@ -20432,7 +20536,7 @@ mod input_tests {
     #[test]
     fn native_icon_hit_test_follows_materialized_child_sprite_bounds() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let surface = 20_009;
         let bitmap = 1903;
@@ -20501,7 +20605,7 @@ mod input_tests {
     #[test]
     fn extended_icon_virtual_hit_uses_bitmap_intrinsic_size_not_descriptor_size() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let surface = 20_022;
         let object = 92;
@@ -20585,7 +20689,7 @@ mod input_tests {
     #[test]
     fn extended_current_selection_exclusion_falls_through_to_underlying_item() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let surface = 20_024;
         let object = 95;
@@ -20673,7 +20777,7 @@ mod input_tests {
     #[test]
     fn extended_icon_explicit_mask_rejects_transparent_coverage_and_falls_through() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let surface = 20_025;
         let object = 96;
@@ -20776,7 +20880,7 @@ mod input_tests {
     #[test]
     fn icon_item_with_mask_minus_two_is_never_hit() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let surface = 20_026;
         let object = 97;
@@ -20840,7 +20944,7 @@ mod input_tests {
     #[test]
     fn graph91_bb_toggles_materialized_extended_child_enabled_gate() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let surface = 20_025;
         let object = 96;
@@ -20937,7 +21041,7 @@ mod input_tests {
 
     fn icon_flag_test_api() -> (super::RuntimeTraceApi, i32, i32) {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let visible_bitmap = 1919;
         let hidden_bitmap = 1920;
@@ -21204,7 +21308,7 @@ mod input_tests {
     #[test]
     fn processors_sharing_window_keep_independent_virtual_children() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let surface = 20_023;
         let object_a = 93;
@@ -21326,7 +21430,7 @@ mod input_tests {
         // only the processor. The layout's icons stayed at their first
         // positions under the scrolled ones: entries showed twice, overlapping.
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let surface = 20_024;
         let object = 95;
@@ -21396,7 +21500,7 @@ mod input_tests {
     #[test]
     fn native_mouse_press_routes_real_item_before_overlapping_no_item_processor() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let button_surface = 20_024;
         let fallback_surface = 20_025;
@@ -21522,7 +21626,7 @@ mod input_tests {
     #[test]
     fn extended_release_timed_item_activates_on_mouse_release() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let surface = 20_030;
         let object = 101;
@@ -21665,7 +21769,7 @@ mod input_tests {
         // enabled but no pointer selection, root+0x1C set.
         for select_on_activation in [1, 0] {
             let manager =
-                ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+                ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
             let mut api = super::RuntimeTraceApi::new(manager);
             let surface = 20_031;
             let object = 102;
@@ -21753,7 +21857,7 @@ mod input_tests {
     #[test]
     fn extended_release_timed_item_cancels_when_released_outside() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let surface = 20_031;
         let object = 102;
@@ -21834,7 +21938,7 @@ mod input_tests {
     #[test]
     fn native_mouse_press_selects_only_one_no_item_fallback_scope() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let lower_surface = 20_026;
         let upper_surface = 20_027;
@@ -21917,7 +22021,7 @@ mod input_tests {
     #[test]
     fn native_icon_partial_materialization_retries_missing_sibling() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let surface = 20_019;
         let object = 89;
@@ -22035,7 +22139,7 @@ mod input_tests {
     #[test]
     fn compact_icon_unresolved_item_is_retained_and_materializes_later() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let surface = 20_020;
         let object = 90;
@@ -22103,7 +22207,7 @@ mod input_tests {
     #[test]
     fn compact_icon_selected_resource_supplies_configure_time_geometry() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let surface = 20_021;
         let object = 91;
@@ -22160,7 +22264,7 @@ mod input_tests {
     #[test]
     fn configured_icon_children_follow_disabled_and_transparent_parent_window() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let surface = 20_010;
         let object = 79;
@@ -22241,7 +22345,7 @@ mod input_tests {
     #[test]
     fn native_sgmsgwnd_layers_are_not_hidden_by_compatibility_key_filters() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         for (layer_id, key) in [
             (31_001, "sysgrp.arc:SGMsgWnd800000"),
@@ -22282,7 +22386,7 @@ mod input_tests {
     #[test]
     fn native_auto_advance_uses_the_same_press_release_path_as_real_input() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.scenario_bootstrapped = true;
         api.native_message_active = true;
@@ -22313,7 +22417,7 @@ mod input_tests {
     #[test]
     fn graph90_97_sets_the_auto_advance_a_waiting_message_reads() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         // Wonderful Everyday starts each line with Graph90:97(auto, speed);
         // its auto button calls Graph90:97(1, 0) while a line waits.
@@ -22341,7 +22445,7 @@ mod input_tests {
     #[test]
     fn base_icon_hover_bf_event_is_destructive_and_press_uses_bc_state() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
 
         let mut input = super::graph_input::RuntimeGraphInputObject::new(0);
@@ -22440,7 +22544,7 @@ mod input_tests {
     #[test]
     fn pointer_selection_and_pointer_activation_are_independent_group_flags() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
 
         let mut input = super::graph_input::RuntimeGraphInputObject::new(0);
@@ -22519,7 +22623,7 @@ mod input_tests {
     #[test]
     fn effector_create_has_zero_arguments_and_returns_a_tagged_handle() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let mut stack = vec![Value::Int(0x1234_5678)];
 
@@ -22557,7 +22661,7 @@ mod input_tests {
     #[test]
     fn default_runtime_trace_api_never_presents_native_dialogs() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
 
         assert_eq!(
@@ -22659,7 +22763,7 @@ mod window_release_tests {
     #[test]
     fn a_released_window_takes_its_text_and_frees_its_slot() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = RuntimeTraceApi::new(manager);
         for _ in 0..20 {
             let window = api
@@ -22738,7 +22842,7 @@ mod runtime_input_queue_tests {
     #[test]
     fn scoped_input_events_accumulate_and_drain_per_descriptor() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = RuntimeTraceApi::new(manager);
         ethornell_vm::SysApi::register_input_scope(&mut api, 7);
 
@@ -22771,7 +22875,7 @@ mod runtime_input_queue_tests {
     #[test]
     fn scoped_keyboard_queries_follow_the_target_priority_chain() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = RuntimeTraceApi::new(manager);
         ethornell_vm::SysApi::register_input_scope(&mut api, 7);
         ethornell_vm::SysApi::register_input_scope(&mut api, 9);
@@ -22796,7 +22900,7 @@ mod runtime_input_queue_tests {
         assert_eq!(motion.point_for_step(1), (6, 6));
         assert_eq!(motion.point_for_step(3), (0, -1));
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         (api.screen_width, api.screen_height) = (1280, 720);
         (api.window_surface_width, api.window_surface_height) = (1280, 720);
@@ -22810,7 +22914,7 @@ mod runtime_input_queue_tests {
     #[test]
     fn cursor_motion_ticks_to_target_and_cancels_after_external_displacement() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = RuntimeTraceApi::new(manager);
         api.screen_width = 1280;
         api.screen_height = 720;
@@ -22831,7 +22935,7 @@ mod runtime_input_queue_tests {
     #[test]
     fn cursor_idle_timeout_uses_the_shared_frame_and_input_paths() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = RuntimeTraceApi::new(manager);
 
         let mut enable = ethornell_vm::NativeCallFrame::new(
@@ -22874,7 +22978,7 @@ mod runtime_input_queue_tests {
     #[test]
     fn cursor_visibility_query_returns_old_latch_then_refreshes_when_unbound() {
         let manager =
-            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = RuntimeTraceApi::new(manager);
 
         assert!(api.query_cursor_visibility_latch(true));
@@ -23442,16 +23546,16 @@ fn apply_headless_input_event(api: &mut RuntimeTraceApi, event: HeadlessInputEve
     apply_runtime_input_event(api, runtime_event);
 }
 
-fn empty_bp_program(name: String) -> ethornell_script::BpProgram {
+fn empty_bp_program(name: String) -> ethornell_vm::script::BpProgram {
     let mut labels = HashMap::new();
     labels.insert(0x10, 0);
-    ethornell_script::BpProgram {
+    ethornell_vm::script::BpProgram {
         script_name: Some(name),
         functions: std::sync::Arc::new(Vec::new()),
         strings: std::sync::Arc::new(Vec::new()),
-        instructions: std::sync::Arc::new(vec![ethornell_script::BpInstruction {
+        instructions: std::sync::Arc::new(vec![ethornell_vm::script::BpInstruction {
             offset: 0x10,
-            opcode: ethornell_script::BpOpcode::Known {
+            opcode: ethornell_vm::script::BpOpcode::Known {
                 code: 0x17,
                 name: "ret",
             },
@@ -24476,7 +24580,7 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
         }
         runtime_file_path_from_root(&self.manager, &self.native_root, path)
             .as_deref()
-            .is_some_and(ethornell_core::directory_is_readable_and_writable)
+            .is_some_and(ethornell_vm::core::directory_is_readable_and_writable)
     }
     fn begin_host_request(
         &mut self,
@@ -24935,7 +25039,7 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
     }
 
     fn user_ui_language(&mut self) -> i32 {
-        use ethornell_archive::ArchiveLanguage;
+        use ethornell_vm::archive::ArchiveLanguage;
         if let Some(language) = self.manager.archive_language() {
             return match language {
                 ArchiveLanguage::Japanese => 0x0411,
@@ -26254,7 +26358,7 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
         self.write_file_bytes("BGI.gdb", &bytes)
     }
 
-    fn load_program(&mut self, archive: &str, file: &str) -> Option<ethornell_script::BpProgram> {
+    fn load_program(&mut self, archive: &str, file: &str) -> Option<ethornell_vm::script::BpProgram> {
         if self.has_cached_bp_program(archive, file) {
             tracing::debug!(archive, file, "LoadProgram");
         } else {
@@ -26269,7 +26373,7 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
         archive: &str,
         file: &str,
         params: &[ethornell_vm::Value],
-    ) -> Option<ethornell_script::BpProgram> {
+    ) -> Option<ethornell_vm::script::BpProgram> {
         if self.has_cached_bp_program(archive, file) {
             tracing::debug!(archive, file, ?params, "LoadProgramEx");
         } else {
@@ -27007,8 +27111,12 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
                 return Ok(ethornell_vm::Value::None);
             }
             (0x80, 0x65) => {
+                let variants = self.native_abi.variants;
+                if variants.stop_audio_on_minimize || self.native_abi.system == ethornell_vm::NativeAbiProfile::Legacy163 {
+                    self.stop_playback_on_minimize();
+                }
                 self.pending_window_minimize = true;
-                self.window_minimize_latch = true;
+                self.window_minimize_latch = !variants.early_window;
                 self.pending_input_state = None;
                 self.pending_input_descriptor = None;
                 self.pending_click = None;
@@ -27862,11 +27970,11 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
         let key = self.native_sound_tick;
         if format == 0 {
             // sub_46A320 (CompressedBG v1).
-            return Ok(ethornell_image::encode_cbg_v1(&header, &pixels, key));
+            return Ok(ethornell_vm::image::encode_cbg_v1(&header, &pixels, key));
         }
         // sub_4A1930 (CompressedBG v2); its self-check failing is status 3,
         // reported as -2 ("エンコードに失敗しました").
-        ethornell_image::encode_cbg_v2(&header, &pixels, parameter as u32, key)
+        ethornell_vm::image::encode_cbg_v2(&header, &pixels, parameter as u32, key)
             .ok_or(0xFFFF_FFFEu32 as i32)
     }
 
@@ -32083,10 +32191,10 @@ fn pop_string_value(stack: &mut Vec<ethornell_vm::Value>) -> Option<String> {
 /// sub_401C10 on an image buffer: the bitmap format of a CBG file or of a
 /// raw image (16-byte header: width, height, bpp).
 fn image_buffer_format(bytes: &[u8]) -> i32 {
-    if let Ok(metadata) = ethornell_image::parse_cbg_metadata(bytes) {
+    if let Ok(metadata) = ethornell_vm::image::parse_cbg_metadata(bytes) {
         return metadata.native_bitmap_format().unwrap_or(2);
     }
-    if let Some(format) = ethornell_image::raw_bgi_native_bitmap_format(bytes) {
+    if let Some(format) = ethornell_vm::image::raw_bgi_native_bitmap_format(bytes) {
         return format;
     }
     match bytes
@@ -32335,7 +32443,7 @@ fn find_runtime_resource(
     manager: &ResourceManager,
     archive: &str,
     file: &str,
-) -> Option<ethornell_archive::ResourceEntry> {
+) -> Option<ethornell_vm::archive::ResourceEntry> {
     let archive = archive.trim();
     if is_empty_archive_arg(archive) {
         (!file.trim().is_empty())
@@ -32359,7 +32467,7 @@ fn find_wildcard_archive_resource(
     manager: &ResourceManager,
     archive: &str,
     file: &str,
-) -> Option<ethornell_archive::ResourceEntry> {
+) -> Option<ethornell_vm::archive::ResourceEntry> {
     if !archive.to_ascii_lowercase().contains("xxx") {
         return None;
     }
@@ -33001,7 +33109,7 @@ mod save_repro;
 
 #[cfg(test)]
 mod selector_audit {
-    use ethornell_script::{BpInstruction, BpOpcode};
+    use ethornell_vm::script::{BpInstruction, BpOpcode};
     use ethornell_vm::{Value, Vm};
 
     /// Sends every selector registered in the target dispatch tables through
@@ -33038,14 +33146,14 @@ mod selector_audit {
             .unwrap_or_default();
         for (group, name) in groups {
             for id in 0..=255u16 {
-                let Some(abi) = ethornell_script::native_abi::lookup(group, id) else {
+                let Some(abi) = ethornell_vm::script::native_abi::lookup(group, id) else {
                     continue;
                 };
                 if !only.is_empty() && !only.contains(&(group, id)) {
                     continue;
                 }
                 let manager =
-                    ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR"))
+                    ethornell_vm::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR"))
                         .unwrap();
                 let mut api = super::RuntimeTraceApi::new(manager);
                 let mut vm = Vm::new();

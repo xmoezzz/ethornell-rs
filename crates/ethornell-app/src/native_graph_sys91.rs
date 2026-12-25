@@ -11,7 +11,7 @@ mod raster_option_abi_tests {
     #[test]
     fn raster_option_native_abis_preserve_operand_order_and_result_contract() {
         let manager = ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
-        let program = ethornell_script::parse_bp_program(Some("raster-options".into()), &[0x91, 0x0a, 0x17]);
+        let program = ethornell_vm::script::parse_bp_program(Some("raster-options".into()), &[0x91, 0x0a, 0x17]);
         for profile in [NativeAbiProfile::Anipani, NativeAbiProfile::HoukagoFd, NativeAbiProfile::Modern] {
             let mut api = RuntimeTraceApi::new(manager.clone());
             for (key, value, accepted) in [

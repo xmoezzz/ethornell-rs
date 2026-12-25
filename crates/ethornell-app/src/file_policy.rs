@@ -441,14 +441,14 @@ impl FilePolicy {
         Ok(dir)
     }
     #[cfg(all(test, unix))]
-    pub fn open_manager(&self) -> ethornell_core::Result<ethornell_archive::ResourceManager> {
+    pub fn open_manager(&self) -> ethornell_vm::core::Result<ethornell_vm::archive::ResourceManager> {
         self.open_manager_with_encoding(encoding_rs::SHIFT_JIS)
     }
 
     pub fn open_manager_with_encoding(
         &self,
         encoding: &'static encoding_rs::Encoding,
-    ) -> ethornell_core::Result<ethornell_archive::ResourceManager> {
+    ) -> ethornell_vm::core::Result<ethornell_vm::archive::ResourceManager> {
         #[cfg(any(feature="nfs",feature="smb"))]
         if let Some(net)=&self.network {return net.manager(&self.resource, encoding);}
 
@@ -467,8 +467,8 @@ impl FilePolicy {
                 let mut file = file.try_clone()?;
                 let mut header = [0u8; 12];
                 let read = file.read(&mut header)?;
-                if ethornell_archive::detect_archive_format_from_bytes(&header[..read])
-                    == ethornell_archive::ArchiveFormat::Unknown
+                if ethornell_vm::archive::detect_archive_format_from_bytes(&header[..read])
+                    == ethornell_vm::archive::ArchiveFormat::Unknown
                 {
                     return Ok(());
                 }
@@ -484,10 +484,10 @@ impl FilePolicy {
             },
         )?;
         files.sort_by(|a, b| a.0.cmp(&b.0));
-        ethornell_archive::ResourceManager::from_authorized_files_with_encoding(
+        ethornell_vm::archive::ResourceManager::from_authorized_files_with_encoding(
             self.resource.clone(),
             files,
-            ethornell_archive::ResourceBudget::android(),
+            ethornell_vm::archive::ResourceBudget::android(),
             encoding,
         )
     }
@@ -1007,8 +1007,8 @@ impl FilePolicy {
     pub fn open_manager_with_encoding(
         &self,
         _encoding: &'static encoding_rs::Encoding,
-    ) -> ethornell_core::Result<ethornell_archive::ResourceManager> {
-        Err(ethornell_core::EthornellError::Io(io::Error::new(
+    ) -> ethornell_vm::core::Result<ethornell_vm::archive::ResourceManager> {
+        Err(ethornell_vm::core::EthornellError::Io(io::Error::new(
             io::ErrorKind::Unsupported,
             "restricted host IO unsupported",
         )))
@@ -1244,7 +1244,7 @@ mod tests {
             assert_eq!(api.load_file_bytes("bgi-resource\\", "UserData/slot.sud").unwrap(), b"session save");
             for (id, expected) in [(0x34, 1), (0x35, 12)] {
                 let code = [0x80, id, 0x17];
-                let program = ethornell_script::parse_bp_program(Some("saved-file-query".into()), &code);
+                let program = ethornell_vm::script::parse_bp_program(Some("saved-file-query".into()), &code);
                 let mut vm = ethornell_vm::Vm::new();
                 vm.start(&program);
                 vm.stack = vec![Value::Int(0), Value::Str("bgi-resource\\UserData/slot.sud".into())];
@@ -1371,7 +1371,7 @@ mod tests {
         let manager = p.open_manager().unwrap();
         assert_eq!(
             manager.limits(),
-            ethornell_archive::ResourceBudget::android()
+            ethornell_vm::archive::ResourceBudget::android()
         );
         let mut api = super::super::RuntimeTraceApi::new_with_native_root(
             manager.clone(),

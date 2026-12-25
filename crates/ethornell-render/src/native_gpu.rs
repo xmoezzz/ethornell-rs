@@ -2,8 +2,8 @@
 //! synchronous command ABI; no framebuffer is composited or scaled on the CPU.
 use crate::{FontFallback, FontProvider, TextureId, shared::*};
 use ab_glyph::FontArc;
-use ethornell_core::{EthornellError, Result};
-use ethornell_image::DecodedImage;
+use ethornell_vm::core::{EthornellError, Result};
+use ethornell_vm::image::DecodedImage;
 use std::{
     collections::{BTreeMap, BTreeSet},
     marker::PhantomData,

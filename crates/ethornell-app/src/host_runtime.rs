@@ -1055,10 +1055,10 @@ impl RuntimeEngine {
         encoding: GameEncodings,
     ) -> Result<Self> {
         let (profile, pending_api_profile) = confirmed_native_profile(&manager, script, bytes)?;
-        let program = ethornell_script::parse_bp_program_with_layout(
+        let program = ethornell_vm::script::parse_bp_program_with_abi(
             Some(script.into()),
             bytes,
-            profile.abi.bp,
+            profile.abi,
             profile.getchar_layout(),
         );
         let mut vm = ethornell_vm::Vm::with_main_thread_regions(
@@ -1232,7 +1232,7 @@ mod tests {
     #[ignore = "requires ETHORNELL_RESTRICTED_REPRO_GAME; private temporary user root"]
     #[cfg(unix)]
     fn authorized_sample_restricted_startup() {
-        ethornell_core::init_tracing();
+        ethornell_vm::core::init_tracing();
         let resource =
             PathBuf::from(std::env::var_os("ETHORNELL_RESTRICTED_REPRO_GAME").expect("game copy"));
         let expected_notice = std::env::var("ETHORNELL_RESTRICTED_REPRO_ACK_MESSAGE")
@@ -1350,7 +1350,7 @@ mod tests {
     #[cfg(all(unix, debug_assertions))]
     fn authorized_sample_restricted_vm_baseline() {
         if std::env::var_os("ETHORNELL_RESTRICTED_TRACE").is_some() {
-            ethornell_core::init_tracing();
+            ethornell_vm::core::init_tracing();
         }
         let resource = PathBuf::from(
             std::env::var_os("ETHORNELL_RESTRICTED_REPRO_GAME")
@@ -1386,7 +1386,7 @@ mod tests {
                 for frame in 0..frames {
                     if frame==1950 && std::env::var_os("ETHORNELL_RESTRICTED_INVOKE_SAVE").is_some(){
                         let bytes=host.runtime.api.manager.read_decoded_from_archive("sysprg.arc",if std::env::var_os("ETHORNELL_RESTRICTED_INVOKE_ENCODE").is_some(){"encdusdt._bp"}else{"usdtwnd._bp"})?;
-                        let p=ethornell_script::parse_bp_program(Some("local-only-direct-usdtwnd".into()),&bytes);
+                        let p=ethornell_vm::script::parse_bp_program(Some("local-only-direct-usdtwnd".into()),&bytes);
                         host.runtime.vm.diagnostic_start_with_initialized_framework(&p);host.runtime.vm.stack=vec![ethornell_vm::Value::Int(0),ethornell_vm::Value::Int(1)];
                     }
                     if frame==2010 && std::env::var_os("ETHORNELL_RESTRICTED_TRACE").is_some(){for (&id,obj) in &host.runtime.api.graph_input_objects {eprintln!("local-only INPUT object={id} layer={} running={} desc={:?} hover={:?} savehit={:?}",obj.layer,obj.is_running(),obj.descriptor,obj.hovered,host.runtime.api.hit_test_graph_input_object(id,(650.0,705.0)));}}
@@ -1549,7 +1549,7 @@ mod tests {
     #[cfg(unix)]
     fn required_file_prompt_rechecks_on_retry_and_skips_when_present() {
         let (root, mut host) = minimal_host("retry");
-        let program = ethornell_script::parse_bp_program(Some("retry".into()), &[0x80, 0x3C]);
+        let program = ethornell_vm::script::parse_bp_program(Some("retry".into()), &[0x80, 0x3C]);
         let run = |host: &mut HostRuntime, file: &str| {
             host.runtime.vm.start(&program);
             host.runtime.vm.stack = vec![
@@ -1729,7 +1729,7 @@ mod tests {
     fn host_confirmation_is_a_real_vm_continuation_not_a_default_answer() {
         let mut api = api();
         let mut vm = Vm::new();
-        let program = ethornell_script::parse_bp_program(Some("confirmation".into()), &[0x78]);
+        let program = ethornell_vm::script::parse_bp_program(Some("confirmation".into()), &[0x78]);
         vm.start(&program);
         vm.stack = vec![Value::Str("continue?".into()), Value::Int(0)];
         let report = vm.run_loaded(&mut api, &VmRunOptions::default());

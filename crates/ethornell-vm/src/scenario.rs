@@ -1,5 +1,5 @@
 use crate::{Value, Vm, VmResult};
-use ethornell_script::bcs::{BcsCommand, BcsProgram, BcsValue, parse_bcs_with_encoding};
+use crate::script::bcs::{BcsCommand, BcsProgram, BcsValue, parse_bcs_with_encoding};
 
 const BCS_RET_OPCODE: u32 = 0x1b;
 const SCRIPT_CODE_BASE_SLOT: u32 = 0x0004_ca78;
@@ -94,7 +94,7 @@ impl Vm {
         script_name: &str,
         base: u32,
         total_len: usize,
-        program: &ethornell_script::bcs::BcsProgram,
+        program: &crate::script::bcs::BcsProgram,
     ) {
         let base = self.memory_addr(base);
         self.loaded_bcs_ranges

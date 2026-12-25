@@ -1,7 +1,5 @@
-#![cfg_attr(target_os = "vita", feature(stdarch_arm_neon_intrinsics))]
-
 use byteorder::{ByteOrder, LittleEndian, ReadBytesExt};
-use ethornell_core::{EthornellError, Result};
+use crate::core::{EthornellError, Result};
 use serde::Serialize;
 use std::io::Cursor;
 use std::path::Path;

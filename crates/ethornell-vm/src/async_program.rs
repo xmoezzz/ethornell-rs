@@ -4,7 +4,7 @@ use crate::{
     ADDRESS_MASK, GraphApi, HEAP_MEMORY_BASE, LOCAL_MEMORY_BASE, SoundApi, SysApi, Value, Vm,
     VmRunOptions, VmStopReason,
 };
-use ethornell_script::BpProgram;
+use crate::script::BpProgram;
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -1039,7 +1039,7 @@ mod tests {
 
     #[test]
     fn child_threads_borrow_locals_without_keeping_idle_windows() {
-        let program = ethornell_script::parse_bp_program(None, &[0x17]);
+        let program = crate::script::parse_bp_program(None, &[0x17]);
         let mut root = Vm::new();
         root.start(&program);
         let local = LOCAL_MEMORY_BASE as usize;
@@ -1080,7 +1080,7 @@ mod tests {
     #[test]
     fn new_async_thread_installs_code_without_a_full_process_buffer() {
         let code = [0x02, 1, 2, 3, 4, 0x17];
-        let program = ethornell_script::parse_bp_program(None, &code);
+        let program = crate::script::parse_bp_program(None, &code);
         let mut root = Vm::new();
         root.start_async_program_with_args(Value::Program(Arc::new(program)), Vec::new(), false)
             .unwrap();
@@ -1109,7 +1109,7 @@ mod tests {
         let indexed = root.read_int(indexed_slot, 2).unwrap();
         root.sys_indexed_record_push(indexed, source).unwrap();
 
-        let program = ethornell_script::parse_bp_program(None, &[0x17]);
+        let program = crate::script::parse_bp_program(None, &[0x17]);
         root.start_async_program_with_args(Value::Program(Arc::new(program)), Vec::new(), false)
             .unwrap();
         let mut child = root.async_tasks.pop().unwrap().vm;
@@ -1141,7 +1141,7 @@ mod tests {
         let last = root.global_user_data.len() - 1;
         root.global_user_data[0] = 0x12;
         root.global_user_data[last] = 0x34;
-        let program = ethornell_script::parse_bp_program(None, &[0x17]);
+        let program = crate::script::parse_bp_program(None, &[0x17]);
         root.start_async_program_with_args(Value::Program(Arc::new(program)), Vec::new(), false)
             .unwrap();
         let mut child = root.async_tasks.pop().unwrap().vm;

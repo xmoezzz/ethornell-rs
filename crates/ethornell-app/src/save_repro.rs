@@ -20,9 +20,9 @@ fn bitmap_reload_repro() {
     let fresh = api.graph_bitmap_image(3).unwrap();
     if let Some(path) = std::env::var_os("ETHORNELL_HEADLESS_SNAPSHOT") {
         let path = PathBuf::from(path);
-        ethornell_image::write_rgba_png(&reloaded, &path).unwrap();
+        ethornell_vm::image::write_rgba_png(&reloaded, &path).unwrap();
         let stem = path.file_stem().unwrap().to_string_lossy();
-        ethornell_image::write_rgba_png(&fresh, &path.with_file_name(format!("{stem}-fresh.png")))
+        ethornell_vm::image::write_rgba_png(&fresh, &path.with_file_name(format!("{stem}-fresh.png")))
             .unwrap();
     }
     assert_eq!(
@@ -44,7 +44,7 @@ fn bitmap_reload_repro() {
 #[test]
 #[ignore = "requires ETHORNELL_REPRO_GAME pointing to a SenmomoFD game copy"]
 fn raw_bgi_grayscale_resource_loads_with_native_format_three() {
-    ethornell_core::init_tracing();
+    ethornell_vm::core::init_tracing();
     let root = PathBuf::from(std::env::var_os("ETHORNELL_REPRO_GAME").expect("game copy"));
     let manager = ResourceManager::open_game(&root).unwrap();
     let mut api = RuntimeTraceApi::new_with_native_root(manager, root);
@@ -67,7 +67,7 @@ fn raw_bgi_grayscale_resource_loads_with_native_format_three() {
 #[test]
 #[ignore = "requires a writable copy of a game via ETHORNELL_REPRO_GAME"]
 fn game_input_repro() {
-    ethornell_core::init_tracing();
+    ethornell_vm::core::init_tracing();
     let font = snapshot::load_default_font().unwrap();
     let _font_session = snapshot::enter_font_session(&font);
     let root = PathBuf::from(std::env::var_os("ETHORNELL_REPRO_GAME").expect("game copy"));

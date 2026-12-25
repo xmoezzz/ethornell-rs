@@ -472,7 +472,7 @@ impl RuntimeTraceApi {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ethornell_script::parse_bp_program;
+    use ethornell_vm::script::parse_bp_program;
     use ethornell_vm::{
         GraphInputDescriptor, GraphInputGroup, GraphInputRegion, NativeAbiProfile, Vm,
         VmRunOptions, VmStopReason,
@@ -490,7 +490,7 @@ mod tests {
             api.native_abi = profile.into();
             let mut vm = Vm::new();
             vm.set_native_abi(api.native_abi);
-            let program = ethornell_script::parse_bp_program_profile(None, &[
+            let program = ethornell_vm::script::parse_bp_program_profile(None, &[
                 0, 123, 0x91, 0xfa, 0x91, 0xf9, 0, 42, 0x91, 0xfb,
                 0, 0, 0, 7, 0x92, 0x94, 0x17,
             ], profile);

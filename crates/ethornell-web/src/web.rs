@@ -1,7 +1,7 @@
 use ethornell_app::hosted_files::{self, ResourceFiles, UserStore};
 use ethornell_app::host_runtime::{HostConfig, HostRuntime};
-use ethornell_archive::ArchiveSource;
-use ethornell_core::clock::{self, WallTime};
+use ethornell_vm::archive::ArchiveSource;
+use ethornell_vm::core::clock::{self, WallTime};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::time::Duration;
