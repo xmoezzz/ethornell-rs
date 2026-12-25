@@ -1014,6 +1014,18 @@ struct HuffmanTree {
     lut: Box<[u32; CBG_LUT_SIZE]>,
 }
 
+// A v1 lookup can emit up to four bytes from the next 12 bits
+const V1_PREFIX_BITS: u32 = 12;
+
+// Eight-byte entries allow a single scaled index into the table
+#[derive(Clone, Copy, Default)]
+#[repr(align(4))]
+struct V1Prefix {
+    bytes: [u8; 4],
+    len: u8,
+    bits: u8,
+}
+
 impl HuffmanTree {
     fn build_lut(nodes: &[HuffmanNode]) -> Box<[u32; CBG_LUT_SIZE]> {
         let mut lut = Box::new([CBG_LUT_INVALID; CBG_LUT_SIZE]);
@@ -1120,6 +1132,35 @@ impl HuffmanTree {
         Self { nodes, lut }
     }
 
+    fn v1_prefixes(&self) -> Vec<V1Prefix> {
+        let mut table = vec![V1Prefix::default(); 1 << V1_PREFIX_BITS];
+        self.fill_prefixes(self.nodes.len() - 1, &mut table, V1Prefix::default(), 0);
+        table
+    }
+
+    // The next bit selects a half of the table. Record only whole codes,
+    // so any unfinished code starts the next lookup or tree walk
+    fn fill_prefixes(&self, node: usize, table: &mut [V1Prefix], mut entry: V1Prefix, depth: u8) {
+        let Some(mut branch) = self.nodes.get(node) else {
+            // A tree with just one symbol has no right child
+            table.fill(entry);
+            return;
+        };
+        if !branch.is_parent {
+            entry.bytes[usize::from(entry.len)] = node as u8;
+            entry.len += 1;
+            entry.bits = depth;
+            branch = self.nodes.last().unwrap();
+        }
+        if table.len() == 1 || usize::from(entry.len) == entry.bytes.len() {
+            table.fill(entry);
+            return;
+        }
+        let (left, right) = table.split_at_mut(table.len() / 2);
+        self.fill_prefixes(branch.left_index, left, entry, depth + 1);
+        self.fill_prefixes(branch.right_index, right, entry, depth + 1);
+    }
+
     /// Tight 32-bit-register Huffman byte decoder for CBG v1 streams.
     /// Keeps bit buffer state in local 32-bit registers so 32-bit ARM targets
     /// avoid 64-bit variable shifts and per-byte `Result` plumbing.
@@ -1130,7 +1171,45 @@ impl HuffmanTree {
         let mut bits = 0u32;
         let mut cached = 0u32;
 
-        for dst in out.iter_mut() {
+        // Building the table pays off on longer streams with short codes
+        // Use the input size to estimate whether two codes fit in 12 bits
+        let mut written = 0;
+        if out.len() >= 32 * 1024 && data.len() <= out.len() / 4 * 3 {
+            let prefixes = self.v1_prefixes();
+            while let Some(room) = out[written..].first_chunk_mut::<8>() {
+                // Two lookups consume at most 24 bits. Count only the whole
+                // bytes that fit. Any partial byte is read again next time
+                if cached < 2 * V1_PREFIX_BITS {
+                    let Some(chunk) = data[pos..].first_chunk::<4>() else {
+                        break;
+                    };
+                    bits |= u32::from_be_bytes(*chunk) >> cached;
+                    let bytes = (32 - cached) / 8;
+                    pos += bytes as usize;
+                    cached += bytes * 8;
+                }
+                let mut n = 0;
+                for _ in 0..2 {
+                    let entry = prefixes[(bits >> (32 - V1_PREFIX_BITS)) as usize];
+                    if entry.len == 0 {
+                        // Long or invalid code. Walking the tree can drain the cache
+                        let code = lut[(bits >> (32 - CBG_LUT_BITS)) as usize];
+                        room[n] =
+                            self.decode_v1_byte_slow(data, &mut pos, &mut bits, &mut cached, code)?;
+                        n += 1;
+                        break;
+                    }
+                    // The next write replaces any unused bytes of this entry
+                    room[n..n + 4].copy_from_slice(&entry.bytes);
+                    n += usize::from(entry.len);
+                    bits <<= entry.bits;
+                    cached -= u32::from(entry.bits);
+                }
+                written += n;
+            }
+        }
+
+        for dst in &mut out[written..] {
             if cached < CBG_LUT_BITS {
                 if pos + 2 <= len {
                     let chunk = u16::from_be_bytes([data[pos], data[pos + 1]]);
