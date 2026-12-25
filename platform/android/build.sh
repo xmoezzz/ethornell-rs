@@ -52,10 +52,11 @@ rm -rf "$JNI_LIBS"
 abi_args=()
 for abi in $ABIS; do abi_args+=(-t "$abi"); done
 cd "$ROOT"
-cargo ndk "${abi_args[@]}" -P "$API" -o "$JNI_LIBS" build -p ethornell-mobile --release --locked
+cargo ndk "${abi_args[@]}" -P "$API" -o "$JNI_LIBS" rustc -p ethornell-vm --lib --features mobile --crate-type cdylib --release --locked
 
 for abi in $ABIS; do
-  test -f "$JNI_LIBS/$abi/libethornell_mobile.so"
+  # Keep the existing System.loadLibrary name for the Java launcher.
+  mv "$JNI_LIBS/$abi/libethornell_vm.so" "$JNI_LIBS/$abi/libethornell_mobile.so"
 done
 if [[ " $ABIS " == *" arm64-v8a "* ]]; then
   python3 "$ANDROID_DIR/verify_elf.py" "$JNI_LIBS/arm64-v8a/libethornell_mobile.so" "$NDK_BIN/llvm-readelf"

@@ -804,23 +804,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
-name = "ethornell-app"
+name = "ethornell-console"
+version = "0.1.0"
+dependencies = [
+ "ethornell-vm",
+ "libc",
+]
+
+[[package]]
+name = "ethornell-vm"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
+ "bytemuck",
+ "byteorder",
+ "core-foundation",
+ "cpal",
  "encoding_rs",
- "ethornell-audio",
- "ethornell-render",
- "ethornell-vm",
  "getrandom 0.3.4",
  "image",
+ "kira",
  "libc",
  "na_mpeg2_decoder",
- "objc2",
- "objc2-app-kit",
- "objc2-foundation",
+ "objc2-core-graphics",
+ "objc2-quartz-core",
  "pelite",
  "pollster",
+ "raw-window-handle",
  "rff-core",
  "rff-format",
  "rff-format-mp4",
@@ -829,64 +839,17 @@ dependencies = [
  "rust_h264",
  "rusty_av1d",
  "rusty_vp9",
+ "serde",
  "serde_json",
+ "symphonia",
+ "thiserror 1.0.69",
  "toml_edit",
  "tracing",
- "vitasdk-sys",
- "wgpu",
-]
-
-[[package]]
-name = "ethornell-audio"
-version = "0.1.0"
-dependencies = [
- "cpal",
- "ethornell-vm",
- "kira",
- "serde",
- "symphonia",
- "tracing",
-]
-
-[[package]]
-name = "ethornell-console"
-version = "0.1.0"
-dependencies = [
- "ethornell-app",
- "ethornell-audio",
- "ethornell-render",
- "ethornell-vm",
- "libc",
-]
-
-[[package]]
-name = "ethornell-render"
-version = "0.1.0"
-dependencies = [
- "ab_glyph",
- "bytemuck",
- "core-foundation",
- "ethornell-vm",
- "objc2-core-graphics",
- "objc2-quartz-core",
- "raw-window-handle",
- "tracing",
+ "tracing-subscriber",
  "ttf-parser",
+ "vitasdk-sys",
  "web-sys",
  "wgpu",
-]
-
-[[package]]
-name = "ethornell-vm"
-version = "0.1.0"
-dependencies = [
- "byteorder",
- "encoding_rs",
- "image",
- "serde",
- "thiserror 1.0.69",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -2164,17 +2127,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "08849bbd4767dfae9457696856ae1c84fe4e0281bbe4a7abff2d0e06fb7981f8"
 dependencies = [
  "objc2-encode",
-]
-
-[[package]]
-name = "objc2-app-kit"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
-dependencies = [
- "bitflags 2.13.2",
- "objc2",
- "objc2-foundation",
 ]
 
 [[package]]

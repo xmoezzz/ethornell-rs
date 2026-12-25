@@ -1604,25 +1604,43 @@ dependencies = [
 ]
 
 [[package]]
-name = "ethornell-app"
+name = "ethornell-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ethornell-vm",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ethornell-vm"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
+ "bytemuck",
+ "byteorder",
+ "core-foundation 0.10.1",
+ "cpal",
  "encoding_rs",
- "ethornell-audio",
- "ethornell-render",
- "ethornell-vm",
  "game-network",
  "getrandom 0.3.4",
  "image",
+ "jni 0.21.1",
+ "js-sys",
  "kira 0.8.7",
  "libc",
  "na_mpeg2_decoder",
+ "ndk-context",
  "objc2 0.6.4",
  "objc2-app-kit",
+ "objc2-core-graphics",
  "objc2-foundation",
+ "objc2-quartz-core",
  "pelite",
  "pollster",
+ "raw-window-handle 0.6.2",
  "rff-core",
  "rff-format",
  "rff-format-mp4",
@@ -1631,94 +1649,20 @@ dependencies = [
  "rust_h264",
  "rusty_av1d",
  "rusty_vp9",
+ "serde",
  "serde_json",
+ "symphonia",
+ "thiserror 1.0.69",
  "toml_edit",
  "tracing",
- "vitasdk-sys",
- "wgpu",
- "winit 0.31.0-beta.3",
-]
-
-[[package]]
-name = "ethornell-audio"
-version = "0.1.0"
-dependencies = [
- "cpal",
- "ethornell-vm",
- "kira 0.8.7",
- "serde",
- "symphonia",
- "tracing",
-]
-
-[[package]]
-name = "ethornell-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "ethornell-app",
- "ethornell-audio",
- "ethornell-vm",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "ethornell-mobile"
-version = "0.1.0"
-dependencies = [
- "ethornell-app",
- "jni 0.21.1",
- "ndk-context",
-]
-
-[[package]]
-name = "ethornell-render"
-version = "0.1.0"
-dependencies = [
- "ab_glyph",
- "bytemuck",
- "core-foundation 0.10.1",
- "ethornell-vm",
- "objc2-core-graphics",
- "objc2-quartz-core",
- "raw-window-handle 0.6.2",
- "tracing",
- "ttf-parser",
- "web-sys",
- "wgpu",
- "winit 0.31.0-beta.3",
-]
-
-[[package]]
-name = "ethornell-vm"
-version = "0.1.0"
-dependencies = [
- "byteorder",
- "encoding_rs",
- "image",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "ethornell-web"
-version = "0.1.0"
-dependencies = [
- "ab_glyph",
- "ethornell-app",
- "ethornell-audio",
- "ethornell-render",
- "ethornell-vm",
- "getrandom 0.3.4",
- "js-sys",
+ "ttf-parser",
+ "vitasdk-sys",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "wgpu",
+ "winit 0.31.0-beta.3",
 ]
 
 [[package]]

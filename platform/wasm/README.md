@@ -1,6 +1,6 @@
 # Web
 
-The engine compiled to WebAssembly (`crates/ethornell-web`), running in a
+The engine compiled to WebAssembly (`crates/ethornell-vm/src/web.rs`), running in a
 web worker of a static page. Needs a browser with OffscreenCanvas, WebGL2
 and module workers: current Chrome, Edge, Firefox and Safari 17+.
 

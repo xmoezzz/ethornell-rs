@@ -1,6 +1,6 @@
 // Display-object selectors (Graph90 group): hand-cleaned from
 // src/raw/text_478000.c, text_47C000.c, text_418000.c, text_43C000.c,
-// text_424000.c. Names follow the Rust port (crates/ethornell-app).
+// text_424000.c. Names follow the Rust port (crates/ethornell-vm/src/runtime).
 // Script errors are sub_4646F0(message, thread), which does not return.
 #include "../include/engine_types.h"
 

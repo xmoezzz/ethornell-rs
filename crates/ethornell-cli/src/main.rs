@@ -34,7 +34,7 @@ struct Cli {
     game: Option<PathBuf>,
     /// BCS text encoding: sjis, gbk, big5, or utf8. Overrides config.toml and ETHORNELL_TEXT_ENCODING.
     #[arg(long, global = true)]
-    text_encoding: Option<ethornell_app::TextEncoding>,
+    text_encoding: Option<ethornell_vm::runtime::TextEncoding>,
     /// Rasterize game text at high resolution. Overrides the macOS launcher setting.
     #[arg(long, global = true, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     hidpi_text: Option<bool>,
@@ -321,13 +321,13 @@ impl MagicStats {
 /// there may be no terminal to print them.
 fn play(
     game: Option<PathBuf>,
-    text_encoding: Option<ethornell_app::TextEncoding>,
+    text_encoding: Option<ethornell_vm::runtime::TextEncoding>,
     hidpi_text: Option<bool>,
 ) -> anyhow::Result<()> {
     let result = (|| {
         #[cfg(target_os = "macos")]
         if game.is_none() {
-            return ethornell_app::run_macos_launcher(text_encoding, hidpi_text)
+            return ethornell_vm::runtime::run_macos_launcher(text_encoding, hidpi_text)
                 .map_err(anyhow::Error::from);
         }
         let default_hidpi_text = resolve_hidpi_text(hidpi_text)?;
@@ -336,12 +336,12 @@ fn play(
         #[cfg(not(target_os = "macos"))]
         let selected = match game {
             Some(game) => Some((game, default_hidpi_text)),
-            None => ethornell_app::choose_game_folder().map(|game| (game, default_hidpi_text)),
+            None => ethornell_vm::runtime::choose_game_folder().map(|game| (game, default_hidpi_text)),
         };
         let Some((game, hidpi_text)) = selected else {
             return Ok(());
         };
-        ethornell_app::run(ethornell_app::AppConfig {
+        ethornell_vm::runtime::run(ethornell_vm::runtime::AppConfig {
             text_encoding,
             hidpi_text,
             game_root: GameRoot::new(game)?,
@@ -354,7 +354,7 @@ fn play(
         .map_err(anyhow::Error::from)
     })();
     if let Err(error) = &result {
-        ethornell_app::show_error("Ethornell", &format!("{error:#}"));
+        ethornell_vm::runtime::show_error("Ethornell", &format!("{error:#}"));
     }
     result
 }
@@ -365,7 +365,7 @@ fn resolve_hidpi_text(override_value: Option<bool>) -> anyhow::Result<bool> {
     }
     #[cfg(target_os = "macos")]
     {
-        return Ok(ethornell_app::default_hidpi_text()?);
+        return Ok(ethornell_vm::runtime::default_hidpi_text()?);
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -462,7 +462,7 @@ fn main() -> anyhow::Result<()> {
             script,
         } => {
             let game_root = GameRoot::new(game)?;
-            ethornell_app::run(ethornell_app::AppConfig {
+            ethornell_vm::runtime::run(ethornell_vm::runtime::AppConfig {
                 text_encoding: cli.text_encoding,
                 hidpi_text: resolve_hidpi_text(cli.hidpi_text)?,
                 game_root,
@@ -1067,12 +1067,12 @@ fn run_audio_scan(
             let manager = ResourceManager::open_game(game)?;
             for entry in manager.list().into_iter().take(limit.unwrap_or(usize::MAX)) {
                 let raw = manager.read_by_entry_raw(&entry)?;
-                let audio = ethornell_audio::probe_audio(&raw);
+                let audio = ethornell_vm::audio::probe_audio(&raw);
                 if matches!(
                     audio.kind,
-                    ethornell_audio::AudioKind::BurikoWaveBoxOgg
-                        | ethornell_audio::AudioKind::BurikoWaveBoxWaveMaster
-                        | ethornell_audio::AudioKind::BurikoWaveBoxUnknown
+                    ethornell_vm::audio::AudioKind::BurikoWaveBoxOgg
+                        | ethornell_vm::audio::AudioKind::BurikoWaveBoxWaveMaster
+                        | ethornell_vm::audio::AudioKind::BurikoWaveBoxUnknown
                 ) && bw_samples.len() < 20
                 {
                     bw_samples.push(format!(
@@ -1111,8 +1111,8 @@ fn run_audio_info(game: PathBuf, name: &str) -> anyhow::Result<()> {
     let manager = ResourceManager::open_game(&game)?;
     let raw = manager.read_raw(name)?;
     let decoded = manager.read_decoded(name).unwrap_or_else(|_| raw.clone());
-    let raw_info = ethornell_audio::probe_audio(&raw);
-    let decoded_info = ethornell_audio::probe_audio(&decoded);
+    let raw_info = ethornell_vm::audio::probe_audio(&raw);
+    let decoded_info = ethornell_vm::audio::probe_audio(&decoded);
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -1121,7 +1121,7 @@ fn run_audio_info(game: PathBuf, name: &str) -> anyhow::Result<()> {
             "decoded_len": decoded.len(),
             "raw": raw_info,
             "decoded": decoded_info,
-            "decoded_ogg_payload_len": ethornell_audio::unwrap_buriko_wave_ogg(&decoded).map(|p| p.len()),
+            "decoded_ogg_payload_len": ethornell_vm::audio::unwrap_buriko_wave_ogg(&decoded).map(|p| p.len()),
         }))?
     );
     Ok(())
@@ -1131,7 +1131,7 @@ fn run_play_audio(game: PathBuf, name: &str) -> anyhow::Result<()> {
     let manager = ResourceManager::open_game(&game)?;
     let data = manager.read_decoded(name)?;
     let kind = detect_magic(&data);
-    if let Some(payload) = ethornell_audio::unwrap_buriko_wave_ogg(&data) {
+    if let Some(payload) = ethornell_vm::audio::unwrap_buriko_wave_ogg(&data) {
         println!(
             "unwrapped BurikoWaveBox Ogg payload: {} bytes",
             payload.len()
@@ -1160,7 +1160,7 @@ fn run_vm_trace(
     } else {
         manager.read_decoded(script)?
     };
-    let (abi, layout) = ethornell_app::game_bp_profile(&manager)?.for_native_execution()?;
+    let (abi, layout) = ethornell_vm::runtime::game_bp_profile(&manager)?.for_native_execution()?;
     let program = ethornell_vm::script::parse_bp_program_with_abi(
         Some(script.to_string()),
         &bytes,
@@ -1336,16 +1336,16 @@ fn find_vm_file(manager: &ResourceManager, archive: &str, file: &str) -> Option<
 }
 
 fn run_text_test(text: &str) -> anyhow::Result<()> {
-    ethornell_app::run_text_test(text.to_string()).map_err(Into::into)
+    ethornell_vm::runtime::run_text_test(text.to_string()).map_err(Into::into)
 }
 
 fn run_view_image(file: &Path) -> anyhow::Result<()> {
-    ethornell_app::view_image_file(file).map_err(Into::into)
+    ethornell_vm::runtime::view_image_file(file).map_err(Into::into)
 }
 
 fn run_view_resource_image(game: PathBuf, name: &str) -> anyhow::Result<()> {
     let game_root = GameRoot::new(game)?;
-    ethornell_app::view_resource_image(game_root, name.to_string()).map_err(Into::into)
+    ethornell_vm::runtime::view_resource_image(game_root, name.to_string()).map_err(Into::into)
 }
 
 fn detect_entry_magic(name: &str, data: &[u8]) -> MagicKind {
@@ -1398,9 +1398,9 @@ fn run_decompile(
     }
     let (abi, layout) = manager
         .as_ref()
-        .map(ethornell_app::game_bp_profile)
+        .map(ethornell_vm::runtime::game_bp_profile)
         .transpose()?
-        .map(ethornell_app::NativeProfileResolution::for_native_inspection)
+        .map(ethornell_vm::runtime::NativeProfileResolution::for_native_inspection)
         .unwrap_or_default();
     let program = ethornell_vm::script::parse_bp_program_with_abi(Some(label), &bytes, abi, layout);
     let text = decompile_bp(&program, &DecompileOptions { limit, show_stack });
@@ -1417,7 +1417,7 @@ fn run_call_catalog(
     limit_scripts: Option<usize>,
 ) -> anyhow::Result<()> {
     let manager = ResourceManager::open_game(&game)?;
-    let (abi, layout) = ethornell_app::game_bp_profile(&manager)?.for_native_inspection();
+    let (abi, layout) = ethornell_vm::runtime::game_bp_profile(&manager)?.for_native_inspection();
     let mut sites = Vec::<CallSite>::new();
     let mut inferred_arg_counts = Vec::new();
     let mut script_count = 0usize;
@@ -1575,7 +1575,7 @@ fn run_call_sites(
     decompiled: bool,
 ) -> anyhow::Result<()> {
     let manager = ResourceManager::open_game(game)?;
-    let (abi, layout) = ethornell_app::game_bp_profile(&manager)?.for_native_inspection();
+    let (abi, layout) = ethornell_vm::runtime::game_bp_profile(&manager)?.for_native_inspection();
     let mut programs = Vec::new();
     if let Some(script) = script {
         let bytes = if let Some(archive) = archive {
@@ -1843,7 +1843,7 @@ fn print_disasm(
 #[cfg(test)]
 mod cli_tests {
     use super::*;
-    use ethornell_app::TextEncoding;
+    use ethornell_vm::runtime::TextEncoding;
 
     #[test]
     fn encoding_option_works_for_direct_launch_and_run() {

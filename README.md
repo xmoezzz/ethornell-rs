@@ -54,18 +54,34 @@ resources embedded in its Windows executable, in that order.
 
 ## Embedding the VM
 
-Copy [`crates/ethornell-vm`](crates/ethornell-vm) into your project's `crates/`
-directory or point Cargo at the directory in this checkout.
+Copy [`crates/ethornell-vm`](crates/ethornell-vm) with its `deps/` directory
+into your project, or point Cargo at the same directory in this checkout.
+The default feature set exports `Vm`, `SysApi`, and the `archive`, `core`,
+`image` and `script` modules without a window, GPU or audio backend.
+
+For a host that owns the event loop, enable `runtime`.
 
 ```toml
 [dependencies]
-ethornell-vm = { path = "crates/ethornell-vm" }
+ethornell-vm = { path = "crates/ethornell-vm", features = ["runtime"] }
 ```
 
-The crate exports `Vm` and `SysApi` at the root. Use `ethornell_vm::archive`
-for resource access, `ethornell_vm::script` for BP and BCS parsing,
-`ethornell_vm::image` for image codecs, and `ethornell_vm::core` for shared
-types. The application, renderer, and audio backend remain separate crates.
+Create a session with `ethornell_vm::runtime::HostRuntime::create` and a
+`HostConfig`. A desktop host can pass its own wgpu surface to
+`ethornell_vm::render::Renderer::from_surface`, attach the renderer with
+`attach_renderer`, then forward input and call `step` each frame.
+
+| Feature | Adds |
+| --- | --- |
+| `runtime` | Game sessions, rendering, audio and movie playback |
+| `desktop` | Window and launcher used by the separate `ethornell-cli` |
+| `mobile` | Android JNI and iOS C interfaces |
+| `web` | Browser worker bindings for WebAssembly |
+| `console` | Native GPU interface for Switch and Vita |
+| `nfs`, `smb` | Optional network resources on supported hosts |
+
+Each platform feature enables `runtime`. The [platform build scripts](platform/README.md)
+select the library format for each host. Ordinary Cargo dependencies build an rlib.
 
 ## Game configuration
 
@@ -109,7 +125,7 @@ api-set = "wonderful-everyday-steam-2269636"
 The old ID `anipani` still works. Several game names can share one API set.
 For example, `Magical Charming!`, `magicha`, `PrismRhythm` and `プリズムリズム`
 select the same verified settings. ASCII case, whitespace, hyphens, underscores
-and exclamation marks are optional. See the [game list](crates/ethornell-app/src/known_game.rs)
+and exclamation marks are optional. See the [game list](crates/ethornell-vm/src/runtime/known_game.rs)
 for aliases. The engine checks your choice against the BP scripts. A confirmed
 executable or resource profile takes precedence. Renaming the game directory
 does not change detection.

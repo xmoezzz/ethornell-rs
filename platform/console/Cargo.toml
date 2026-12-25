@@ -7,10 +7,7 @@ license = "MPL-2.0"
 crate-type = ["rlib", "staticlib"]
 [workspace]
 [dependencies]
-ethornell-vm = { path = "../../crates/ethornell-vm" }
-ethornell-app = { path = "../../crates/ethornell-app", default-features = false, features = ["console"] }
-ethornell-render = { path = "../../crates/ethornell-render", default-features = false, features = ["native-gpu"] }
-ethornell-audio = { path = "../../crates/ethornell-audio" }
+ethornell-vm = { path = "../../crates/ethornell-vm", features = ["console"] }
 
 [target.'cfg(target_os="horizon")'.dependencies]
 # Must match the patched newlib ABI used by build-std.

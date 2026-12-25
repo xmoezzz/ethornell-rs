@@ -1,10 +1,9 @@
 # Platforms
 
-The engine is the same Rust code everywhere. Desktop systems run it as the
-`ethornell` program with its own window (winit); the mobile apps drive it
-through the host-driven C ABI of `crates/ethornell-mobile`, and the web page
-through the same host-driven runtime compiled to WebAssembly
-(`crates/ethornell-web`).
+All frontends use `ethornell-vm`. The desktop CLI enables `desktop` for its
+winit window. Android and iOS call the [mobile C ABI](../crates/ethornell-vm/src/mobile),
+and the browser worker uses [WebAssembly bindings](../crates/ethornell-vm/src/web.rs).
+Switch and Vita use the shared [console host](console/) with native GPU callbacks.
 
 | Platform | Directory | Package | Build |
 | --- | --- | --- | --- |

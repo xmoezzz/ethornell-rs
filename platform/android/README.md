@@ -1,7 +1,7 @@
 # Android
 
 An app with a game list and a player, around the engine library
-`libethornell_mobile.so` (`crates/ethornell-mobile`). Android 8.0 (API 26) or later,
+`libethornell_mobile.so` (`crates/ethornell-vm/src/mobile`). Android 8.0 (API 26) or later,
 arm64-v8a, and x86_64 for the emulator.
 
 ## Playing
@@ -61,7 +61,7 @@ release keys. Keep an independent backup of the release keystore and passwords.
 | `app/src/main/java/com/xmoezzz/ethornell/` | launcher, player, game library |
 | `include/ethornell_android.h`, `include/ABI.md` | the engine's C ABI and its contract |
 | `include/STORAGE.md` | how game files are read and user data written |
-| `../../crates/ethornell-mobile/src/android_jni.rs` | the JNI functions of `NativeEngine`, over the C ABI |
+| `../../crates/ethornell-vm/src/mobile/android_jni.rs` | the JNI functions of `NativeEngine`, over the C ABI |
 
 The C ABI is the stable interface for other hosts; the app itself goes
 through the JNI functions in the same library.

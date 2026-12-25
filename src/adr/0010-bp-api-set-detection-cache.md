@@ -63,7 +63,7 @@ the bootstrap and archived BP modules with the same checks as automatic
 selection. A configured set must agree with confirmed executable dispatch
 capabilities. Report an incompatible script and offset as a configuration error.
 
-The [game registry](../../crates/ethornell-app/src/known_game.rs) maps a
+The [game registry](../../crates/ethornell-vm/src/runtime/known_game.rs) maps a
 release's names to one preset, including any verified per-instruction
 differences. Multiple releases can share a preset. Only the underlying API
 sets participate in candidate selection, so aliases cannot create ties.
@@ -109,4 +109,4 @@ skip the candidate analysis pass.
 
 The selected API set describes the behavior needed to run the observed
 scripts. New or ambiguous native contracts still require separate
-verification. See [the BP profile implementation](../../crates/ethornell-app/src/script_api_profile.rs).
+verification. See [the BP profile implementation](../../crates/ethornell-vm/src/runtime/script_api_profile.rs).

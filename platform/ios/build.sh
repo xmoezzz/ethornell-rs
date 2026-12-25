@@ -20,7 +20,8 @@ rustup target add aarch64-apple-ios aarch64-apple-ios-sim >/dev/null
 
 cd "$ROOT"
 for target in aarch64-apple-ios aarch64-apple-ios-sim; do
-  cargo build -p ethornell-mobile --release --locked --target "$target"
+  cargo rustc -p ethornell-vm --lib --features mobile --crate-type staticlib --release --locked --target "$target"
+  cp "target/$target/release/libethornell_vm.a" "target/$target/release/libethornell_mobile.a"
 done
 
 VENDOR="$IOS_DIR/Vendor"

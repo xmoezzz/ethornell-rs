@@ -1,7 +1,7 @@
 //! Native-console host shared by libnx and VitaSDK. The engine's VM, native
 //! display tree, resource decoder, text rasterizer and Kira mixer stay shared.
-use ethornell_app::host_runtime::{HostConfig, HostRuntime};
-use ethornell_render::{NativeDraw, NativeGpu, Renderer};
+use ethornell_vm::runtime::{HostConfig, HostRuntime};
+use ethornell_vm::render::{NativeDraw, NativeGpu, Renderer};
 use std::{
     cell::RefCell,
     ffi::{CStr, c_char, c_void},
@@ -197,7 +197,7 @@ pub unsafe extern "C" fn ethornell_console_audio(samples: *mut i16, frames: usiz
     }
     let out = unsafe { std::slice::from_raw_parts_mut(samples, frames * 2) };
     #[cfg(any(target_os = "horizon", target_os = "vita"))]
-    ethornell_audio::pump::render_i16(out);
+    ethornell_vm::audio::pump::render_i16(out);
     #[cfg(not(any(target_os = "horizon", target_os = "vita")))]
     out.fill(0);
 }

@@ -35,6 +35,11 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Check the standalone VM and embedded runtime
+        run: |
+          cargo check --locked -p ethornell-vm --no-default-features
+          cargo check --locked -p ethornell-vm --features runtime
+
       - name: Build workspace
         run: cargo build --workspace --all-targets --locked
 
@@ -49,10 +54,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
-      - name: Build libethornell_mobile.so
+      - name: Build libethornell_vm.so
         run: |
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
-          cargo ndk -t arm64-v8a -t x86_64 -P 26 build -p ethornell-mobile --locked
+          cargo ndk -t arm64-v8a -t x86_64 -P 26 rustc -p ethornell-vm --lib --features mobile --crate-type cdylib --locked
 
   ios:
     name: Build (iOS library)
@@ -63,9 +68,9 @@ jobs:
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
-      - name: Build libethornell_mobile.a
+      - name: Build libethornell_vm.a
         env:
           IPHONEOS_DEPLOYMENT_TARGET: '15.0'
         run: |
-          cargo build -p ethornell-mobile --locked --target aarch64-apple-ios
-          cargo build -p ethornell-mobile --locked --target aarch64-apple-ios-sim
+          cargo rustc -p ethornell-vm --lib --features mobile --crate-type staticlib --locked --target aarch64-apple-ios
+          cargo rustc -p ethornell-vm --lib --features mobile --crate-type staticlib --locked --target aarch64-apple-ios-sim

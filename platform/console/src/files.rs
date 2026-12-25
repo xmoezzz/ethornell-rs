@@ -1,5 +1,5 @@
 //! Console newlib lacks openat/dirfd; supply hosted files with separate saves.
-use ethornell_app::hosted_files::{ResourceFiles, UserStore};
+use ethornell_vm::runtime::hosted_files::{ResourceFiles, UserStore};
 use ethornell_vm::archive::ArchiveSource;
 use std::{
     io,
@@ -156,7 +156,7 @@ pub(super) fn install(game: &Path, user: &Path) -> io::Result<()> {
         }
         saves.push((name.clone(), std::fs::read(join(user, &name)?)?));
     }
-    ethornell_app::hosted_files::install(
+    ethornell_vm::runtime::hosted_files::install(
         Arc::new(resources),
         Arc::new(Saves(user.to_owned())),
         saves,

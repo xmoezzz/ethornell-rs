@@ -1,6 +1,6 @@
 # Host file access and user data
 
-How the host-driven runtime (`crates/ethornell-app/src/host_runtime.rs`,
+How the host-driven runtime (`crates/ethornell-vm/src/runtime/host_runtime.rs`,
 `file_policy.rs`) reads game files and writes user data, on Android and iOS.
 
 ## File/host boundary

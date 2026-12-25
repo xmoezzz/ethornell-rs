@@ -258,7 +258,7 @@ worker sub_4014D0 for 28..2B, file times, drives, dialogs, installer);
 message box unless captured, capture when dword_566014, throw) — VM model.
 
 Group 0x90 in progress (2026-10-22): 00..5D done except 0C and 10.
-Shared tools: `crates/ethornell-app/src/target_checks.rs` holds the 1.622
+Shared tools: `crates/ethornell-vm/src/runtime/target_checks.rs` holds the 1.622
 validators sub_4984C0..sub_4989C0 with their texts; use them instead of
 English placeholder errors.
 
@@ -333,7 +333,7 @@ Unicorn), then ADR 0004, then the VM.
 
 Kernel pass (2026-10-22): 90:0C, 90:CD, 91:18, 91:19, 91:1A..1E verified;
 90:CE format 0 done. Every kernel is a literal port in
-`crates/ethornell-app/src/bitmap_kernels.rs` (CBG v1 in
+`crates/ethornell-vm/src/runtime/bitmap_kernels.rs` (CBG v1 in
 `crates/ethornell-vm/src/image/cbg_encode.rs`), checked byte for byte by the
 ignored test `bitmap_kernels::tests::kernels_match_the_target_vectors`
 against vectors from `src/tools/emu_kernels.py` (the 1.622 code under

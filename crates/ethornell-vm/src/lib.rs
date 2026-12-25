@@ -1,6 +1,21 @@
 #![cfg_attr(target_os = "vita", feature(stdarch_arm_neon_intrinsics))]
 
 //! BGI virtual machine and resource codecs for standalone and embedded hosts.
+//!
+//! The default build exposes the VM, script formats, archives and image codecs.
+//! Enable `runtime` for game sessions, rendering and audio. Each platform feature
+//! (`desktop`, `mobile`, `web` or `console`) also enables `runtime`.
+
+#[cfg(feature = "runtime")]
+pub mod audio;
+#[cfg(feature = "runtime")]
+pub mod render;
+#[cfg(feature = "runtime")]
+pub mod runtime;
+#[cfg(feature = "mobile")]
+pub mod mobile;
+#[cfg(all(feature = "web", target_arch = "wasm32", target_os = "unknown"))]
+pub mod web;
 
 pub mod archive;
 pub mod core;

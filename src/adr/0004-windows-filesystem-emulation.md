@@ -80,7 +80,7 @@ filesystem; on Windows the real Win32 services are used unchanged.
 
 ## Consequences
 
-* One pure, unit-testable module (`crates/ethornell-app/src/winfs.rs`):
+* One pure, unit-testable module (`crates/ethornell-vm/src/runtime/winfs.rs`):
   `parse` (target rules), `to_host` (mount resolution + case folding),
   `to_script` (host path → Windows path), attribute get/set.
 * Script-visible roots change from host paths to `C:\Game\`; replay hashes

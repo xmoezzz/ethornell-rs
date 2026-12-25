@@ -19,10 +19,10 @@ if [ "$(wasm-bindgen --version 2>/dev/null | awk '{print $2}')" != "$VERSION" ];
 fi
 rustup target add wasm32-unknown-unknown >/dev/null
 
-cargo build -p ethornell-web --release --locked --target wasm32-unknown-unknown
+cargo rustc -p ethornell-vm --lib --features web --crate-type cdylib --release --locked --target wasm32-unknown-unknown
 rm -rf "$OUT"
 mkdir -p "$OUT"
-wasm-bindgen "$ROOT/target/wasm32-unknown-unknown/release/ethornell_web.wasm" \
-  --target web --no-typescript --out-dir "$OUT/pkg"
+wasm-bindgen "$ROOT/target/wasm32-unknown-unknown/release/ethornell_vm.wasm" \
+  --target web --out-name ethornell_web --no-typescript --out-dir "$OUT/pkg"
 cp "$WEB_DIR"/{index.html,main.js,worker.js,audio-worklet.js,style.css} "$OUT/"
 echo "OK: $OUT"

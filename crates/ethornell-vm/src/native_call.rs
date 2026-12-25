@@ -9599,7 +9599,7 @@ pub mod opcodes {
     ///
     /// # Port
     ///
-    /// Audit status: verified (ADR 0003). Verified exact (crates/ethornell-app/src/lib.rs (0x90, 0x80)).
+    /// Audit status: verified (ADR 0003). Verified exact (crates/ethornell-vm/src/runtime/mod.rs (0x90, 0x80)).
     pub const GRAPH90_CREATE_WINDOW_OBJECT: NativeOpcode = NativeOpcode {
         group: 0x90,
         id: 0x80,

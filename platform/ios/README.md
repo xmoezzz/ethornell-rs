@@ -1,7 +1,7 @@
 # iOS
 
 A SwiftUI app with a game list and a player, around the engine library
-`libethornell_mobile.a` (`crates/ethornell-mobile`). iOS / iPadOS 15 or later.
+`libethornell_mobile.a` (`crates/ethornell-vm/src/mobile`). iOS / iPadOS 15 or later.
 
 ## Playing
 

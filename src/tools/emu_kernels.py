@@ -4,7 +4,7 @@ for the ignored test bitmap_kernels::tests::kernels_match_the_target_vectors.
 
 Usage: python3 -m venv v && v/bin/pip install unicorn pefile
        v/bin/python src/tools/emu_kernels.py OUT_DIR
-       ETHORNELL_KERNEL_VECTORS=OUT_DIR cargo test -p ethornell-app kernels_match -- --ignored
+       ETHORNELL_KERNEL_VECTORS=OUT_DIR cargo test -p ethornell-vm --features runtime kernels_match -- --ignored
 
 Each vector file <kernel>_<n>.bin is little-endian u32 words
 [kind, src_w, src_h, dst_w, dst_h, p0, p1, p2] followed by the source
