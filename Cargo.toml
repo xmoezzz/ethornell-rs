@@ -1,9 +1,9 @@
 [workspace]
 members = [
-  "crates/ethornell-vm/deps/game-network",
+  "crates/game-network",
   "crates/ethornell-vm",
   "crates/ethornell-cli",
-  "crates/ethornell-vm/deps/na_mpeg2_decoder",
+  "crates/na_mpeg2_decoder",
   "crates/na_wmv_player",
 ]
 resolver = "3"

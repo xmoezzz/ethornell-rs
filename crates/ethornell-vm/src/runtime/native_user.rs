@@ -105,6 +105,17 @@ struct NativeEditControl {
     /// printable WM_CHAR codes (0x20..=0x7F). Bytes above 0x7F,
     /// such as Shift-JIS double-byte characters, still reach the edit.
     ascii_printable_suppressed: bool,
+    /// Marked text belongs to the input method, never to the script's buffer.
+    preedit: String,
+    /// A script can replace the control at the same coordinates in a single frame.
+    ime_generation: u64,
+}
+
+impl NativeEditControl {
+    fn reset_ime(&mut self) {
+        self.preedit.clear();
+        self.ime_generation = self.ime_generation.wrapping_add(1);
+    }
 }
 
 impl Default for NativeEditControl {
@@ -124,6 +135,8 @@ impl Default for NativeEditControl {
             color: 0,
             hide_on_enter: false,
             ascii_printable_suppressed: false,
+            preedit: String::new(),
+            ime_generation: 0,
         }
     }
 }
@@ -402,7 +415,7 @@ pub(super) struct NativeUserState {
     pub(super) inspectors: crate::runtime::property_inspector::InspectorWindows,
     pub(super) text: String,
     edit_alignment:u32,
-    last_edit_image:Option<(String,[i32;6])>,
+    last_edit_image: Option<(String, u32, [i32; 6])>,
     /// dword_5666E4 (UserB0:83); `None` uses the built-in caption.
     message_box_title: Option<String>,
     pub(super) cursor_object: Option<(i32, i32, i32)>,
@@ -820,20 +833,86 @@ impl RuntimeTraceApi {
         items
     }
 
+    pub(super) fn native_edit_ime_target(&self) -> Option<(u64, [i32; 4])> {
+        let edit = &self.native_user.edit;
+        (edit.active
+            && edit.visible
+            && edit.focused
+            && self.window_focused
+            && !self.window_iconic
+            && !self.native_user.inspectors.focused())
+        .then_some((
+            edit.ime_generation,
+            [edit.x, edit.y, edit.width, edit.height],
+        ))
+    }
+
+    pub(super) fn clear_native_edit_preedit(&mut self) {
+        self.native_user.edit.preedit.clear();
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(super) fn set_native_edit_preedit(&mut self, text: String) {
+        self.native_user.edit.preedit = text;
+    }
+
     fn refresh_native_edit_surface(&mut self) {
-        let edit=&self.native_user.edit;
-        if !edit.active||!edit.visible||edit.width<=0||edit.height<=0 {return}
-        let signature=(self.native_user.text.clone(),[edit.width,edit.height,edit.font_id,edit.font_size,edit.font_scale,edit.color]);
-        let signature_text=format!("{}|{}",self.native_user.edit_alignment,signature.0);
-        let signature=(signature_text,signature.1);
-        if self.native_user.last_edit_image.as_ref()==Some(&signature) {return}
-        let (width,height,size,scale,color)=(edit.width,edit.height,edit.font_size,edit.font_scale,edit.color as u32);
-        let advance=(snapshot::measure_text_advance(&self.native_user.text,size as f32,0.) as f32*scale as f32/100.) as i32;
-        let x=match self.native_user.edit_alignment {1=>(width-advance)/2,2=>width-advance,_=>0}.max(0);
-        let mut image=DecodedImage {width:width as u32,height:height as u32,rgba:vec![255;(width*height*4) as usize]};
-        snapshot::rasterize_bitmap_text(&mut image,&self.native_user.text,x,0,size as f32,0.,scale as f32,
-            [((color>>16)&255) as f32/255.,((color>>8)&255) as f32/255.,(color&255) as f32/255.,1.]);
-        self.store_runtime_bitmap(EDIT_BITMAP,image,1);self.native_user.last_edit_image=Some(signature);
+        let edit = &self.native_user.edit;
+        if !edit.active || !edit.visible || edit.width <= 0 || edit.height <= 0 {
+            return;
+        }
+        let signature = (
+            format!("{}{}", self.native_user.text, edit.preedit),
+            self.native_user.edit_alignment,
+            [
+                edit.width,
+                edit.height,
+                edit.font_id,
+                edit.font_size,
+                edit.font_scale,
+                edit.color,
+            ],
+        );
+        if self.native_user.last_edit_image.as_ref() == Some(&signature) {
+            return;
+        }
+        let display = &signature.0;
+        let (width, height) = (edit.width, edit.height);
+        let (size, scale, color) = (
+            edit.font_size as f32,
+            edit.font_scale as f32,
+            edit.color as u32,
+        );
+        let advance =
+            (snapshot::measure_text_advance(display, size, 0.) as f32 * scale / 100.) as i32;
+        let x = match self.native_user.edit_alignment {
+            1 => (width - advance) / 2,
+            2 => width - advance,
+            _ => 0,
+        }
+        .max(0);
+        let mut image = DecodedImage {
+            width: width as u32,
+            height: height as u32,
+            rgba: vec![255; (width * height * 4) as usize],
+        };
+        snapshot::rasterize_bitmap_text(
+            &mut image,
+            display,
+            x,
+            0,
+            size,
+            0.,
+            scale,
+            [
+                ((color >> 16) & 255) as f32 / 255.,
+                ((color >> 8) & 255) as f32 / 255.,
+                (color & 255) as f32 / 255.,
+                1.,
+            ],
+        );
+        self.store_runtime_bitmap(EDIT_BITMAP, image, 1);
+        self.native_user.last_edit_image = Some(signature);
     }
 
     pub(super) fn has_active_native_screen_shake(&self) -> bool {
@@ -854,6 +933,9 @@ impl RuntimeTraceApi {
     }
 
     pub(super) fn tick_native_user_state(&mut self, elapsed_ms: u64) {
+        if !self.native_user.edit.preedit.is_empty() && self.native_edit_ime_target().is_none() {
+            self.clear_native_edit_preedit();
+        }
         self.refresh_native_edit_surface();
         if self.native_user.debug_windows.iter().flatten().any(|w|w.scroll_flags!=0)&&!self.graph_resources.contains_key(&SCROLL_TRACK) {
             self.store_runtime_bitmap(SCROLL_TRACK,DecodedImage {width:1,height:1,rgba:vec![80,80,80,255]},1);
@@ -882,13 +964,23 @@ impl RuntimeTraceApi {
         if !edit.active || !edit.visible || !edit.focused {
             return false;
         }
+        // Let the IME resolve Enter and printable keys while text is marked.
+        // A forwarded Backspace may only remove a character from the preview.
+        if !edit.preedit.is_empty() && code != KeyCode::Tab {
+            if code == KeyCode::Backspace {
+                edit.preedit.pop();
+            }
+            return true;
+        }
         match code {
             KeyCode::Tab => {
+                edit.reset_ime();
                 edit.visible = false;
                 edit.focused = false;
                 true
             }
             KeyCode::Enter | KeyCode::NumpadEnter => {
+                edit.reset_ime();
                 edit.focused = false;
                 if edit.hide_on_enter {
                     edit.visible = false;
@@ -984,7 +1076,12 @@ impl RuntimeTraceApi {
         let edit=&mut self.native_user.edit;
         if edit.active&&edit.visible {
             let inside=x>=edit.x as f32&&y>=edit.y as f32&&x<(edit.x+edit.width) as f32&&y<(edit.y+edit.height) as f32;
-            if pressed {edit.focused=inside;}
+            if pressed {
+                if edit.focused && !inside {
+                    edit.reset_ime();
+                }
+                edit.focused = inside;
+            }
             if inside {return true;}
         }
 
@@ -1448,6 +1545,7 @@ impl RuntimeTraceApi {
                 if (max_chars as u32).wrapping_sub(1) > 0xFF {
                     return fail(format!("無効な有効文字数 [ {max_chars} ] が指定されました"));
                 }
+                self.native_user.edit.reset_ime();
                 self.native_user.edit.active = true;
                 self.native_user.edit.visible = true;
                 self.native_user.edit.x = x;
@@ -1462,6 +1560,7 @@ impl RuntimeTraceApi {
             }
             // sub_4795D0 -> sub_4646F0 always pushes 0.
             0x21 => {
+                self.native_user.edit.reset_ime();
                 self.native_user.edit.active = false;
                 self.native_user.edit.visible = false;
                 self.native_user.edit.focused = false;
@@ -1483,6 +1582,9 @@ impl RuntimeTraceApi {
             0x24 => {
                 let visible = pop_int_value(stack).unwrap_or_default() != 0;
                 if self.native_user.edit.active {
+                    if !visible {
+                        self.native_user.edit.reset_ime();
+                    }
                     self.native_user.edit.visible = visible;
                 }
                 crate::Value::None
@@ -1920,6 +2022,26 @@ mod tests {
             args,
         );
         api.dispatch_native_user(&mut call).unwrap().unwrap();
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn ime_preview_updates_the_bitmap_and_blur_restores_the_original() {
+        let manager = crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = RuntimeTraceApi::new(manager);
+        let args = [10, 20, 296, 56, 0, 30, 18, 1].map(crate::Value::Int);
+        dispatch_user(&mut api, 0x20, args.into());
+        api.append_native_edit_text("A");
+        api.tick_native_user_state(0);
+        let original = api.graph_bitmap_image(EDIT_BITMAP).unwrap().rgba;
+        api.set_native_edit_preedit("bc".into());
+        api.tick_native_user_state(0);
+        assert!(api.graph_bitmap_image(EDIT_BITMAP).unwrap().rgba != original);
+        assert_eq!(api.native_user.text, "A");
+        api.handle_user_modeless_pointer(0., 0., true);
+        api.tick_native_user_state(0);
+        assert!(api.graph_bitmap_image(EDIT_BITMAP).unwrap().rgba == original);
+        assert!(api.native_edit_ime_target().is_none());
     }
 
     #[test]

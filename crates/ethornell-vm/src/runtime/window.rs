@@ -3,13 +3,16 @@ use winit::application::ApplicationHandler;
 use winit::data_transfer::TypeHint;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{
-    ButtonSource, ElementState, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
+    ButtonSource, ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
 };
 use winit::event_loop::DndAction;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::PhysicalKey;
 use winit::monitor::Fullscreen;
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::window::{
+    ImeCapabilities, ImeEnableRequest, ImeRequest, ImeRequestData, ImeRequestError, Window,
+    WindowAttributes, WindowId,
+};
 
 struct Graphics {
     renderer: Renderer<'static>,
@@ -23,6 +26,74 @@ struct Graphics {
     last_monitor_sync: Option<Instant>,
     scheduled_redraw: bool,
     occluded: bool,
+    ime: Option<EditIme>,
+}
+
+/// Tracks the control registered with the window, independently of whether
+/// the OS is currently composing a character.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EditIme {
+    generation: u64,
+    position: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+}
+
+impl EditIme {
+    fn new(generation: u64, (x, y, w, h): (f32, f32, f32, f32)) -> Self {
+        Self {
+            generation,
+            position: PhysicalPosition::new(x.round() as i32, y.round() as i32),
+            size: PhysicalSize::new(w.round().max(1.) as u32, h.round().max(1.) as u32),
+        }
+    }
+
+    fn sync(
+        current: &mut Option<Self>,
+        target: Option<Self>,
+        mut request: impl FnMut(ImeRequest) -> std::result::Result<(), ImeRequestError>,
+    ) {
+        if *current == target {
+            return;
+        }
+        if current.is_some() && current.map(|c| c.generation) != target.map(|c| c.generation) {
+            let _ = request(ImeRequest::Disable);
+            *current = None;
+        }
+        let Some(next) = target else { return };
+        let data =
+            ImeRequestData::default().with_cursor_area(next.position.into(), next.size.into());
+        let change = if current.is_some() {
+            ImeRequest::Update(data)
+        } else {
+            let capabilities = ImeCapabilities::new().with_cursor_area();
+            let Some(enable) = ImeEnableRequest::new(capabilities, data) else {
+                return;
+            };
+            ImeRequest::Enable(enable)
+        };
+        match request(change) {
+            Ok(()) => *current = target,
+            Err(ImeRequestError::NotEnabled) => *current = None,
+            Err(error) => tracing::debug!(%error, "edit control IME request failed"),
+        }
+    }
+
+    fn handle(&self, api: &mut RuntimeTraceApi, event: Ime) {
+        // Focus and visibility can change between two redraws. Never forward a
+        // late commit to another control or to a newly focused inspector.
+        if api.native_edit_ime_target().map(|(id, _)| id) != Some(self.generation) {
+            return;
+        }
+        match event {
+            Ime::Preedit(text, _) => api.set_native_edit_preedit(text),
+            Ime::Commit(text) => {
+                api.clear_native_edit_preedit();
+                api.append_native_edit_text(&text);
+            }
+            Ime::Disabled => api.clear_native_edit_preedit(),
+            _ => {}
+        }
+    }
 }
 
 struct WindowApp {
@@ -141,6 +212,14 @@ impl ApplicationHandler for WindowApp {
     }
 
     fn destroy_surfaces(&mut self, _target: &dyn ActiveEventLoop) {
+        if let Some(graphics) = self.graphics.as_mut() {
+            EditIme::sync(&mut graphics.ime, None, |request| {
+                graphics.window.request_ime_update(request)
+            });
+        }
+        if let Some(runtime) = self.runtime.as_mut() {
+            runtime.api.clear_native_edit_preedit();
+        }
         self.graphics = None;
     }
 
@@ -175,6 +254,7 @@ impl ApplicationHandler for WindowApp {
             last_monitor_sync,
             scheduled_redraw,
             occluded,
+            ime,
         }) = graphics.as_mut()
         else {
             return;
@@ -233,6 +313,10 @@ impl ApplicationHandler for WindowApp {
                     runtime
                         .api
                         .sync_host_window_state(focused, window.is_minimized().unwrap_or(false));
+                    if !focused {
+                        runtime.api.clear_native_edit_preedit();
+                        EditIme::sync(ime, None, |request| window.request_ime_update(request));
+                    }
                     if !focused && runtime.api.input_requires_focus {
                         pending_input_events.clear();
                         runtime.api.pending_input_state = None;
@@ -244,6 +328,11 @@ impl ApplicationHandler for WindowApp {
                         runtime.api.mouse_pressed = false;
                         runtime.api.finish_graph_knob_drag();
                     }
+                }
+            }
+            WindowEvent::Ime(event) => {
+                if let (Some(ime), Some(runtime)) = (ime.as_ref(), runtime.as_mut()) {
+                    ime.handle(&mut runtime.api, event);
                 }
             }
             WindowEvent::DragEntered { id, .. } => {
@@ -646,6 +735,11 @@ impl ApplicationHandler for WindowApp {
                     if std::mem::take(&mut runtime.api.pending_window_minimize) {
                         window.set_minimized(true);
                     }
+                    let ime_target = runtime.api.native_edit_ime_target().map(|(generation, rect)| {
+                        let [x, y, w, h] = rect.map(|v| v as f32);
+                        EditIme::new(generation, renderer.game_to_surface_rect(x, y, w, h))
+                    });
+                    EditIme::sync(ime, ime_target, |request| window.request_ime_update(request));
                     if let Some(visible) = runtime.api.pending_cursor_visible.take() {
                         window.set_cursor_visible(visible);
                     }
@@ -935,6 +1029,7 @@ impl WindowApp {
             last_monitor_sync: None,
             scheduled_redraw: false,
             occluded: false,
+            ime: None,
         })
     }
 }
@@ -1097,4 +1192,122 @@ mod tests {
         );
     }
 
+}
+
+#[cfg(test)]
+mod ime_tests {
+    use super::{EditIme, Ime, ImeRequest, KeyCode, RuntimeTraceApi};
+    use crate::{NativeCallFrame, NativeOpcode, SoundApi, Value, archive::ResourceManager};
+
+    fn dispatch(api: &mut RuntimeTraceApi, id: u16, args: &[i32]) {
+        let args = args.iter().copied().map(Value::Int).collect();
+        let mut call = NativeCallFrame::new(NativeOpcode { group: 0xB0, id }, args);
+        api.dispatch_native_user(&mut call).unwrap().unwrap();
+    }
+
+    fn create(api: &mut RuntimeTraceApi, max_chars: i32) -> EditIme {
+        dispatch(api, 0x20, &[10, 20, 296, 56, 0, 30, max_chars, 1]);
+        let (generation, rect) = api.native_edit_ime_target().unwrap();
+        assert_eq!(rect, [10, 20, 296, 56]);
+        EditIme::new(generation, (10., 20., 296., 56.))
+    }
+
+    fn editor() -> (RuntimeTraceApi, EditIme) {
+        let manager = ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = RuntimeTraceApi::new(manager);
+        let ime = create(&mut api, 18);
+        (api, ime)
+    }
+
+    #[test]
+    fn ime_preedit_stays_out_of_script_text_and_commit_is_applied_once() {
+        let (mut api, ime) = editor();
+        assert!(api.append_native_edit_text("A"));
+        ime.handle(&mut api, Ime::Preedit("にほ".into(), Some((6, 6))));
+        assert!(api.handle_native_edit_key(KeyCode::Backspace));
+        assert!(api.handle_native_edit_key(KeyCode::Enter));
+        assert!(api.native_edit_ime_target().is_some());
+        assert_eq!(api.current_user_text(), "A");
+        ime.handle(&mut api, Ime::Preedit(String::new(), None));
+        ime.handle(&mut api, Ime::Commit("日本".into()));
+        assert_eq!(api.current_user_text(), "A日本");
+        assert!(api.handle_native_edit_key(KeyCode::Backspace));
+        assert_eq!(api.current_user_text(), "A日");
+        assert!(api.handle_native_edit_key(KeyCode::Enter));
+        assert!(api.native_edit_ime_target().is_none());
+    }
+
+    #[test]
+    fn ime_commit_obeys_b0_29_and_existing_edit_limits() {
+        let (mut api, ime) = editor();
+        dispatch(&mut api, 0x29, &[1]);
+        ime.handle(&mut api, Ime::Commit("aあb".into()));
+        dispatch(&mut api, 0x29, &[0]);
+        ime.handle(&mut api, Ime::Commit("Z😀".into()));
+        assert_eq!(api.current_user_text(), "あZ😀");
+        ime.handle(&mut api, Ime::Commit("い".repeat(20)));
+        assert_eq!(api.current_user_text(), format!("あZ😀{}", "い".repeat(15)));
+        let (mut api, _) = editor();
+        let ime = create(&mut api, 256);
+        ime.handle(&mut api, Ime::Commit("あ".repeat(128)));
+        assert_eq!(api.current_user_text(), "あ".repeat(127));
+    }
+
+    #[test]
+    fn ime_late_commits_cannot_cross_focus_or_control_changes() {
+        let (mut api, ime) = editor();
+        ime.handle(&mut api, Ime::Preedit("x".into(), None));
+        api.sync_host_window_state(false, false);
+        ime.handle(&mut api, Ime::Commit("a".into()));
+        api.sync_host_window_state(true, false);
+        dispatch(&mut api, 0x24, &[0]);
+        ime.handle(&mut api, Ime::Commit("b".into()));
+        dispatch(&mut api, 0x24, &[1]);
+        ime.handle(&mut api, Ime::Commit("c".into()));
+        let replacement = create(&mut api, 18);
+        ime.handle(&mut api, Ime::Commit("d".into()));
+        replacement.handle(&mut api, Ime::Commit("e".into()));
+        assert!(api.handle_native_edit_key(KeyCode::Tab));
+        replacement.handle(&mut api, Ime::Commit("f".into()));
+        assert_eq!(api.current_user_text(), "e");
+    }
+
+    #[test]
+    fn ime_disabled_cancels_the_preview_without_deleting_committed_text() {
+        let (mut api, ime) = editor();
+        ime.handle(&mut api, Ime::Commit("AB".into()));
+        ime.handle(&mut api, Ime::Preedit("あ".into(), None));
+        ime.handle(&mut api, Ime::Disabled);
+        assert!(api.handle_native_edit_key(KeyCode::Backspace));
+        assert_eq!(api.current_user_text(), "A");
+    }
+
+    #[test]
+    fn ime_requests_follow_resize_and_replacement_even_at_the_same_position() {
+        let mut current = None;
+        let mut requests = Vec::new();
+        let area = EditIme::new(1, (2.6, 3.2, 300., 64.));
+        let moved = EditIme::new(1, (12., 16., 600., 128.));
+        let replacement = EditIme {
+            generation: 2,
+            ..moved
+        };
+        assert_eq!((area.position.x, area.position.y), (3, 3));
+        for target in [Some(area), Some(area), Some(moved), Some(replacement), None] {
+            EditIme::sync(&mut current, target, |request| {
+                requests.push(request);
+                Ok(())
+            });
+        }
+        assert!(matches!(
+            requests.as_slice(),
+            [
+                ImeRequest::Enable(_),
+                ImeRequest::Update(_),
+                ImeRequest::Disable,
+                ImeRequest::Enable(_),
+                ImeRequest::Disable
+            ]
+        ));
+    }
 }

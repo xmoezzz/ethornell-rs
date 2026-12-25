@@ -35,8 +35,8 @@ thiserror = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-game-network = { path = "deps/game-network", optional = true, default-features = false }
-na_mpeg2_decoder = { path = "deps/na_mpeg2_decoder", optional = true, default-features = false, features = ["video-only"] }
+game-network = { path = "../game-network", optional = true, default-features = false }
+na_mpeg2_decoder = { path = "../na_mpeg2_decoder", optional = true, default-features = false, features = ["video-only"] }
 serde_json = { version = "1", optional = true }
 toml_edit = { version = "0.25", default-features = false, features = ["parse"], optional = true }
 libc = { version = "0.2", optional = true }

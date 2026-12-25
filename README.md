@@ -52,37 +52,6 @@ including the Android and iOS apps and the console ports.
 The window uses the game's icon from `icon.png`, an `.ico` file, or the icon
 resources embedded in its Windows executable, in that order.
 
-## Embedding the VM
-
-Copy [`crates/ethornell-vm`](crates/ethornell-vm) with its `deps/` directory
-into your project, or point Cargo at the same directory in this checkout.
-The default feature set exports `Vm`, `SysApi`, and the `archive`, `core`,
-`image` and `script` modules without a window, GPU or audio backend.
-
-For a host that owns the event loop, enable `runtime`.
-
-```toml
-[dependencies]
-ethornell-vm = { path = "crates/ethornell-vm", features = ["runtime"] }
-```
-
-Create a session with `ethornell_vm::runtime::HostRuntime::create` and a
-`HostConfig`. A desktop host can pass its own wgpu surface to
-`ethornell_vm::render::Renderer::from_surface`, attach the renderer with
-`attach_renderer`, then forward input and call `step` each frame.
-
-| Feature | Adds |
-| --- | --- |
-| `runtime` | Game sessions, rendering, audio and movie playback |
-| `desktop` | Window and launcher used by the separate `ethornell-cli` |
-| `mobile` | Android JNI and iOS C interfaces |
-| `web` | Browser worker bindings for WebAssembly |
-| `console` | Native GPU interface for Switch and Vita |
-| `nfs`, `smb` | Optional network resources on supported hosts |
-
-Each platform feature enables `runtime`. The [platform build scripts](platform/README.md)
-select the library format for each host. Ordinary Cargo dependencies build an rlib.
-
 ## Game configuration
 
 An optional `config.toml` sits in the game directory beside its ARC files.
