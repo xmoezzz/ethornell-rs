@@ -410,39 +410,47 @@ impl<'a> CbgV2Decoder<'a> {
         })
     }
 
-    fn unpack_zeros(input: &[u8], output: &mut [u8]) {
-        let mut dst = 0usize;
-        let mut dec_zero = false;
-        let mut src = 0usize;
-        while dst < output.len() {
-            let mut code_length = 0usize;
-            let mut count = 0usize;
-            loop {
-                if src >= input.len() {
-                    return;
+    // Both v1 and MT expand into fresh, zero-filled pixels. Each literal
+    // run is followed by a count of zeros that can be skipped in place
+    fn unpack_zeros(mut input: &[u8], mut output: &mut [u8]) {
+        fn count(input: &mut &[u8]) -> Option<usize> {
+            let mut len = 0;
+            for shift in (0..usize::BITS).step_by(7) {
+                let (&byte, rest) = input.split_first()?;
+                *input = rest;
+                let part = usize::from(byte & 0x7f);
+                if part > usize::MAX >> shift {
+                    return None;
                 }
-                let code = input[src];
-                src += 1;
-                count |= ((code & 0x7f) as usize) << code_length;
-                code_length += 7;
-                if code & 0x80 == 0 {
-                    break;
+                len |= part << shift;
+                if byte < 128 {
+                    return Some(len);
                 }
             }
-            if dst + count > output.len() {
-                break;
-            }
-            if dec_zero {
-                output[dst..dst + count].fill(0);
+            None
+        }
+
+        while !output.is_empty() {
+            let Some(n) = count(&mut input) else { return };
+            // A fixed-size copy avoids a variable-length memcpy for short
+            // runs. Clear the excess even if the next count is truncated
+            if n <= 16 && input.len() >= 16 && output.len() >= 32 {
+                output[..16].copy_from_slice(&input[..16]);
+                output[n..n + 16].fill(0);
+            } else if n <= input.len() && n <= output.len() {
+                output[..n].copy_from_slice(&input[..n]);
             } else {
-                if src + count > input.len() {
-                    break;
-                }
-                output[dst..dst + count].copy_from_slice(&input[src..src + count]);
-                src += count;
+                return;
             }
-            dec_zero = !dec_zero;
-            dst += count;
+            input = &input[n..];
+            let tail = &mut output[n..];
+            let Some(zeros) = count(&mut input) else {
+                return;
+            };
+            let Some(remaining) = tail.get_mut(zeros..) else {
+                return;
+            };
+            output = remaining;
         }
     }
 
@@ -1624,6 +1632,29 @@ mod tests {
         header[4..6].copy_from_slice(&bpp.to_le_bytes());
         header[8..].copy_from_slice(&[2, 0, 1, 0, 7, 0, 9, 0]);
         crate::image::encode_cbg_v1(&header, pixels, 1234)
+    }
+
+    #[test]
+    fn v1_preserves_complete_runs_before_an_incomplete_literal() {
+        // A literal, 128 zeros, then two literals with no zeros between
+        // them. The last literal run asks for seven bytes but only six remain
+        let packed = [1, 7, 0x80, 1, 1, 8, 0, 1, 9, 1, 7, 10, 11, 12, 13, 14, 15];
+        let mut pixels = [0; 139];
+        CbgV2Decoder::unpack_zeros(&packed, &mut pixels);
+        assert_eq!(pixels[0], 7);
+        assert_eq!(pixels[1..129], [0; 128]);
+        assert_eq!(pixels[129..131], [8, 9]);
+        assert_eq!(pixels[131..], [0; 8]);
+    }
+
+    #[test]
+    fn v1_stops_at_an_oversized_run_count() {
+        let mut packed = vec![1, 7];
+        packed.extend([0x80; 10]);
+        packed.extend([0, 1, 9]);
+        let mut pixels = [0; 4];
+        CbgV2Decoder::unpack_zeros(&packed, &mut pixels);
+        assert_eq!(pixels, [7, 0, 0, 0]);
     }
 
     #[test]
