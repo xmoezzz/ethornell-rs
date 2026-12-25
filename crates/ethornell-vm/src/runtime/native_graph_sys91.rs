@@ -981,7 +981,13 @@ impl RuntimeTraceApi {
                             && args.get(count - 4).map(value_to_i32).unwrap_or_default() != 0;
                         self.legacy_window_text_style(target, rgb, no_shadow)
                     });
-                self.start_native_message_with_encoding(text.to_string(), Some(target), None, style);
+                self.start_native_message_with_encoding(
+                    text.to_string(),
+                    Some(target),
+                    None,
+                    style,
+                    true,
+                );
                 let mut config = self.native_message_procedure_config(
                     crate::NativeMessageProcedureClass::DspMsgEx,
                     target,
@@ -1122,9 +1128,7 @@ impl RuntimeTraceApi {
                 if !self.graph91_is_window(window) {
                     return Some(Err(crate::VmError::Runtime(WINDOW_HANDLE.into())));
                 }
-                // The next message starts at the new cursor; the engine's
-                // one message node can't keep the old text elsewhere.
-                self.message_pages.remove(&window);
+                self.break_window_message_page(window);
                 let state = self.surface_text_states.entry(window).or_default();
                 state.cursor_x = x;
                 state.cursor_y = y;

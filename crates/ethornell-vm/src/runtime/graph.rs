@@ -367,6 +367,8 @@ pub(crate) struct RuntimeSurface {
     pub(crate) blend_mode: i32,
     /// Cut active selection items out of a temporary copy of the text layer.
     pub(crate) punch_items: bool,
+    /// Mode 0x40 mask parameter for isolated window composition.
+    pub(crate) punch_items_mask_parameter: i32,
     /// CDspObjWindow+864. Native text layout adds this percentage of the font
     /// height to each line advance; accepted values are 0..=800.
     pub(crate) line_spacing_percent: i32,
@@ -402,6 +404,7 @@ impl RuntimeSurface {
             composition_order: [0, 1, 2],
             blend_mode: 0,
             punch_items: false,
+            punch_items_mask_parameter: 1,
             line_spacing_percent: 0,
             message_variant: 0,
             enabled: true,
@@ -1002,6 +1005,8 @@ pub(crate) struct NativeMode5Geometry {
 pub(crate) struct RuntimeMode5RenderState {
     pub(crate) local_affine_quad: [[f32; 2]; 4],
     pub(crate) linear_sampling: bool,
+    /// Live bitmap binding when the draw uses a source bitmap directly.
+    pub(crate) display_resource: i32,
 }
 
 impl NativeMode5NodeArgs {

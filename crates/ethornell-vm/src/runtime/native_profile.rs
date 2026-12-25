@@ -226,35 +226,33 @@ fn x86_dispatch_address(code: &[u8]) -> Option<u32> {
 
 // Match complete x86 instructions at the observed offsets. A relative call
 // target is compared by address within each wrapper, never by file offset.
-fn x86_variants(eq: &[u8], get: &[u8], ee: &[u8], ef: &[u8], caret: &[u8]) -> InstructionVariants {
-    fn same_calls(body: &[u8], positions: &[usize]) -> bool {
-        let mut target = None;
-        for &pos in positions {
-            let Some([0xe8, a, b, c, d]) = body.get(pos..pos + 5) else {
-                return false;
-            };
-            let destination = pos as i64 + 5 + i64::from(i32::from_le_bytes([*a, *b, *c, *d]));
-            if target
-                .replace(destination)
-                .is_some_and(|old| old != destination)
-            {
-                return false;
-            }
+fn same_x86_calls(body: &[u8], positions: &[usize]) -> bool {
+    let mut target = None;
+    for &pos in positions {
+        let Some([0xe8, a, b, c, d]) = body.get(pos..pos + 5) else {
+            return false;
+        };
+        let destination = pos as i64 + 5 + i64::from(i32::from_le_bytes([*a, *b, *c, *d]));
+        if target.replace(destination).is_some_and(|old| old != destination) {
+            return false;
         }
-        true
     }
+    true
+}
+
+fn x86_variants(eq: &[u8], get: &[u8], ee: &[u8], ef: &[u8], caret: &[u8]) -> InstructionVariants {
     InstructionVariants {
         // 44BF70 / 45C110 compare the raw byte strings in pairs.
-        byte_string_equality: same_calls(eq, &[8, 16])
+        byte_string_equality: same_x86_calls(eq, &[8, 16])
             && eq.get(21..32)
                 == Some(&[
                     0x83, 0xc4, 8, 0x8a, 0x10, 0x8a, 0x1e, 0x8a, 0xca, 0x3a, 0xd3,
                 ]),
         // 44C040 / 45C1E0 call the operand writer three times.
-        getchar_three_results: same_calls(get, &[35, 43, 64])
+        getchar_three_results: same_x86_calls(get, &[35, 43, 64])
             && get.get(69..74) == Some(&[0x5f, 0x33, 0xc0, 0x5e, 0xc3]),
         // 453500 / 463EA0 pop three cells and return directly after the setter.
-        caret_without_status: same_calls(caret, &[9, 18, 27])
+        caret_without_status: same_x86_calls(caret, &[9, 18, 27])
             && caret.get(32..36) == Some(&[0x57, 0x53, 0x50, 0xe8])
             && caret.get(40..49) == Some(&[0x83, 0xc4, 0x0c, 0x33, 0xc0, 0x5f, 0x5e, 0x5b, 0xc3]),
         // 45C160 / 46EF20 and 45C180 / 46EF40 push EAX before returning.
@@ -356,12 +354,20 @@ impl<'a> Executable<'a> {
     /// Follow the x86 dispatcher's checked table load and indirect call.
     /// Only use a selector when both instructions reference the same table.
     fn selector_body(&self, dispatcher: u64, id: u8) -> Option<&'a [u8]> {
+        self.code(self.selector_address(dispatcher, id)?)
+    }
+
+    fn selector_address(&self, dispatcher: u64, id: u8) -> Option<u64> {
         let code = self.code(dispatcher)?.get(..78)?;
         let address = x86_dispatch_address(code)?.checked_add(u32::from(id) * 4)?;
-        self.x86_table_body(address)
+        self.x86_table_pointer(address)
     }
 
     fn x86_table_body(&self, address: u32) -> Option<&'a [u8]> {
+        self.code(self.x86_table_pointer(address)?)
+    }
+
+    fn x86_table_pointer(&self, address: u32) -> Option<u64> {
         let rva = address.checked_sub(u32::try_from(self.base).ok()?)?;
         let section = self.pe.section_headers().iter().find(|s| {
             s.Characteristics & 0x20000000 == 0
@@ -375,7 +381,35 @@ impl<'a> Executable<'a> {
             .ok()?
             .get(offset..)?
             .get(..4)?;
-        self.code(u64::from(u32::from_le_bytes(slot.try_into().ok()?)))
+        Some(u64::from(u32::from_le_bytes(slot.try_into().ok()?)))
+    }
+
+    fn x86_call_target(&self, address: u64, offset: usize) -> Option<u64> {
+        let [0xe8, a, b, c, d] = self.code(address)?.get(offset..offset + 5)? else {
+            return None;
+        };
+        address.checked_add(offset as u64 + 5)?
+            .checked_add_signed(i64::from(i32::from_le_bytes([*a, *b, *c, *d])))
+    }
+
+    fn graph_control_enables_draw(&self, dispatcher: u64) -> Option<bool> {
+        // 90:20 and 90:21 share a factory. Its alpha-only path forwards
+        // to the same initializer as the position/alpha path.
+        let alpha = self.selector_address(dispatcher, 0x20)?;
+        let position = self.selector_address(dispatcher, 0x21)?;
+        let factory = self.x86_call_target(alpha, 0x76)?;
+        if self.x86_call_target(position, 0xa0)? != factory {
+            return None;
+        }
+        let init = self.x86_call_target(factory, 0xca)?;
+        let alpha_init = self.x86_call_target(factory, 0xd8)?;
+        // The shared initializer calls the draw-enable virtual with true,
+        // before invalidating the target through the next virtual.
+        Some(self.x86_call_target(alpha_init, 0x30)? == init
+            && self.code(init)?.get(0x8e..0xa3) == Some(&[
+                0x6a, 1, 0x89, 0x4e, 0x5c, 0x8b, 0x4e, 0x24, 0x8b, 0x11, 0xff, 0x52,
+                4, 0x8b, 0x4e, 0x24, 0x8b, 1, 0xff, 0x50, 8,
+            ]))
     }
 
     fn instruction_variants(&self, table: &[u64]) -> InstructionVariants {
@@ -390,6 +424,106 @@ impl<'a> Executable<'a> {
             handler(0x80, 0xef),
             handler(0x90, 0x9a),
         );
+        variants.control_enables_draw = self.graph_control_enables_draw(table[0x90]) == Some(true);
+        // The 1.29 background controller pops two flags and forwards them
+        // without pushing a result. Later builds place this call at 90:4C.
+        let background = handler(0x90, 0x48);
+        variants.background_control_48 = background.starts_with(&[0x56, 0x8b, 0x74, 0x24, 8, 0x57, 0x8b, 0xce])
+            && same_x86_calls(background, &[8, 17])
+            && background.get(13..17) == Some(&[0x8b, 0xce, 0x8b, 0xf8])
+            && background.get(22..25) == Some(&[0x57, 0x50, 0xe8])
+            && background.get(29..37) == Some(&[0x83, 0xc4, 8, 0x33, 0xc0, 0x5f, 0x5e, 0xc3]);
+        // 4265C0 binds two bitmap regions and a mask, then sets alpha.
+        // The nine-operand handler also takes a mask shift.
+        let masked_background = handler(0x90, 0x43);
+        variants.background_mask_without_shift = masked_background.starts_with(&[0x81, 0xec, 0x14, 1, 0, 0, 0x53, 0x55, 0x56])
+            && same_x86_calls(masked_background, &[19, 28, 37, 48, 59, 70, 79, 90])
+            && masked_background.get(101) == Some(&0xe8)
+            && masked_background.get(134) == Some(&0xe8)
+            && masked_background.get(139..146) == Some(&[0x83, 0xc4, 0x28, 0x48, 0x83, 0xf8, 4]);
+        // Build 337.2 retrieves the launch mode and pushes it without
+        // consuming any guest operands.
+        let launcher = handler(0x80, 0xfc);
+        variants.launcher_mode_fc = launcher.first() == Some(&0xe8)
+            && launcher.get(5..11) == Some(&[0x8b, 0x4c, 0x24, 4, 0x50, 0xe8])
+            && launcher.get(15..18) == Some(&[0x33, 0xc0, 0xc3]);
+        // 429D80 queries a scope using its high-byte tag and pushes the bits.
+        let input = handler(0x80, 0x1b);
+        variants.input_query_1b = input.starts_with(&[0x56, 0x8b, 0x74, 0x24, 8, 0x8b, 0xce, 0xe8])
+            && input.get(12..23) == Some(&[0xc1, 0xe0, 0x18, 0x05, 0xff, 0xff, 0xff, 0, 0x50, 0x50, 0xe8])
+            && input.get(27..34) == Some(&[0x83, 0xc4, 8, 0x8b, 0xce, 0x50, 0xe8])
+            && input.get(38..42) == Some(&[0x33, 0xc0, 0x5e, 0xc3]);
+        let message = handler(0x80, 0xff);
+        variants.message_box_ff = message.starts_with(&[0x8b, 0x44, 0x24, 4, 0x50, 0xe8])
+            && message.get(16..22) == Some(&[0x83, 0xc4, 4, 0x6a, 0x40, 0x68])
+            && message.get(26..30) == Some(&[0x50, 0x51, 0xff, 0x15])
+            && message.get(34..37) == Some(&[0x33, 0xc0, 0xc3]);
+        let load = handler(0x80, 0x80);
+        variants.status_only_global_load = load.starts_with(&[0x56, 0xe8])
+            && load.get(10..21) == Some(&[0x85, 0xc0, 0x74, 0x3e, 0x3d, 1, 0, 0, 0x80, 0x74, 0x26])
+            && same_x86_calls(load, &[50, 67, 81])
+            && load.get(86..90) == Some(&[0x33, 0xc0, 0x5e, 0xc3]);
+        let title = handler(0x80, 0x64);
+        variants.window_title_64 = title.starts_with(&[0x8b, 0x44, 0x24, 4, 0x50, 0xe8])
+            && title.get(10..12) == Some(&[0x8b, 0x0d])
+            && title.get(16..23) == Some(&[0x83, 0xc4, 4, 0x50, 0x51, 0xff, 0x15])
+            && title.get(27..30) == Some(&[0x33, 0xc0, 0xc3]);
+        let cursor = handler(0x80, 0x62);
+        variants.cursor_index_62 = cursor.starts_with(&[0x81, 0xec, 0, 1, 0, 0, 0x56, 0x57])
+            && cursor.get(22..33) == Some(&[0x8b, 0xf0, 0x85, 0xf6, 0x7c, 5, 0x83, 0xfe, 4, 0x7e, 0x1e])
+            && cursor.get(63..65) == Some(&[0x89, 0x35])
+            && cursor.get(69..80) == Some(&[0x5f, 0x33, 0xc0, 0x5e, 0x81, 0xc4, 0, 1, 0, 0, 0xc3]);
+        // The older graphics wrappers keep distinct selector numbers even
+        // when the runtime can reuse their later equivalents.
+        let text = handler(0x90, 0x1a);
+        variants.bitmap_text_1a = text.starts_with(&[0x81, 0xec, 0x20, 1, 0, 0, 0x53, 0x55, 0x56])
+            && same_x86_calls(text, &[19, 30, 41, 52, 63, 72, 94, 105, 116])
+            && text.get(80) == Some(&0xe8)
+            && text.get(340) == Some(&0xe8);
+        let invert = handler(0x90, 0x1e);
+        variants.invert_gray_bitmap_1e = invert.starts_with(&[0x56, 0x8b, 0x74, 0x24, 8, 0x8b, 0xce, 0xe8])
+            && invert.get(12..14) == Some(&[0x50, 0xe8])
+            && invert.get(18..32) == Some(&[0x83, 0xc4, 4, 0x33, 0xc9, 0x85, 0xc0, 0x0f, 0x94, 0xc1, 0x51, 0x8b, 0xce, 0xe8])
+            && invert.get(36..40) == Some(&[0x33, 0xc0, 0x5e, 0xc3]);
+        let sprite = handler(0x90, 0x55);
+        variants.sprite_bitmap_55 = sprite.starts_with(&[0x83, 0xec, 0x0c, 0x53, 0x55, 0x56])
+            && same_x86_calls(sprite, &[13, 22, 31, 40, 51, 62, 73])
+            && sprite.get(142..149) == Some(&[0x83, 0xc4, 0x3c, 0x85, 0xc0, 0x75, 0x0e]);
+        let font = handler(0x90, 0x87);
+        variants.window_font_87 = font.starts_with(&[0x81, 0xec, 0x10, 1, 0, 0, 0x53, 0x55, 0x56])
+            && same_x86_calls(font, &[19, 28, 37, 48, 59, 70, 79])
+            && font.get(123..129) == Some(&[0x83, 0xc4, 0x24, 0x83, 0xf8, 3]);
+        let spacing = handler(0x90, 0x8a);
+        variants.window_spacing_8a = spacing.starts_with(&[0x81, 0xec, 0, 1, 0, 0, 0x56])
+            && same_x86_calls(spacing, &[17, 26])
+            && spacing.get(31..34) == Some(&[0x57, 0x50, 0xe8])
+            && spacing.get(38..50) == Some(&[0x83, 0xc4, 8, 0x83, 0xf8, 1, 0x74, 0x10, 0x83, 0xf8, 0xff, 0x74]);
+        let mask = handler(0x90, 0x8b);
+        variants.window_mask_8b = mask.starts_with(&[0x53, 0x56, 0x8b, 0x74, 0x24, 0x0c, 0x57, 0x8b, 0xce])
+            && same_x86_calls(mask, &[9, 18, 27])
+            && mask.get(32..36) == Some(&[0x57, 0x53, 0x50, 0xe8])
+            && mask.get(40..47) == Some(&[0x83, 0xc4, 0x0c, 0x85, 0xc0, 0x75, 0x0e]);
+        let clear = handler(0x90, 0x8c);
+        variants.window_clear_8c = clear.starts_with(&[0x56, 0x8b, 0x74, 0x24, 8, 0x8b, 0xce, 0xe8])
+            && clear.get(12..14) == Some(&[0x50, 0xe8])
+            && clear.get(18..25) == Some(&[0x83, 0xc4, 4, 0x85, 0xc0, 0x75, 0x0e])
+            && clear.get(39..43) == Some(&[0x33, 0xc0, 0x5e, 0xc3]);
+        let bitmap = handler(0x90, 0x8d);
+        variants.window_bitmap_8d = bitmap.starts_with(&[0x81, 0xec, 0x0c, 1, 0, 0, 0x53, 0x55, 0x56])
+            && same_x86_calls(bitmap, &[19, 28, 37, 46, 57, 68])
+            && bitmap.get(121..134) == Some(&[0x83, 0xc4, 0x30, 0x83, 0xf8, 1, 0x74, 0x18, 0x83, 0xf8, 2, 0x74, 0x31]);
+        // Build 337.2 leaves archive loading at A0:11. A0:12 pops a
+        // channel and play flag and forwards its inverse as pause.
+        let playback = handler(0xa0, 0x12);
+        variants.bgm_playback_12 = playback.starts_with(&[0x53, 0x56, 0x8b, 0x74, 0x24, 0x0c, 0x57, 0x8b, 0xce])
+            && same_x86_calls(playback, &[9, 18])
+            && playback.get(32..42) == Some(&[0x33, 0xc0, 0x85, 0xdb, 0x0f, 0x94, 0xc0, 0x50, 0x57, 0xe8])
+            && playback.get(46..55) == Some(&[0x83, 0xc4, 0x10, 0x33, 0xc0, 0x5f, 0x5e, 0x5b, 0xc3]);
+        let ramp = handler(0xa0, 0x14);
+        variants.bgm_ramp_14 = ramp.starts_with(&[0x53, 0x55, 0x56, 0x8b, 0x74, 0x24, 0x10, 0x57, 0x8b, 0xce])
+            && same_x86_calls(ramp, &[10, 19, 28])
+            && ramp.get(49..53) == Some(&[0x55, 0x57, 0x53, 0xe8])
+            && ramp.get(57..67) == Some(&[0x83, 0xc4, 0x1c, 0x33, 0xc0, 0x5f, 0x5e, 0x5d, 0x5b, 0xc3]);
         // A direct return (46AD70, 4406D0) takes no BP operands.
         let hook = bp(0x7f);
         // Itsusora 43AE40 and KiraKira 43FE80 use only local buffers.
@@ -626,6 +760,7 @@ fn inspect_pre_169(exe: &Executable<'_>) -> Option<Capabilities> {
         return None;
     }
     let banners: &[(&[u8], [u16; 4])] = &[
+        (b"Ethornell - Buriko General Interpreter ver 1.29 ( build : 337.2 )", [1, 29, 337, 2]),
         (b"Ethornell - Buriko General Interpreter ver 1.58 ( build : 389.2 )", [1, 58, 389, 2]),
         (b"Ethornell - Buriko General Interpreter ver 1.63 ( build : 396.2 )", [1, 63, 396, 2]),
         (b"Ethornell - Buriko General Interpreter ver 1.64 ( build : 398.3 )", [1, 64, 398, 3]),
@@ -646,19 +781,21 @@ fn inspect_pre_169(exe: &Executable<'_>) -> Option<Capabilities> {
     let version = NativeVersion { engine: Some(engine), compatibility: None };
     let tables = exe.tables(
         &[0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 12, 0x40, 0x48, 0x49,
-          0x80, 0x90, 0x91, 0x92, 0xa0, 0xb0, 0xc0],
+          0x80, 0x90, 0x91, 0xa0, 0xb0, 0xc0],
         &[3, 7, 0x3d, 0x41, 0x76, 0x81],
     );
     let [table] = tables.as_slice() else { return None };
     // 1.66 adds the main FF dispatcher before the 81 family appears.
-    if (engine[1] == 66 && exe.code(table[0xff]).is_none())
+    if (engine[1] == 29 && table[0x92] != 0)
+        || (engine[1] != 29 && exe.code(table[0x92]).is_none())
+        || (engine[1] == 66 && exe.code(table[0xff]).is_none())
         || (engine[1] != 66 && table[0xff] != 0)
         || !exe.code(table[4])?.get(..40)?.windows(5).any(|s| s == [0x0d, 0, 0, 0, 0x10])
     {
         return None;
     }
     let mut variants = version.legacy_handlers();
-    variants.bp_7f_no_operands = exe.instruction_variants(table).bp_7f_no_operands;
+    variants.merge(exe.instruction_variants(table));
     Some(Capabilities {
         variants,
         version,
@@ -1609,6 +1746,24 @@ mod tests {
             }
             Some([1, 667, 0 | 3, 0]) => {
                 assert!(caps.variants.bp_7f_sort && !caps.variants.bp_7f_buffers && !caps.fused_bp);
+            }
+            Some([1, 29, 337, 2]) => {
+                assert_eq!(caps.version.compatibility, None);
+                assert!(!caps.modern_tags && !caps.fused_bp);
+                assert!(caps.variants.control_enables_draw);
+                let abi = NativeAbi { variants: caps.variants, ..caps.resolve_abi(NativeAbi::default()) };
+                for (group, selector, args, outputs) in [
+                    (0x80, 0x1b, 1, 1),
+                    (0x80, 0x62, 1, 0), (0x80, 0x80, 0, 1), (0x80, 0xfc, 0, 1),
+                    (0x90, 0x1a, 10, 1), (0x90, 0x1e, 1, 1),
+                    (0x90, 0x43, 8, 0), (0x90, 0x48, 2, 0), (0x90, 0x55, 7, 0),
+                    (0x90, 0x87, 7, 0), (0x90, 0x8a, 2, 0), (0x90, 0x8b, 3, 0),
+                    (0x90, 0x8c, 1, 0), (0x90, 0x8d, 6, 0), (0x80, 0xff, 1, 0),
+                    (0xa0, 0x12, 2, 0), (0xa0, 0x14, 3, 0),
+                ] {
+                    let call = abi.lookup(group, selector).unwrap();
+                    assert_eq!((call.argc, call.stack_outputs), (args, outputs), "{group:02x}:{selector:02x}");
+                }
             }
             Some([1, 66, 428, 6]) => assert!(caps.variants.bp_7f_no_operands),
             Some([1,653,3,0] | [1,69,0,0]) => assert!(!caps.fused_bp),

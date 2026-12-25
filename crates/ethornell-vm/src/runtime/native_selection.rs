@@ -653,6 +653,7 @@ impl RuntimeTraceApi {
                     size,
                     line_height: size,
                     formatted_layout: false,
+                    reserve_ruby_band: false,
                     color: [
                         ((style >> 16) & 255) as f32 / 255.0,
                         ((style >> 8) & 255) as f32 / 255.0,
@@ -949,7 +950,7 @@ mod tests {
         surface.punch_items = true;
         surface.x = 13.0;
         surface.y = 9.0;
-        api.draw_window_text_at_once(window, "Test", None, None);
+        api.draw_window_text_at_once(window, "Test", None, None, true);
         let pixel = |rgba: [u8; 4]| DecodedImage { width: 1, height: 1, rgba: rgba.to_vec() };
         let capture = |api: &RuntimeTraceApi| snapshot::compose_graph_object(api, window, None).unwrap();
         let frame = |api: &RuntimeTraceApi| {

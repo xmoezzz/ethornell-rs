@@ -15,7 +15,7 @@ impl Vm {
         api: &mut A,
         opcode: NativeOpcode,
     ) -> VmResult<Option<Value>> {
-        if self.native_abi.system == NativeAbiProfile::WaveMaster2
+        if (self.native_abi.system == NativeAbiProfile::WaveMaster2 || self.native_abi.variants.input_query_1b)
             && opcode == (NativeOpcode { group: 0x80, id: 0x1b })
         {
             return Ok(Some(Value::Int(api.query_input_event_bits(self.pop_int()?))));

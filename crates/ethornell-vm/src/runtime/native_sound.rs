@@ -35,8 +35,10 @@ impl RuntimeTraceApi {
             self.native_abi.sound.uses_wave_master() && id == 0x11;
         let wave_master_ramp =
             self.native_abi.sound.uses_wave_master() && id == 0x14;
-        let id = if wave_master_bgm_control {
+        let id = if wave_master_bgm_control || (id == 0x12 && self.native_abi.variants.bgm_playback_12) {
             0x14
+        } else if id == 0x14 && self.native_abi.variants.bgm_ramp_14 {
+            0x16
         } else if id == 0x21 && self.native_abi.sound == crate::NativeAbiProfile::WaveMaster2 {
             // 41F6E0 -> 4259F0 releases the resident SE buffer.
             0x22

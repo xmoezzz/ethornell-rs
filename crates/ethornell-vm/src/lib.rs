@@ -4345,8 +4345,8 @@ impl Vm {
                 if (code, id) == (0x80, 0x3c) {
                     self.resolve_sys80_3c_file(api)?;
                 }
-                let early_message = self.native_abi.system.uses_wave_master()
-                    && (code, id) == (0x80, 0xff);
+                let early_message = (code, id) == (0x80, 0xff)
+                    && (self.native_abi.system.uses_wave_master() || self.native_abi.variants.message_box_ff);
                 if !early_message && api.host_requests_enabled() {
                     if self.intercept_native_host_request(api, opcode)? {
                         self.pc = next_pc;
@@ -7171,8 +7171,10 @@ impl Vm {
             args.push(self.pop_value()?);
         }
         args.reverse();
-        if self.native_abi.sound.uses_wave_master() && (group, id) == (0xa0, 0x11) {
-            // WaveMaster takes a channel and an integer playback flag here.
+        if group == 0xa0 && ((id == 0x11 && self.native_abi.sound.uses_wave_master())
+            || (id == 0x12 && self.native_abi.variants.bgm_playback_12))
+        {
+            // Both early playback selectors take only a channel and a flag.
             return Ok(args);
         }
         // The handlers' `char *` arguments (sub_48EA40) reach the host as
@@ -12245,6 +12247,7 @@ impl Vm {
     fn normalize_sound_string_args(&mut self, group: u8, id: u16) -> VmResult<()> {
         let positions_from_top: &[usize] = match (group, id) {
             (0xa0, 0x11) if self.native_abi.sound.uses_wave_master() => &[],
+            (0xa0, 0x12) if self.native_abi.variants.bgm_playback_12 => &[],
             (0xa0, 0x21) if self.native_abi.sound == NativeAbiProfile::WaveMaster2 => &[],
             (0xa0, 0x11) => &[2, 3],
             // funcs_487CFE[0x12] -> sub_487280 converts source arguments

@@ -1,7 +1,7 @@
 use crate::runtime::{
     RuntimeTraceApi,
     text::RuntimeTextNode,
-    graph::{RuntimeGraphDrawItem, RuntimeGraphLayer},
+    graph::{RuntimeClipRect, RuntimeGraphDrawItem, RuntimeGraphLayer},
 };
 use ab_glyph::{Font, FontArc, PxScale, point};
 use crate::core::{
@@ -164,7 +164,7 @@ fn raster_byte_len(width: u32, height: u32) -> Result<usize> {
     }
 }
 
-fn new_raster(width: u32, height: u32) -> Option<DecodedImage> {
+pub(super) fn new_raster(width: u32, height: u32) -> Option<DecodedImage> {
     let result = raster_byte_len(width, height).and_then(|bytes| {
         let mut rgba = Vec::new();
         rgba.try_reserve_exact(bytes)
@@ -385,6 +385,104 @@ pub(super) struct MaskedWindowText {
 }
 
 pub(super) const MASKED_WINDOW_TEXT_PREFIX: &str = "runtime:masked-window-text:";
+pub(super) const WINDOW_TEXT_BITMAP_PREFIX: &str = "runtime:window-text:";
+
+pub(super) fn window_text_bitmap_key(window: i32) -> String {
+    format!("{WINDOW_TEXT_BITMAP_PREFIX}{window}")
+}
+
+pub(super) fn window_text_bitmap_item(
+    api: &RuntimeTraceApi,
+    window: i32,
+    capture: bool,
+) -> Option<RuntimeGraphDrawItem> {
+    let surface = api.graph_surfaces.get(&window)?;
+    if !api.window_text_visible(window)
+        || !api.object_enabled_for_layer(Some(window))
+        || (!capture && !api.surface_display_chain_visible(window, surface))
+    {
+        return None;
+    }
+    let key = window_text_bitmap_key(window);
+    let image = api.graph_images.get(&key)?;
+    Some(window_text_bitmap_draw_item(api, window, capture, key, image, surface.z))
+}
+
+fn window_text_bitmap_draw_item(
+    api: &RuntimeTraceApi,
+    window: i32,
+    capture: bool,
+    key: String,
+    image: &DecodedImage,
+    z: i32,
+) -> RuntimeGraphDrawItem {
+    let (x, y) = api.surface_world_position(window);
+    let width = image.width as f32;
+    let height = image.height as f32;
+    RuntimeGraphDrawItem {
+        key,
+        owner_object: Some(window),
+        x,
+        y,
+        width,
+        height,
+        src_x: 0.0,
+        src_y: 0.0,
+        src_width: width,
+        src_height: height,
+        opacity: if capture { 1.0 } else { api.surface_display_opacity(window) },
+        ignore_source_alpha: false,
+        rotation_degrees: 0.0,
+        destination_quad: None,
+        linear_sampling: false,
+        clip: api.surface_chain_clip(window),
+        z,
+        blend_mode: 128,
+        order_serial: 0,
+        hit_id: 0,
+    }
+}
+
+pub(super) fn draw_window_text_node(
+    api: &RuntimeTraceApi,
+    dest: &mut DecodedImage,
+    node_id: i32,
+    node: &RuntimeTextNode,
+    clip: Option<RuntimeClipRect>,
+) {
+    for positioned in api.presentation_text_nodes(node_id, node) {
+        let mut positioned = positioned.into_owned();
+        positioned.style_spans = api.text_node_style_spans(&positioned);
+        draw_transformed_text_node(
+            dest,
+            &positioned,
+            api.formatted_text_layout(&positioned),
+            api.text_node_shadow(&positioned),
+            clip,
+            api.named_font_transform(node.target_surface),
+        );
+    }
+}
+
+pub(super) fn premultiply_text_bitmap(image: &mut DecodedImage) {
+    for pixel in image.rgba.as_chunks_mut::<4>().0 {
+        let alpha = u32::from(pixel[3]);
+        for channel in &mut pixel[..3] {
+            *channel = ((u32::from(*channel) * alpha + 127) / 255) as u8;
+        }
+    }
+}
+
+pub(super) fn unpremultiply_text_bitmap(image: &mut DecodedImage) {
+    for pixel in image.rgba.as_chunks_mut::<4>().0 {
+        let alpha = u32::from(pixel[3]);
+        if alpha != 0 && alpha != 255 {
+            for channel in &mut pixel[..3] {
+                *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+    }
+}
 
 /// Rasterize only windows with active selection items. The retained text stays
 /// intact so moving or blinking an item restores the previous pixels.
@@ -425,30 +523,28 @@ pub(super) fn mask_window_text(
         .filter(|(id, node)| visible(node) && !overlays.iter().any(|&(overlay, _)| overlay == **id))
         .map(|(&id, _)| id)
         .collect();
-    let z = nodes.iter().map(|id| api.text_nodes[id].z).max()?;
-    let mut image = new_raster(surface.width.round() as u32, surface.height.round() as u32)?;
+    let bitmap = window_text_bitmap_item(api, window, capture)
+        .filter(|item| maximum_priority.is_none_or(|limit| item.z <= limit));
+    let z = nodes.iter().map(|id| api.text_nodes[id].z)
+        .chain(bitmap.iter().map(|item| item.z)).max()?;
+    let mut image = if let Some(item) = bitmap {
+        let mut image = api.graph_images[&item.key].clone();
+        premultiply_text_bitmap(&mut image);
+        image
+    } else {
+        new_raster(surface.width.round() as u32, surface.height.round() as u32)?
+    };
     let (x, y) = api.surface_world_position(window);
     let clip = api.surface_chain_clip(window).map(|mut clip| {
         clip.x -= x;
         clip.y -= y;
         clip
     });
-    let draw = |dest: &mut DecodedImage, node: &RuntimeTextNode| {
-        for positioned in api.presentation_text_nodes(node) {
-            let mut positioned = (*positioned).clone();
-            positioned.style_spans = api.text_node_style_spans(&positioned);
-            draw_transformed_text_node(
-                dest,
-                &positioned,
-                api.formatted_text_layout(&positioned),
-                api.text_node_shadow(&positioned),
-                clip,
-                api.named_font_transform(Some(window)),
-            );
-        }
+    let draw = |dest: &mut DecodedImage, id: i32| {
+        draw_window_text_node(api, dest, id, &api.text_nodes[&id], clip);
     };
     for id in &nodes {
-        draw(&mut image, &api.text_nodes[id]);
+        draw(&mut image, *id);
     }
     for (id, format) in overlays {
         if let Some(layer) = api.graph_layers.get(&id)
@@ -456,54 +552,27 @@ pub(super) fn mask_window_text(
             && let Some(mask) = api.graph_images.get(&layer.key)
         {
             super::bitmap_blend::blit_mask_clear(
-                &mut image, mask, format, layer.x as i32, layer.y as i32, 1,
+                &mut image, mask, format, layer.x as i32, layer.y as i32, surface.punch_items_mask_parameter,
             );
         }
         if let Some(node) = api.text_nodes.get(&id)
             && node.enabled
         {
             let mut mask = new_raster(image.width, image.height)?;
-            draw(&mut mask, node);
-            super::bitmap_blend::blit_mask_clear(&mut image, &mask, 2, 0, 0, 1);
+            draw(&mut mask, id);
+            super::bitmap_blend::blit_mask_clear(&mut image, &mask, 2, 0, 0, surface.punch_items_mask_parameter);
         }
     }
     // Glyphs blended onto a transparent raster have premultiplied RGB.
     // Both the CPU compositor and GPU textures expect straight alpha.
-    for pixel in image.rgba.as_chunks_mut::<4>().0 {
-        let alpha = u32::from(pixel[3]);
-        if alpha != 0 && alpha != 255 {
-            for channel in &mut pixel[..3] {
-                *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
-            }
-        }
-    }
-    let width = image.width as f32;
-    let height = image.height as f32;
+    unpremultiply_text_bitmap(&mut image);
+    let item = window_text_bitmap_draw_item(
+        api, window, capture, format!("{MASKED_WINDOW_TEXT_PREFIX}{window}"), &image, z,
+    );
     Some(MaskedWindowText {
         image,
         nodes,
-        item: RuntimeGraphDrawItem {
-            key: format!("{MASKED_WINDOW_TEXT_PREFIX}{window}"),
-            owner_object: Some(window),
-            x,
-            y,
-            width,
-            height,
-            src_x: 0.0,
-            src_y: 0.0,
-            src_width: width,
-            src_height: height,
-            opacity: if capture { 1.0 } else { api.surface_display_opacity(window) },
-            ignore_source_alpha: false,
-            rotation_degrees: 0.0,
-            destination_quad: None,
-            linear_sampling: false,
-            clip: api.surface_chain_clip(window),
-            z,
-            blend_mode: 128,
-            order_serial: 0,
-            hit_id: 0,
-        },
+        item,
     })
 }
 
@@ -564,11 +633,16 @@ pub(crate) fn compose_runtime_region(
                 masked_nodes.extend(plane.nodes);
                 let item = translated_item(plane.item, origin);
                 composite_runtime_item(&mut out, &plane.image, &item);
+            } else if let Some(item) = window_text_bitmap_item(api, window, false)
+                && maximum_priority.is_none_or(|limit| item.z <= limit)
+            {
+                let image = &api.graph_images[&item.key];
+                composite_runtime_item(&mut out, image, &translated_item(item, origin));
             }
         }
         for node in api.text_nodes.iter()
             .filter(|(id, _)| !masked_nodes.contains(*id))
-            .flat_map(|(_, node)| api.presentation_text_nodes(node))
+            .flat_map(|(&id, node)| api.presentation_text_nodes(id, node))
         {
             if maximum_priority.is_none_or(|maximum| node.z <= maximum)
                 && api.should_draw_text_node(&node)
@@ -696,8 +770,7 @@ pub(crate) fn compose_graph_object(
     let mut out = new_raster(width.max(1), height.max(1))?;
 
     if let Some(surface) = surface
-        && !api.graph_object_properties.get(&surface.id)
-            .and_then(|p| p.properties.get(&0x88)).is_some_and(|v| v.0 == 0)
+        && api.window_background_enabled(surface.id)
         && let Some(resource_id) = surface.resource_id
         && let Some((key, region)) = api.resource_image_region(resource_id)
         && let Some(source) = api.graph_images.get(key)
@@ -745,19 +818,24 @@ pub(crate) fn compose_graph_object(
     }
 
     let masked = mask_window_text(api, object, true, None);
-    if let Some(plane) = &masked {
-        let mut item = plane.item.clone();
+    let text_bitmap = masked.as_ref().map(|plane| (plane.item.clone(), &plane.image))
+        .or_else(|| {
+            let item = window_text_bitmap_item(api, object, true)?;
+            let image = &api.graph_images[&item.key];
+            Some((item, image))
+        });
+    if let Some((mut item, image)) = text_bitmap {
         item.x -= origin_x;
         item.y -= origin_y;
         if let Some(clip) = &mut item.clip {
             clip.x -= origin_x;
             clip.y -= origin_y;
         }
-        composite_runtime_item(&mut out, &plane.image, &item);
+        composite_runtime_item(&mut out, image, &item);
     }
     for node in selected_text.into_iter()
         .filter(|(id, _)| masked.as_ref().is_none_or(|plane| !plane.nodes.contains(id)))
-        .flat_map(|(_, node)| api.presentation_text_nodes(node))
+        .flat_map(|(&id, node)| api.presentation_text_nodes(id, node))
     {
         if !node.enabled || !api.object_enabled_for_layer(node.owner_object) || node.text.is_empty()
         {
@@ -2721,6 +2799,7 @@ mod font_session_tests {
                 size: 20.0,
                 line_height: 20.0,
                 formatted_layout: false,
+                reserve_ruby_band: false,
                 color: [1.0; 4],
                 z: 0,
                 ruby_spans: vec![],
@@ -3129,6 +3208,7 @@ mod styled_text_snapshot_tests {
             size: 32.0,
             line_height: 40.0,
             formatted_layout: false,
+            reserve_ruby_band: false,
             color: [0.0, 0.0, 0.0, 1.0],
             z: 0,
             ruby_spans: Vec::new(),
@@ -3176,6 +3256,7 @@ mod styled_text_snapshot_tests {
             size: 32.0,
             line_height: 40.0,
             formatted_layout: false,
+            reserve_ruby_band: false,
             color: [1.0; 4],
             z: 0,
             ruby_spans: Vec::new(),

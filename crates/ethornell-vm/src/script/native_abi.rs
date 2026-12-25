@@ -55,6 +55,24 @@ pub struct InstructionVariants {
     pub early_window: bool,
     pub early_sprite_scale: bool,
     pub early_text_layout: bool,
+    pub cursor_index_62: bool,
+    pub window_title_64: bool,
+    pub launcher_mode_fc: bool,
+    pub background_mask_without_shift: bool,
+    pub background_control_48: bool,
+    pub sprite_bitmap_55: bool,
+    pub window_font_87: bool,
+    pub window_spacing_8a: bool,
+    pub window_mask_8b: bool,
+    pub window_clear_8c: bool,
+    pub window_bitmap_8d: bool,
+    pub bgm_playback_12: bool,
+    pub bgm_ramp_14: bool,
+    pub message_box_ff: bool,
+    pub input_query_1b: bool,
+    pub bitmap_text_1a: bool,
+    pub invert_gray_bitmap_1e: bool,
+    pub control_enables_draw: bool,
     pub status_only_global_load: bool,
     pub append_string: bool,
     pub close_handle_only: bool,
@@ -96,6 +114,24 @@ impl InstructionVariants {
         self.early_window |= other.early_window;
         self.early_sprite_scale |= other.early_sprite_scale;
         self.early_text_layout |= other.early_text_layout;
+        self.cursor_index_62 |= other.cursor_index_62;
+        self.window_title_64 |= other.window_title_64;
+        self.launcher_mode_fc |= other.launcher_mode_fc;
+        self.background_mask_without_shift |= other.background_mask_without_shift;
+        self.background_control_48 |= other.background_control_48;
+        self.sprite_bitmap_55 |= other.sprite_bitmap_55;
+        self.window_font_87 |= other.window_font_87;
+        self.window_spacing_8a |= other.window_spacing_8a;
+        self.window_mask_8b |= other.window_mask_8b;
+        self.window_clear_8c |= other.window_clear_8c;
+        self.window_bitmap_8d |= other.window_bitmap_8d;
+        self.bgm_playback_12 |= other.bgm_playback_12;
+        self.bgm_ramp_14 |= other.bgm_ramp_14;
+        self.message_box_ff |= other.message_box_ff;
+        self.input_query_1b |= other.input_query_1b;
+        self.bitmap_text_1a |= other.bitmap_text_1a;
+        self.invert_gray_bitmap_1e |= other.invert_gray_bitmap_1e;
+        self.control_enables_draw |= other.control_enables_draw;
         self.status_only_global_load |= other.status_only_global_load;
         self.append_string |= other.append_string;
         self.close_handle_only |= other.close_handle_only;
@@ -114,16 +150,32 @@ impl InstructionVariants {
         match (group, id) {
             (0x7f, _) if self.bp_7f_buffers => buffer_contract(id),
             (0x7f, 0) if self.bp_7f_sort => Some(NativeCallAbi::direct(5, 1)),
+            (0x80, 0x1b) if self.input_query_1b => Some(NativeCallAbi::direct(1, 1)),
+            (0x80, 0x62) if self.cursor_index_62 => Some(NativeCallAbi::direct(1, 0)),
             (0x80, 0x63) if self.early_window => Some(NativeCallAbi::direct(0, 0)),
             (0x80, 0x80) if self.status_only_global_load => Some(NativeCallAbi::direct(0, 1)),
             (0x80, 0xdc) if self.append_string => Some(NativeCallAbi::direct(2, 0)),
+            (0x80, 0xfc) if self.launcher_mode_fc => Some(NativeCallAbi::direct(0, 1)),
+            (0x80, 0xff) if self.message_box_ff => Some(NativeCallAbi::direct(1, 0)),
             (0x81, 0x29) if self.close_handle_only => Some(NativeCallAbi::direct(1, 1)),
             (0x81, 0x3f) if self.program_path => Some(NativeCallAbi::direct(1, 0)),
+            (0x90, 0x1a) if self.bitmap_text_1a => Some(NativeCallAbi::direct(10, 1)),
+            (0x90, 0x1e) if self.invert_gray_bitmap_1e => Some(NativeCallAbi::direct(1, 1)),
+            (0x90, 0x43) if self.background_mask_without_shift => Some(NativeCallAbi::direct(8, 0)),
+            (0x90, 0x48) if self.background_control_48 => Some(NativeCallAbi::direct(2, 0)),
+            (0x90, 0x55) if self.sprite_bitmap_55 => Some(NativeCallAbi::direct(7, 0)),
             (0x90, 0x5a) if self.early_sprite_scale => Some(NativeCallAbi::direct(10, 0)),
             (0x90, 0x5b) if self.early_sprite_scale => Some(NativeCallAbi::direct(5, 0)),
+            (0x90, 0x87) if self.window_font_87 => Some(NativeCallAbi::direct(7, 0)),
+            (0x90, 0x8a) if self.window_spacing_8a => Some(NativeCallAbi::direct(2, 0)),
+            (0x90, 0x8b) if self.window_mask_8b => Some(NativeCallAbi::direct(3, 0)),
+            (0x90, 0x8c) if self.window_clear_8c => Some(NativeCallAbi::direct(1, 0)),
+            (0x90, 0x8d) if self.window_bitmap_8d => Some(NativeCallAbi::direct(6, 0)),
             (0x90, 0xf4) if self.synchronous_movie => Some(NativeCallAbi::direct(4, 1)),
             (0x91, 0x98) if self.early_text_layout => Some(NativeCallAbi::direct(5, 0)),
             (0x92, 0x37) if self.secondary_offset_92 => Some(NativeCallAbi::direct(4, 0)),
+            (0xa0, 0x12) if self.bgm_playback_12 => Some(NativeCallAbi::direct(2, 0)),
+            (0xa0, 0x14) if self.bgm_ramp_14 => Some(NativeCallAbi::direct(3, 0)),
             (0xb0, 0x03) if self.unconditional_window_move => Some(NativeCallAbi::direct(2, 0)),
             (0x80, 0xee) if self.system_ee_result => Some(NativeCallAbi::direct(0, 1)),
             (0x80, 0xef) if self.system_ef_result => Some(NativeCallAbi::direct(1, 1)),
@@ -194,19 +246,34 @@ impl NativeAbi {
         let v = self.variants;
         Some(match (group, id) {
             (0x7f, 0) if self.has_7f_selector() => "SortRecords",
+            (0x80, 0x1b) if v.input_query_1b => "QueryInputScopeEvents",
             (0x80, 0x31) if v.raw_range_read => "ReadRawFileRange",
+            (0x80, 0x62) if v.cursor_index_62 => "SetCursorIndex",
             (0x80, 0x63) if v.early_window => "MinimizeWindow",
-            (0x80, 0x64) if v.early_window => "SetWindowTitle",
+            (0x80, 0x64) if v.early_window || v.window_title_64 => "SetWindowTitle",
             (0x80, 0x66) if v.early_window => "SetCursorIndex",
             (0x80, 0x80) if v.status_only_global_load => "LoadGlobalUserData",
             (0x80, 0xdc) if v.append_string => "AppendStringToTable",
+            (0x80, 0xfc) if v.launcher_mode_fc => "QueryLauncherMode",
+            (0x80, 0xff) if v.message_box_ff => "MessageBox",
             (0x81, 0x29) if v.close_handle_only => "CloseStreamHandle",
             (0x81, 0x3f) if v.program_path => "GetProgramPath",
+            (0x90, 0x1a) if v.bitmap_text_1a => "GraphDrawBitmapTextMeasure",
+            (0x90, 0x1e) if v.invert_gray_bitmap_1e => "GraphInvertBitmapAlpha",
+            (0x90, 0x48) if v.background_control_48 => "GraphSetBackgroundDrawAndActive",
+            (0x90, 0x55) if v.sprite_bitmap_55 => "GraphConfigureSpriteSingleBitmap",
             (0x90, 0x5a) if v.early_sprite_scale => "GraphSetSpriteScale",
             (0x90, 0x5b) if v.early_sprite_scale => "GraphRescaleSprite",
+            (0x90, 0x87) if v.window_font_87 => "GraphSetWindowFont",
+            (0x90, 0x8a) if v.window_spacing_8a => "GraphSetWindowLineSpacing",
+            (0x90, 0x8b) if v.window_mask_8b => "GraphSetWindowCompositionMask",
+            (0x90, 0x8c) if v.window_clear_8c => "GraphClearWindowText",
+            (0x90, 0x8d) if v.window_bitmap_8d => "GraphDrawWindowBackground",
             (0x90, 0xf4) if v.synchronous_movie => "GraphLoadMovieSync",
             (0x91, 0x98) if v.early_text_layout => "GraphSetEarlyTextLayout",
             (0x92, 0x37) if v.secondary_offset_92 => "GraphSetSecondaryFixedOffset",
+            (0xa0, 0x12) if v.bgm_playback_12 => "SoundControlLoadedBgm",
+            (0xa0, 0x14) if v.bgm_ramp_14 => "SoundRampBgmVolume",
             (0xb0, 0x03) if v.unconditional_window_move => "MoveWindow",
             (0xb0, 0xc4) if v.font_exists => "FontExists",
             _ => return self.for_group(group).call_name_override(group, id),

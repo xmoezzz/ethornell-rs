@@ -62,7 +62,23 @@ impl Vm {
     ) -> VmResult<Option<Value>> {
         let profile = self.native_abi.for_group(code);
         let variants = self.native_abi.variants;
-        let equivalent = if variants.secondary_offset_92 && (code, id) == (0x92, 0x37) {
+        let equivalent = if variants.bitmap_text_1a && (code, id) == (0x90, 0x1a) {
+            Some((0x92, 0x1c))
+        } else if variants.invert_gray_bitmap_1e && (code, id) == (0x90, 0x1e) {
+            Some((0x92, 0x19))
+        } else if variants.background_control_48 && (code, id) == (0x90, 0x48) {
+            Some((0x90, 0x4c))
+        } else if variants.sprite_bitmap_55 && (code, id) == (0x90, 0x55) {
+            Some((0x90, 0x56))
+        } else if variants.window_font_87 && (code, id) == (0x90, 0x87) {
+            Some((0x91, 0x88))
+        } else if variants.window_spacing_8a && (code, id) == (0x90, 0x8a) {
+            Some((0x91, 0x89))
+        } else if variants.window_clear_8c && (code, id) == (0x90, 0x8c) {
+            Some((0x92, 0x8e))
+        } else if variants.window_bitmap_8d && (code, id) == (0x90, 0x8d) {
+            Some((0x92, 0x8d))
+        } else if variants.secondary_offset_92 && (code, id) == (0x92, 0x37) {
             Some((0x91, 0x36))
         } else if variants.early_text_layout && (code, id) == (0x91, 0x98) {
             Some((0x91, 0x98))
@@ -139,6 +155,12 @@ impl Vm {
         if let Some((group, target)) = equivalent {
             let mut args = self.take_dispatch_call_frame(code, id)?;
             match (code, id) {
+                (0x90, 0x8a) if variants.window_spacing_8a => {
+                    let spacing = args[1].as_i32();
+                    if !(0..=100).contains(&spacing) {
+                        return Err(VmError::Runtime(format!("指定された隙間係数 [ {spacing} ] は無効です")));
+                    }
+                }
                 (0x90, 0x19 | 0x1a | 0x1b) => {
                     // 418640 resolves the string before drawing into the bitmap.
                     args[3] = Value::Str(self.value_as_string_lossy(args[3].clone())?);

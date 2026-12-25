@@ -19,10 +19,20 @@ missing fields as unknown and report contradictory declarations. When a
 launcher embeds a runtime, verify the runtime's identity and dispatch layout.
 
 Use compatibility to narrow the candidates. Confirm the pointer layout,
-BP instruction format and native dispatch groups independently. A preset
-supplies defaults. Override individual handlers when the executable or a
-verified build establishes their behavior. Check operands, results, value
+BP instruction format and native dispatch groups independently. Resolve
+individual handlers from the executable first. Use shared implementations
+for matching contracts and use resource-based selection only when executable
+evidence is incomplete. Check operands, results, value
 interpretation, suspension and error paths against the original engine.
+
+The original BGI 1.29 build 337.2 identifies itself with a runtime banner.
+Its BP table has the legacy frame pointer tag and a Graph91 dispatcher,
+while System81 and Graph92 are absent. Its `90:48` consumes the background
+draw and active flags that later builds accept at `90:4C`. Its `80:FC`
+returns the launch mode without consuming any operands. Its `90:20` and
+`90:21` share a control initializer that enables drawing on the target
+before the first tick. The executable supplies this evidence without a
+compatibility declaration.
 
 The classic x86 signatures used by [ADR 0010](0010-bp-api-set-detection-cache.md)
 are independent. A partial match establishes only the matching handlers.

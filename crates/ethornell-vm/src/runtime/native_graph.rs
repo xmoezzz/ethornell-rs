@@ -2316,6 +2316,7 @@ impl RuntimeTraceApi {
                 RuntimeMode5RenderState {
                     local_affine_quad: geometry.local_affine_quad,
                     linear_sampling: mode5.interpolation,
+                    display_resource,
                 },
             );
             if let Some(layer) = self.graph_layers.get_mut(&mode5.node_id) {
@@ -2988,9 +2989,11 @@ impl RuntimeTraceApi {
             }
             (0x90, 0x43) => {
                 let profile = self.native_abi.graph90;
-                let count = if profile.uses_wave_master() { 8 } else { 9 };
+                let without_shift = self.native_abi.variants.background_mask_without_shift
+                    || profile == crate::NativeAbiProfile::WaveMaster2;
+                let count = if without_shift || profile.uses_wave_master() { 8 } else { 9 };
                 let mut args = Self::graph90_source_args(stack, count);
-                if profile == crate::NativeAbiProfile::WaveMaster2 && args.len() == 8 {
+                if without_shift && args.len() == 8 {
                     // 41092E binds the mask alone, then 410965 sets alpha
                     // from argument eight. There is no separate mask shift.
                     args.insert(7, 0);

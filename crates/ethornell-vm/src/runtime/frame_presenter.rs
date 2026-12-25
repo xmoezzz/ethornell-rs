@@ -170,6 +170,9 @@ fn prepare_scene_frame(
             masked_nodes.extend(plane.nodes);
             planes.insert(plane.item.key.clone(), plane.image);
             items.push(plane.item);
+        } else if let Some(item) = snapshot::window_text_bitmap_item(api, window, false) {
+            command_count = command_count.saturating_add(1);
+            items.push(item);
         }
     }
     let image_for = |key: &str| planes.get(key).or_else(|| api.graph_images.get(key));
@@ -273,7 +276,9 @@ fn compose_commands(
             continue;
         };
         let texture = &cached.handle;
-        if item.key.starts_with(snapshot::MASKED_WINDOW_TEXT_PREFIX) {
+        if item.key.starts_with(snapshot::MASKED_WINDOW_TEXT_PREFIX)
+            || item.key.starts_with(snapshot::WINDOW_TEXT_BITMAP_PREFIX)
+        {
             commands.push(texture_command(&item, texture, text_render_z(item.z)));
             continue;
         }
@@ -286,7 +291,7 @@ fn compose_commands(
         .text_nodes
         .iter()
         .filter(|(id, n)| !masked_nodes.contains(*id) && api.should_draw_text_node(n))
-        .flat_map(|(_, n)| api.presentation_text_nodes(n))
+        .flat_map(|(&id, node)| api.presentation_text_nodes(id, node))
     {
         // compose_commands is also exercised without a GPU in regression tests.
         validate_text(&node.text, node.size)?;
@@ -749,6 +754,7 @@ mod tests {
             size: 20.0,
             line_height: 24.0,
             formatted_layout: true,
+            reserve_ruby_band: false,
             color: [1.0, 0.8, 0.6, 0.8],
             z: 400,
             ruby_spans: vec![crate::runtime::text_anim::RuntimeRubySpan {

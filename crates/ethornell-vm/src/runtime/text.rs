@@ -1,4 +1,4 @@
-use super::{NATIVE_DISPLAY_Z, RuntimeTraceApi, value_to_i32};
+use super::{NATIVE_DISPLAY_Z, RuntimeTraceApi, bitmap_blend, snapshot, value_to_i32};
 use crate::runtime::display_tree::NativeDisplayKind;
 use crate::runtime::graph::{RuntimeGraphLayer, RuntimeUserControl};
 use crate::runtime::graph_defaults::MessageTextStyle;
@@ -109,6 +109,7 @@ pub(crate) struct RuntimeTextNode {
     pub(crate) size: f32,
     pub(crate) line_height: f32,
     pub(crate) formatted_layout: bool,
+    pub(crate) reserve_ruby_band: bool,
     pub(crate) color: [f32; 4],
     pub(crate) z: i32,
     pub(crate) ruby_spans: Vec<RuntimeRubySpan>,
@@ -175,6 +176,9 @@ pub(crate) struct MessagePage {
     markup: ParsedMessageMarkup,
     /// Full-message offsets, fixed before typewriter reveal (Itsusora 41F0E0).
     line_offsets: Vec<f32>,
+    cursor_moved: bool,
+    /// Revealed glyphs already handled by a bitmap operation on this layer.
+    painted_prefix: usize,
 }
 
 impl TextState {
@@ -261,6 +265,7 @@ impl RuntimeTraceApi {
                         size,
                         line_height: size * 1.35,
                         formatted_layout: false,
+                        reserve_ruby_band: false,
                         color,
                         z: target,
                         ruby_spans: Vec::new(),
@@ -975,6 +980,7 @@ impl RuntimeTraceApi {
                     size: glyph as f32,
                     line_height: pitch as f32,
                     formatted_layout: false,
+                    reserve_ruby_band: false,
                     color,
                     z: MESSAGE_TEXT_Z,
                     ruby_spans: Vec::new(),
@@ -1100,6 +1106,7 @@ impl RuntimeTraceApi {
             .set_glyph_delay_ms(self.graph_defaults.text_animation.glyph_delay_ms);
         self.text_runtime.start_styled_message(parsed, target);
         self.apply_text_to_node(target, String::new());
+        self.apply_visible_ruby_to_node(target);
         tracing::info!(target, text = %normalize_message_text(&text), "ScenarioMessage");
         self.trace_graph(format!(
             "scenario message node #{target} start {:?}",
@@ -1108,6 +1115,14 @@ impl RuntimeTraceApi {
     }
 
     pub(crate) fn window_text_state(&self, target_surface: Option<i32>) -> TextState {
+        self.window_text_state_for_layout(target_surface, true)
+    }
+
+    fn window_text_state_for_layout(
+        &self,
+        target_surface: Option<i32>,
+        apply_boundary_offset: bool,
+    ) -> TextState {
         let mut state = self.text_state.clone();
         if let Some(surface) = target_surface.and_then(|id| self.graph_surfaces.get(&id)) {
             let cursor = self
@@ -1124,7 +1139,7 @@ impl RuntimeTraceApi {
                 if y == surface.valid_top {
                     y = y.saturating_add(margin);
                 }
-            } else if x == surface.valid_left {
+            } else if apply_boundary_offset && x == surface.valid_left {
                 x = x.saturating_add(margin);
             }
             state.x = x as f32;
@@ -1203,8 +1218,7 @@ impl RuntimeTraceApi {
     /// sub_42C990: horizontal windows restart at the valid rectangle's
     /// top-left, vertical ones (variant 1) at its top-right.
     pub(crate) fn reset_window_text_cursor(&mut self, target: i32) {
-        // A message drawn after the cursor went home starts a new page.
-        self.message_pages.remove(&target);
+        self.break_window_message_page(target);
         if let Some(surface) = self.graph_surfaces.get(&target) {
             let x = if surface.message_variant == 1 { surface.valid_right } else { surface.valid_left };
             let state = self.surface_text_states.entry(target).or_default();
@@ -1213,28 +1227,148 @@ impl RuntimeTraceApi {
         }
     }
 
+    pub(super) fn break_window_message_page(&mut self, window: i32) {
+        if let Some(page) = self.message_pages.get_mut(&window) {
+            page.cursor_moved = true;
+        }
+    }
+
     /// What Graph92:8E (`sub_440F80`) and a page feed (`sub_433890`) both do
     /// to a window: `sub_42B9B0` clears its text bitmap, which holds the text
     /// Graph92:91 drew into it as well as the messages', and `sub_42C5B0`
     /// sends its text cursor home.
     pub(crate) fn clear_window_text(&mut self, window: i32) {
+        self.clear_window_text_layer(window);
         self.reset_window_text_cursor(window);
-        self.clear_bitmap_text(window);
+    }
+
+    pub(super) fn clear_window_text_layer(&mut self, window: i32) {
+        let key = snapshot::window_text_bitmap_key(window);
+        self.graph_images.remove(&key);
+        self.graph_image_revisions.remove(&key);
+        self.clear_window_immediate_text(window);
         self.clear_window_message_text_node(window);
+    }
+
+    fn clear_window_immediate_text(&mut self, window: i32) {
+        for node in self.item_grid_nodes.remove(&window).unwrap_or_default() {
+            self.text_nodes.remove(&node);
+        }
+        self.clear_bitmap_text(window);
         self.surface_text_buffers.insert(window, String::new());
     }
 
     /// Drop the message text owned by `window` without touching another
     /// window's page. Window handles are reused slots, so the node id is
     /// derived from the slot and needs no separate registry.
-    pub(crate) fn clear_window_message_text_node(&mut self, window: i32) {
+    fn clear_window_message_text_node(&mut self, window: i32) {
         if !Self::is_window_surface_handle(window) {
             return;
         }
+        self.message_pages.remove(&window);
         let node = Self::message_text_node_id(Some(window));
         self.text_nodes.remove(&node);
         if self.text_runtime.target_node == Some(node) {
             self.reset_native_message_text();
+        }
+    }
+
+    fn commit_window_message_page(&mut self, window: i32) {
+        let node = Self::message_text_node_id(Some(window));
+        let painted_prefix = self.message_pages[&window].painted_prefix;
+        if self.text_nodes.get(&node).is_some_and(|node| node.text.chars().count() > painted_prefix) {
+            let key = snapshot::window_text_bitmap_key(window);
+            let surface = &self.graph_surfaces[&window];
+            let Some(mut image) = self.graph_images.remove(&key).or_else(|| {
+                snapshot::new_raster(surface.width as u32, surface.height as u32)
+            }) else {
+                return;
+            };
+            snapshot::premultiply_text_bitmap(&mut image);
+            snapshot::draw_window_text_node(self, &mut image, node, &self.text_nodes[&node], None);
+            snapshot::unpremultiply_text_bitmap(&mut image);
+            self.store_graph_image(key, image);
+        }
+        self.message_pages.remove(&window);
+        self.text_nodes.remove(&node);
+    }
+
+    pub(super) fn composite_window_text_bitmap(
+        &mut self,
+        window: i32,
+        source: i32,
+        x: i32,
+        y: i32,
+        mode: i32,
+        level: i32,
+    ) -> bool {
+        let Some((source_key, _)) = self.resource_image_region(source) else {
+            return false;
+        };
+        let source_key = source_key.to_owned();
+        if !self.ensure_graph_image_materialized(&source_key) {
+            return false;
+        }
+        let surface = &self.graph_surfaces[&window];
+        let (width, height) = (surface.width as u32, surface.height as u32);
+        let key = snapshot::window_text_bitmap_key(window);
+        let image = self.graph_images.remove(&key);
+        let Some(source_pixels) = self.graph_bitmap_pixels(source) else {
+            if let Some(image) = image {
+                self.graph_images.insert(key, image);
+            }
+            return false;
+        };
+        let overlap = x < width as i32 && y < height as i32
+            && x.saturating_add(source_pixels.width as i32) > 0
+            && y.saturating_add(source_pixels.height as i32) > 0;
+        if !overlap {
+            if let Some(image) = image {
+                self.graph_images.insert(key, image);
+            }
+            return true;
+        }
+        let replaces_layer = mode == 0x80 && x <= 0 && y <= 0
+            && x.saturating_add(source_pixels.width as i32) >= width as i32
+            && y.saturating_add(source_pixels.height as i32) >= height as i32;
+        let source_format = self.bitmap_formats.get(&source).copied().unwrap_or(2);
+        if replaces_layer && source_format == 2
+            && source_pixels.rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0)
+        {
+            self.graph_image_revisions.remove(&key);
+            self.consume_window_text_into_bitmap(window);
+            return true;
+        }
+        let Some(mut image) = image.or_else(|| snapshot::new_raster(width, height)) else {
+            return false;
+        };
+        let message = Self::message_text_node_id(Some(window));
+        let nodes = [message, window].into_iter()
+            .chain(self.item_grid_nodes.get(&window).into_iter().flatten().copied())
+            .filter_map(|id| self.text_nodes.get(&id).map(|node| (id, node)))
+            .filter(|(_, node)| node.enabled && !node.text.is_empty());
+        snapshot::premultiply_text_bitmap(&mut image);
+        for (id, node) in nodes {
+            snapshot::draw_window_text_node(self, &mut image, id, node, None);
+        }
+        snapshot::unpremultiply_text_bitmap(&mut image);
+        bitmap_blend::blit_mode_with_options(
+            &mut image, 2, &source_pixels, source_format, x, y, mode, level,
+            self.native_additive_coverage,
+        );
+        self.consume_window_text_into_bitmap(window);
+        self.store_graph_image(key, image);
+        true
+    }
+
+    fn consume_window_text_into_bitmap(&mut self, window: i32) {
+        self.clear_window_immediate_text(window);
+        let id = Self::message_text_node_id(Some(window));
+        if let (Some(page), Some(node)) = (self.message_pages.get_mut(&window), self.text_nodes.get(&id)) {
+            // Subsequent typewriter ticks can still paint glyphs after this
+            // prefix. A new message starts its own run at the current cursor.
+            page.painted_prefix = node.text.chars().count();
+            page.cursor_moved = true;
         }
     }
 
@@ -1248,6 +1382,7 @@ impl RuntimeTraceApi {
         text: &str,
         encoding: Option<&'static encoding_rs::Encoding>,
         style: Option<MessageTextStyle>,
+        apply_boundary_offset: bool,
     ) -> (TextState, ParsedMessageMarkup, usize) {
         let text = match text.rfind('\x0c') {
             Some(page_feed) => {
@@ -1256,6 +1391,9 @@ impl RuntimeTraceApi {
             }
             None => text,
         };
+        if self.message_pages.get(&window).is_some_and(|page| page.cursor_moved) {
+            self.commit_window_message_page(window);
+        }
         // `92:9F` stores dword_507650; -1 leaves link glyphs uncoloured.
         let link_color = (self.system92_text_render_override != -1)
             .then(|| (self.system92_text_render_override as u32) & 0x00ff_ffff);
@@ -1263,7 +1401,7 @@ impl RuntimeTraceApi {
             text, &mut self.graph_defaults.ruby_registry, link_color,
             self.native_abi.text == crate::NativeAbiProfile::ModernFused, encoding,
         );
-        let mut state = self.window_text_state(Some(window));
+        let mut state = self.window_text_state_for_layout(Some(window), apply_boundary_offset);
         let (page_chars, markup) = match self.message_pages.get(&window) {
             Some(page) => {
                 // window_text_state measured the room from the cursor; the
@@ -1306,6 +1444,8 @@ impl RuntimeTraceApi {
                 origin_y: state.y,
                 markup,
                 line_offsets,
+                cursor_moved: false,
+                painted_prefix: 0,
             },
         );
         (state, parsed, committed_chars)
@@ -1354,34 +1494,49 @@ impl RuntimeTraceApi {
     /// runs. Keep colours, ruby and character indices after splitting a page.
     pub(crate) fn presentation_text_nodes<'a>(
         &self,
+        node_id: i32,
         node: &'a RuntimeTextNode,
     ) -> Vec<std::borrow::Cow<'a, RuntimeTextNode>> {
         use std::borrow::Cow;
-        let Some(page) = node
-            .target_surface
-            .and_then(|id| self.message_pages.get(&id))
-            .filter(|p| !p.line_offsets.is_empty() && p.origin_x == node.x && p.origin_y == node.y)
+        let Some(page) = node.target_surface
+            .filter(|&window| Self::message_text_node_id(Some(window)) == node_id)
+            .and_then(|window| self.message_pages.get(&window))
+            .filter(|page| !page.line_offsets.is_empty() || page.painted_prefix != 0)
         else {
             return vec![Cow::Borrowed(node)];
         };
         let layout = self.formatted_text_layout(node);
+        let spacing = self.named_font_transform(node.target_surface)
+            .map_or(0.0, |transform| transform.advance_adjustment(node.size));
         let mut start = 0;
         node.text
             .split('\n')
             .enumerate()
-            .map(|(row, text)| {
-                let end = start + text.chars().count();
+            .filter_map(|(row, text)| {
+                let line_start = start;
+                let end = line_start + text.chars().count();
+                start = end + 1;
+                let visible_start = line_start.max(page.painted_prefix);
+                if page.painted_prefix != 0 && visible_start >= end {
+                    return None;
+                }
+                let skip = visible_start - line_start;
                 let mut line = node.clone();
-                line.text = text.to_owned();
+                line.text = text.chars().skip(skip).collect();
                 line.x += page.line_offsets.get(row).copied().unwrap_or_default();
+                let size = node.size.max(12.0);
+                line.x += text.chars().take(skip)
+                    .filter(|&ch| ch != ZERO_WIDTH_SPACE)
+                    .map(|ch| snapshot::glyph_advance(ch, size, 100.0) + spacing)
+                    .sum::<f32>();
                 line.ruby_spans = node
                     .ruby_spans
                     .iter()
                     .filter_map(|span| {
-                        (span.start_char >= start && span.end_char <= end).then(|| {
+                        (span.start_char >= visible_start && span.end_char <= end).then(|| {
                             RuntimeRubySpan {
-                                start_char: span.start_char - start,
-                                end_char: span.end_char - start,
+                                start_char: span.start_char - visible_start,
+                                end_char: span.end_char - visible_start,
                                 reading: span.reading.clone(),
                             }
                         })
@@ -1391,19 +1546,18 @@ impl RuntimeTraceApi {
                     .style_spans
                     .iter()
                     .filter_map(|span| {
-                        let a = span.start_char.max(start);
+                        let a = span.start_char.max(visible_start);
                         let b = span.end_char.min(end);
                         (a < b).then(|| RuntimeTextStyleSpan {
-                            start_char: a - start,
-                            end_char: b - start,
+                            start_char: a - visible_start,
+                            end_char: b - visible_start,
                             style: span.style,
                         })
                     })
                     .collect();
                 line.y += row as f32 * layout.line_height + layout.body_y_offset
                     - self.formatted_text_layout(&line).body_y_offset;
-                start = end + 1;
-                Cow::Owned(line)
+                Some(Cow::Owned(line))
             })
             .collect()
     }
@@ -1476,9 +1630,10 @@ impl RuntimeTraceApi {
         text: &str,
         encoding: Option<&'static encoding_rs::Encoding>,
         style: Option<MessageTextStyle>,
+        apply_boundary_offset: bool,
     ) -> String {
         let (state, parsed, committed_chars) =
-            self.continue_message_page(window, text, encoding, style);
+            self.continue_message_page(window, text, encoding, style, apply_boundary_offset);
         let drawn = parsed.text.chars().skip(committed_chars).collect();
         let page_chars = parsed.text.chars().count();
         self.native_message_surface_target = Some(window);
@@ -1501,6 +1656,7 @@ impl RuntimeTraceApi {
         text: &str,
         encoding: Option<&'static encoding_rs::Encoding>,
         style: Option<MessageTextStyle>,
+        apply_boundary_offset: bool,
     ) {
         if !text.is_empty() {
             // sub_486500 and the message procedure both enter
@@ -1513,13 +1669,20 @@ impl RuntimeTraceApi {
                 // a message draws. It is laid out on the window's
                 // page: from a cursor in mid-line it goes on to the
                 // window's right edge and wraps to its left edge.
-                let drawn = self.draw_window_text_at_once(target, text, encoding, style);
+                let drawn = self.draw_window_text_at_once(
+                    target,
+                    text,
+                    encoding,
+                    style,
+                    apply_boundary_offset,
+                );
                 self.surface_text_buffers
                     .entry(target)
                     .or_default()
                     .push_str(&drawn);
             } else {
-                let mut state = self.window_text_state(Some(target));
+                let mut state =
+                    self.window_text_state_for_layout(Some(target), apply_boundary_offset);
                 let parsed = parse_and_wrap_styled_message(text, &state);
                 self.apply_new_message_style(target, &mut state, style, parsed.text.chars());
                 self.surface_text_buffers
@@ -1551,6 +1714,7 @@ impl RuntimeTraceApi {
                         size: state.font_size,
                         line_height: state.line_height,
                         formatted_layout: true,
+                        reserve_ruby_band: false,
                         color: state.color,
                         z,
                         ruby_spans: parsed.ruby_spans,
@@ -1576,7 +1740,7 @@ impl RuntimeTraceApi {
         }
         let style = self.legacy_window_text_style(target, rgb, no_shadow);
         self.surface_text_states.entry(target).or_default().message_style = Some(style);
-        self.draw_formatted_window_text(target, text, None, None);
+        self.draw_formatted_window_text(target, text, None, None, true);
     }
 
     pub(super) fn legacy_window_text_style(
@@ -1600,7 +1764,7 @@ impl RuntimeTraceApi {
         text: String,
         target_surface: Option<i32>,
     ) -> i32 {
-        self.start_native_message_with_encoding(text, target_surface, None, None)
+        self.start_native_message_with_encoding(text, target_surface, None, None, true)
     }
 
     pub(crate) fn start_native_message_with_encoding(
@@ -1609,9 +1773,12 @@ impl RuntimeTraceApi {
         target_surface: Option<i32>,
         encoding: Option<&'static encoding_rs::Encoding>,
         style: Option<MessageTextStyle>,
+        apply_boundary_offset: bool,
     ) -> i32 {
         let (state, parsed, committed_chars) = match target_surface {
-            Some(window) => self.continue_message_page(window, &text, encoding, style),
+            Some(window) => {
+                self.continue_message_page(window, &text, encoding, style, apply_boundary_offset)
+            }
             None => {
                 let state = self.window_text_state(None);
                 let parsed = self.parse_message_with_registry(&text, &state);
@@ -1652,6 +1819,8 @@ impl RuntimeTraceApi {
             }
             node.enabled = true;
         }
+        self.apply_visible_ruby_to_node(target);
+        self.apply_visible_styles_to_node(target);
         self.native_message_active = true;
         let duration_ms = self.text_runtime.duration_ms();
         tracing::info!(target, duration_ms, text = %message_text, "NativeMessage");
@@ -1726,8 +1895,13 @@ impl RuntimeTraceApi {
             .copied()
             .unwrap_or_default()
             != 0;
+        let body_y_offset = if node.reserve_ruby_band || !node.ruby_spans.is_empty() {
+            ruby_height - if apply_y_offset { ruby_y_offset } else { 0.0 }
+        } else {
+            0.0
+        };
         RuntimeFormattedTextLayout {
-            body_y_offset: ruby_height - if apply_y_offset { ruby_y_offset } else { 0.0 },
+            body_y_offset,
             line_height: node.line_height.max(node.size).max(1.0),
             ruby_height,
             ruby_x_offset,
@@ -1803,6 +1977,7 @@ impl RuntimeTraceApi {
         {
             node.text.clear();
             node.ruby_spans.clear();
+            node.reserve_ruby_band = false;
             node.style_spans.clear();
         }
         self.native_message_active = false;
@@ -2109,6 +2284,7 @@ impl RuntimeTraceApi {
                     size: self.text_state.font_size,
                     line_height: self.text_state.line_height,
                     formatted_layout: false,
+                    reserve_ruby_band: false,
                     color: self.text_state.color,
                     z: MESSAGE_TEXT_Z,
                     ruby_spans: Vec::new(),
@@ -2144,6 +2320,7 @@ impl RuntimeTraceApi {
                 size: state.font_size,
                 line_height: state.line_height,
                 formatted_layout: false,
+                reserve_ruby_band: false,
                 color: state.color,
                 z: MESSAGE_TEXT_Z,
                 ruby_spans: Vec::new(),
@@ -2167,6 +2344,7 @@ impl RuntimeTraceApi {
     fn apply_visible_ruby_to_node(&mut self, target: i32) {
         let spans = self.text_runtime.visible_ruby_spans();
         if let Some(node) = self.text_nodes.get_mut(&target) {
+            node.reserve_ruby_band = !self.text_runtime.ruby_spans.is_empty();
             node.ruby_spans = spans;
         }
     }
@@ -2297,6 +2475,7 @@ impl RuntimeTraceApi {
             size: 24.0,
             line_height: 32.0,
             formatted_layout: false,
+            reserve_ruby_band: false,
             color: [1.0, 1.0, 1.0, 1.0],
             z: MESSAGE_NAME_TEXT_Z,
             ruby_spans: Vec::new(),
@@ -2317,6 +2496,7 @@ impl RuntimeTraceApi {
             size: 24.0,
             line_height: 32.0,
             formatted_layout: false,
+            reserve_ruby_band: false,
             color: [1.0, 1.0, 1.0, 1.0],
             z: MESSAGE_NAME_TEXT_Z,
             ruby_spans: Vec::new(),
@@ -2525,6 +2705,7 @@ impl RuntimeTraceApi {
                 size: 24.0,
                 line_height: 32.0,
                 formatted_layout: false,
+                reserve_ruby_band: false,
                 color: [1.0, 1.0, 1.0, 1.0],
                 z: 20_000,
                 ruby_spans: Vec::new(),

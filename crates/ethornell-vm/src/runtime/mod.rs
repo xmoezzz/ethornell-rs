@@ -5972,9 +5972,6 @@ impl RuntimeTraceApi {
         self.display_tree.remove(surface);
         self.remove_surface_control_layers(surface);
         self.clear_selection_overlays(surface);
-        for id in self.item_grid_nodes.remove(&surface).unwrap_or_default() {
-            self.text_nodes.remove(&id);
-        }
         self.detach_graph_surface_relations(surface);
         self.graph_bindings.remove(&surface);
         // Window backgrounds are private retained copies registered under
@@ -5997,8 +5994,6 @@ impl RuntimeTraceApi {
         self.graph_image_revisions
             .retain(|key, _| !is_composite(key));
         self.surface_text_states.remove(&surface);
-        self.surface_text_buffers.remove(&surface);
-        self.message_pages.remove(&surface);
         // Text drawn into the window (Graph92:91 runs) goes with it, as in
         // the target, where it is part of the window's bitmap. Its text node
         // is keyed by the handle, so leaving it also kept the slot reserved
@@ -6006,8 +6001,8 @@ impl RuntimeTraceApi {
         // message window again whenever a scene switches between the two
         // window layouts, and after 16 such switches GraphCreateWindowObject
         // returned 0.
-        self.clear_bitmap_text(surface);
-        self.clear_window_message_text_node(surface);
+        self.clear_window_text_layer(surface);
+        self.surface_text_buffers.remove(&surface);
         // So does its caret (child sprite 0).
         if self.message_caret.is_some_and(|caret| caret.window == surface) {
             self.message_caret = None;
@@ -6878,8 +6873,11 @@ impl RuntimeTraceApi {
 
         // These control initializers call the recursive draw setter before
         // the first tick. Updating alpha alone leaves hidden children invisible.
-        // 297.25: 40C4F8. 396.2: 4165B9 / 416D55. 398.3: 416DF9 / 417595.
-        if matches!(self.native_abi.graph90, WaveMaster2 | Legacy163) {
+        // 297.25: 40C4F8. 337.2: 40DFCE. 396.2: 4165B9 / 416D55.
+        // 398.3: 416DF9 / 417595.
+        if self.native_abi.variants.control_enables_draw
+            || matches!(self.native_abi.graph90, WaveMaster2 | Legacy163)
+        {
             self.set_graph_object_draw_enabled(object, true);
             if let Some(group) = self.graph_groups.get_mut(&object) {
                 group.draw_enabled = true;
@@ -9508,21 +9506,32 @@ impl RuntimeTraceApi {
             }) {
                 continue;
             }
+            // Only the sprite's primary layer owns its mode-5 render state.
+            let mode5_render_state = self
+                .graph_mode5_render_states
+                .get(layer_id)
+                .copied()
+                .filter(|_| !layer.key.starts_with("runtime:sprite-mode5-raster:"));
             // A bitmap mutation may move an archive-backed slot to a runtime
             // image without reconfiguring its sprites (e.g. Graph90:13).
-            // Resolve raw primary bindings live; retain generated mode rasters.
+            // Resolve raw bitmap bindings live, using mode 5's selected
+            // source at a transition endpoint. Retain generated mode rasters.
             let raw_sprite = self.display_tree.kind(layer.owner_object.unwrap_or(*layer_id))
                 == Some(NativeDisplayKind::Sprite)
                 && (!layer.key.starts_with("runtime:") || layer.key.starts_with("runtime:bitmap:"));
-            let primary = node_properties.or(owner_properties).and_then(|p| p.format_resource);
-            let primary_key = primary.and_then(|bitmap| self.resolve_resource_key(bitmap));
-            if raw_sprite && primary.is_some() && primary_key.is_none() { continue; }
+            let display_resource = mode5_render_state
+                .map(|state| state.display_resource)
+                .or_else(|| node_properties.or(owner_properties).and_then(|p| p.format_resource));
+            let resource_key = display_resource.and_then(|bitmap| self.resolve_resource_key(bitmap));
+            if raw_sprite && display_resource.is_some() && resource_key.is_none() {
+                continue;
+            }
             let draw_key = self
                 .aux_masked_sprites
                 .get(layer_id)
                 .map(|(key, _)| key.as_str())
                 .or_else(|| self.message_control_layer_draw_key(*layer_id, layer))
-                .or_else(|| raw_sprite.then_some(primary_key).flatten())
+                .or_else(|| raw_sprite.then_some(resource_key).flatten())
                 .unwrap_or(layer.key.as_str());
             let Some(image) = self.graph_images.get(draw_key) else {
                 continue;
@@ -9554,14 +9563,6 @@ impl RuntimeTraceApi {
             } else {
                 (x, y)
             };
-            // Mode5 render state belongs to the sprite's primary layer, whose
-            // layer id is the sprite id. Do not apply it to nested auxiliary
-            // layers that merely share the same owner.
-            let mode5_render_state = self
-                .graph_mode5_render_states
-                .get(layer_id)
-                .copied()
-                .filter(|_| !layer.key.starts_with("runtime:sprite-mode5-raster:"));
             let destination_quad = mode5_render_state.map(|state| {
                 state
                     .local_affine_quad
@@ -9876,14 +9877,24 @@ impl RuntimeTraceApi {
         output
     }
 
+    fn window_background_enabled(&self, window: i32) -> bool {
+        self.graph_object_properties.get(&window)
+            .and_then(|properties| properties.properties.get(&0x88))
+            .is_none_or(|value| value.0 != 0)
+    }
+
+    fn set_window_background_layer(&mut self, window: i32, value: i32) {
+        self.graph_object_properties.entry(window).or_default()
+            .properties.insert(0x88, (value, 0));
+    }
+
     fn push_surface_draw_items(&self, items: &mut Vec<RuntimeGraphDrawItem>) {
         for surface in self.graph_surfaces.values() {
             if !surface.display_attached || !self.surface_display_chain_visible(surface.id, surface)
             {
                 continue;
             }
-            if self.graph_object_properties.get(&surface.id)
-                .and_then(|p| p.properties.get(&0x88)).is_some_and(|v| v.0 == 0) {
+            if !self.window_background_enabled(surface.id) {
                 continue;
             }
             let Some(resource_id) = surface.resource_id else {
@@ -12840,6 +12851,7 @@ mod input_tests {
                 size: 20.0,
                 line_height: 26.0,
                 formatted_layout: false,
+                reserve_ruby_band: false,
                 color: [1.0; 4],
                 z: 0,
                 ruby_spans: Vec::new(),
@@ -13260,6 +13272,34 @@ mod input_tests {
     }
 
     #[test]
+    fn legacy_background_and_window_mask_calls_use_their_own_operand_counts() {
+        use crate::{Value, Vm};
+
+        let manager = crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.native_abi.variants.background_control_48 = true;
+        api.native_abi.variants.window_mask_8b = true;
+        let mut vm = Vm::new();
+        vm.set_native_abi(api.native_abi);
+
+        let Value::Int(window) = call_graph(&mut api, 0x90, 0x80, &mut vec![Value::Int(4), Value::Int(4)]).unwrap() else {
+            panic!("window creation failed");
+        };
+        let background = crate::script::parse_bp_program_profile(None, &[0x90, 0x48], api.native_abi.bp);
+        vm.stack = vec![Value::Int(42), Value::Int(1), Value::Int(0)];
+        vm.dispatch(&background.instructions[0], &mut api).unwrap();
+        assert_eq!(vm.stack, [Value::Int(42)]);
+        assert_eq!(api.graph_config.renderer_options, (1, 0));
+
+        let mask = crate::script::parse_bp_program_profile(None, &[0x90, 0x8b], api.native_abi.bp);
+        vm.stack.extend([Value::Int(window), Value::Int(1), Value::Int(0)]);
+        vm.dispatch(&mask.instructions[0], &mut api).unwrap();
+        assert_eq!(vm.stack, [Value::Int(42)]);
+        assert!(api.graph_surfaces[&window].punch_items);
+        assert_eq!(api.graph_surfaces[&window].punch_items_mask_parameter, 0);
+    }
+
+    #[test]
     fn legacy_158_rescale_preserves_live_position_and_rich_text_uses_five_operands() {
         use crate::{NativeAbiProfile::Legacy163, Vm};
         let manager =
@@ -13341,10 +13381,14 @@ mod input_tests {
             vm.stack.extend(args.into_iter().map(Value::Int));
             vm.dispatch(&p.instructions[0], &mut api).unwrap();
             assert_eq!(vm.stack, [Value::Int(123)]);
-            if id == 0x8d {
+            if (group, id) == (0x90, 0x8d) {
                 let image = api.graph_bitmap_image(window).unwrap();
-                let offset = if group == 0x90 { 0 } else { 16 };
-                assert_eq!(&image.rgba[offset..offset + 4], &pixel);
+                assert_eq!(&image.rgba[..4], &pixel);
+            }
+            if (group, id) == (0x91, 0x8d) {
+                let key = super::snapshot::window_text_bitmap_key(window);
+                assert_eq!(&api.graph_images[&key].rgba[16..20], &pixel);
+                assert_eq!(&api.graph_bitmap_image(window).unwrap().rgba[16..20], &[0; 4]);
             }
             if id == 0x59 {
                 assert_eq!(api.graph90_sprite_mode(sprite), Some(4));
@@ -13999,6 +14043,7 @@ mod input_tests {
                 size: 1.0,
                 line_height: 1.0,
                 formatted_layout: false,
+                reserve_ruby_band: false,
                 color: [1.0; 4],
                 z: source,
                 ruby_spans: Vec::new(),
@@ -15893,6 +15938,46 @@ mod input_tests {
     }
 
     #[test]
+    fn mode5_transition_draws_the_selected_bitmap_at_both_endpoints() {
+        let manager =
+            crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.debug_graph = false;
+        api.configure_screen_size(1280, 720);
+        let primary = 501;
+        let secondary = 502;
+        api.recreate_native_bitmap(primary, 16, 16, 2);
+        api.recreate_native_bitmap(secondary, 16, 16, 2);
+        let Value::Int(sprite) = call_graph(&mut api, 0x90, 0x50, &mut vec![]).unwrap() else {
+            panic!("expected a sprite handle");
+        };
+        let mut configure = [
+            sprite, 0, 0, 0, primary, secondary, 0, 3, 0, 0, 0, 640, 0, 1, 32, 0, 100,
+        ]
+        .map(Value::Int)
+        .to_vec();
+        call_graph(&mut api, 0x90, 0x5c, &mut configure).unwrap();
+        call_graph(&mut api, 0x90, 0x54, &mut vec![Value::Int(sprite), Value::Int(1)]).unwrap();
+
+        let primary_key = format!("runtime:bitmap:{primary}");
+        let secondary_key = format!("runtime:bitmap:{secondary}");
+        let cache_key = format!("runtime:sprite-mode5:{sprite}:cache");
+        for (progress, expected_key) in [
+            (0, &primary_key),
+            (128, &cache_key),
+            (256, &secondary_key),
+            (0, &primary_key),
+        ] {
+            let mut args = [sprite, progress].map(Value::Int).to_vec();
+            call_graph(&mut api, 0x90, 0x35, &mut args).unwrap();
+            let items = api.graph_output_draw_items();
+            assert_eq!(items.len(), 1);
+            assert_eq!(&items[0].key, expected_key, "transition value {progress}");
+            assert_eq!(api.graph91_object_get_property(sprite, 0x10, 0), Ok(vec![primary]));
+        }
+    }
+
+    #[test]
     fn graph90_5c_materializes_target_mode5_sprite_for_motion() {
         let manager =
             crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
@@ -17355,24 +17440,31 @@ mod input_tests {
 
     #[test]
     fn legacy_controls_reenable_the_dialogue_group_and_its_window() {
+        use crate::{script::native_abi::InstructionVariants, NativeAbi};
         use crate::NativeAbiProfile::{Legacy163, Tayutama, WaveMaster2};
-        for (profile, selector, args, visible) in [
-            (WaveMaster2, 0x20, &[0, 100, 120, 0, 0][..], true),
-            (Legacy163, 0x20, &[0, 100, 120, 0, 0], true),
-            (Legacy163, 0x21, &[20, 0, 0, 0, 150, 120, 0, 0], true),
+        let inspected = NativeAbi {
+            variants: InstructionVariants { control_enables_draw: true, ..Default::default() },
+            ..NativeAbi::default()
+        };
+        for (abi, selector, args, visible) in [
+            (inspected, 0x20, &[0, 100, 120, 0, 0][..], true),
+            (inspected, 0x21, &[20, 0, 0, 0, 150, 120, 0, 0], true),
+            (WaveMaster2.into(), 0x20, &[0, 100, 120, 0, 0], true),
+            (Legacy163.into(), 0x20, &[0, 100, 120, 0, 0], true),
+            (Legacy163.into(), 0x21, &[20, 0, 0, 0, 150, 120, 0, 0], true),
             // Nursery Rhyme starts a fade with the entire dialogue group hidden.
-            (Legacy163, 0x22, &[0, 150, 120, 9, 0, 0], true),
-            (Legacy163, 0x23, &[20, 0, 0, 0, 150, 120, 9, 0, 0], true),
-            (Legacy163, 0x24, &[10, 4, 20, 0, 0, 0, 150, 120, 9, 0, 0], true),
-            (Legacy163, 0x28, &[20, 0, 0, 0, 0, 0, 150, 120, 9, 0, 0], true),
-            (Tayutama, 0x20, &[0, 100, 120, 0, 0], false),
-            (Tayutama, 0x22, &[0, 150, 120, 9, 0, 0], false),
-            (Tayutama, 0x24, &[10, 4, 20, 0, 0, 0, 150, 120, 9, 0, 0], false),
+            (Legacy163.into(), 0x22, &[0, 150, 120, 9, 0, 0], true),
+            (Legacy163.into(), 0x23, &[20, 0, 0, 0, 150, 120, 9, 0, 0], true),
+            (Legacy163.into(), 0x24, &[10, 4, 20, 0, 0, 0, 150, 120, 9, 0, 0], true),
+            (Legacy163.into(), 0x28, &[20, 0, 0, 0, 0, 0, 150, 120, 9, 0, 0], true),
+            (Tayutama.into(), 0x20, &[0, 100, 120, 0, 0], false),
+            (Tayutama.into(), 0x22, &[0, 150, 120, 9, 0, 0], false),
+            (Tayutama.into(), 0x24, &[10, 4, 20, 0, 0, 0, 150, 120, 9, 0, 0], false),
         ] {
             let manager =
                 crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
             let mut api = super::RuntimeTraceApi::new(manager);
-            api.native_abi = profile.into();
+            api.native_abi = abi;
             let window = api.alloc_window_surface(608, 128).unwrap();
             let Value::Int(group) = call_graph(&mut api, 0x90, 0xe0, &mut vec![]).unwrap() else {
                 panic!("expected group handle");
@@ -17394,8 +17486,8 @@ mod input_tests {
             control.extend(args.iter().copied().map(Value::Int));
             call_graph(&mut api, 0x90, selector, &mut control).unwrap();
             assert!(control.is_empty());
-            assert_eq!(api.graph_object_draw_enabled[&window], visible, "{profile:?} {selector:X}");
-            assert_eq!(api.graph_groups[&group].draw_enabled, visible, "{profile:?} {selector:X}");
+            assert_eq!(api.graph_object_draw_enabled[&window], visible, "{abi:?} {selector:X}");
+            assert_eq!(api.graph_groups[&group].draw_enabled, visible, "{abi:?} {selector:X}");
         }
     }
 
@@ -18374,7 +18466,7 @@ mod input_tests {
         let Value::Int(window) = call_graph(&mut api, 0x90, 0x80, &mut create).unwrap() else {
             panic!("window");
         };
-        api.draw_window_text_at_once(window, "kept", None, None);
+        api.draw_window_text_at_once(window, "kept", None, None, true);
         let mut fill = vec![Value::Int(window), Value::Int(0x80123456_u32 as i32)];
         call_graph(&mut api, 0x92, 0x8a, &mut fill).unwrap();
         assert_eq!(
@@ -18394,6 +18486,195 @@ mod input_tests {
         api.push_surface_draw_items(&mut items);
         assert!(!items.iter().any(|i| i.owner_object == Some(window)));
         assert!(api.text_nodes.values().any(|n| n.text == "kept"));
+
+        store_test_bitmap(&mut api, 101, "test:window-background", [70, 80, 90, 255]);
+        let mut bind = [window, -1, -1, 101].map(Value::Int).to_vec();
+        call_graph(&mut api, 0x90, 0x86, &mut bind).unwrap();
+        api.push_surface_draw_items(&mut items);
+        assert!(items.iter().any(|i| i.owner_object == Some(window)));
+
+        call_graph(&mut api, 0x92, 0x88, &mut vec![Value::Int(window), Value::Int(0)]).unwrap();
+        let mut failed_bind = [window, -1, -1, 102].map(Value::Int).to_vec();
+        assert!(call_graph(&mut api, 0x90, 0x86, &mut failed_bind).is_err());
+        assert!(!api.window_background_enabled(window));
+        let mut clear_background = [window, -1, -1, -1].map(Value::Int).to_vec();
+        call_graph(&mut api, 0x90, 0x86, &mut clear_background).unwrap();
+        assert!(api.window_background_enabled(window));
+        assert!(api.text_nodes.values().any(|n| n.text == "kept"));
+    }
+
+    #[test]
+    fn window_cursor_and_region_changes_keep_text_until_the_layer_is_cleared() {
+        let manager =
+            crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let window = api.alloc_window_surface(180, 118).unwrap();
+        let draw = |api: &mut super::RuntimeTraceApi, text: &str| {
+            api.start_native_message(text.into(), Some(window));
+            api.tick_text(10_000);
+        };
+        let pixels_in_band = |api: &super::RuntimeTraceApi, band: usize| {
+            let image = super::snapshot::compose_graph_object(api, window, None).unwrap();
+            image.rgba[band * 38 * 180 * 4..(band + 1) * 38 * 180 * 4].to_vec()
+        };
+
+        draw(&mut api, "First");
+        let first = pixels_in_band(&api, 0);
+        assert!(first.chunks_exact(4).any(|pixel| pixel[3] > 0));
+        let mut region = [window, 0, 38, 180, 80].map(Value::Int).to_vec();
+        call_graph(&mut api, 0x90, 0x88, &mut region).unwrap();
+        assert_eq!(pixels_in_band(&api, 0), first);
+        draw(&mut api, "Second");
+        let second = pixels_in_band(&api, 1);
+        assert!(second.chunks_exact(4).any(|pixel| pixel[3] > 0));
+        call_graph(&mut api, 0x91, 0x8c, &mut [window, 10, 76].map(Value::Int).to_vec()).unwrap();
+        draw(&mut api, "Third");
+        let committed = super::snapshot::window_text_bitmap_key(window);
+        assert!(api.graph_images.contains_key(&committed));
+        assert_eq!(pixels_in_band(&api, 0), first);
+        assert_eq!(pixels_in_band(&api, 1), second);
+        assert!(pixels_in_band(&api, 2).chunks_exact(4).any(|pixel| pixel[3] > 0));
+
+        call_graph(&mut api, 0x92, 0x8e, &mut vec![Value::Int(window)]).unwrap();
+        assert!(!api.graph_images.contains_key(&committed));
+        assert!(pixels_in_band(&api, 0).iter().all(|&value| value == 0));
+
+        draw(&mut api, "First after clear");
+        call_graph(&mut api, 0x91, 0x8c, &mut [window, 10, 76].map(Value::Int).to_vec()).unwrap();
+        draw(&mut api, "Second after clear");
+        assert!(api.graph_images.contains_key(&committed));
+        draw(&mut api, "\x0c");
+        assert!(!api.graph_images.contains_key(&committed));
+
+        draw(&mut api, "First after page feed");
+        call_graph(&mut api, 0x91, 0x8c, &mut [window, 10, 76].map(Value::Int).to_vec()).unwrap();
+        draw(&mut api, "Second after page feed");
+        assert!(api.graph_images.contains_key(&committed));
+        assert!(api.remove_graph_surface(window));
+        assert_eq!(api.alloc_window_surface(180, 118), Some(window));
+        assert!(!api.graph_images.contains_key(&committed));
+        assert!(pixels_in_band(&api, 1).iter().all(|&value| value == 0));
+    }
+
+    #[test]
+    fn graph92_8d_copies_into_the_window_text_layer() {
+        let manager =
+            crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let window = api.alloc_window_surface(180, 90).unwrap();
+        let mut fill = [window, 0xff12_3456_u32 as i32].map(Value::Int).to_vec();
+        call_graph(&mut api, 0x92, 0x8a, &mut fill).unwrap();
+        let background = api.graph_bitmap_image(window).unwrap();
+        api.draw_window_text_at_once(window, "First", None, None, true);
+        call_graph(&mut api, 0x91, 0x8c, &mut [window, 10, 45].map(Value::Int).to_vec()).unwrap();
+        api.draw_window_text_at_once(window, "Second", None, None, true);
+        let cursor = api.surface_text_states[&window];
+        let key = super::snapshot::window_text_bitmap_key(window);
+
+        api.recreate_native_bitmap(101, 180, 40, 2);
+        let mut erase_top = [window, 0, 0, 101, 128, 0].map(Value::Int).to_vec();
+        call_graph(&mut api, 0x92, 0x8d, &mut erase_top).unwrap();
+        let pixels = &api.graph_images[&key].rgba;
+        let (top, bottom) = pixels.split_at(180 * 40 * 4);
+        assert!(top.iter().all(|&value| value == 0));
+        assert!(bottom.chunks_exact(4).any(|pixel| pixel[3] > 0));
+
+        store_test_bitmap(&mut api, 102, "test:text-layer-source", [120, 80, 40, 255]);
+        let mut paint = [window, 0, 0, 102, 128, 0].map(Value::Int).to_vec();
+        call_graph(&mut api, 0x92, 0x8d, &mut paint).unwrap();
+        let capture = super::snapshot::compose_graph_object(&api, window, None).unwrap();
+        assert_eq!(&capture.rgba[..4], &[120, 80, 40, 255]);
+        assert_eq!(api.graph_bitmap_image(window).unwrap().rgba, background.rgba);
+
+        api.recreate_native_bitmap(103, 180, 90, 2);
+        let mut erase_all = [window, 0, 0, 103, 128, 0].map(Value::Int).to_vec();
+        call_graph(&mut api, 0x92, 0x8d, &mut erase_all).unwrap();
+        assert!(!api.graph_images.contains_key(&key));
+        assert_eq!(api.surface_text_states[&window].cursor_x, cursor.cursor_x);
+        assert_eq!(api.surface_text_states[&window].cursor_y, cursor.cursor_y);
+        assert_eq!(api.graph_bitmap_image(window).unwrap().rgba, background.rgba);
+    }
+
+    #[test]
+    fn graph92_8d_during_a_message_preserves_unrevealed_glyphs() {
+        let manager =
+            crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let window = api.alloc_window_surface(180, 90).unwrap();
+        api.graph_defaults.text_animation.glyph_delay_ms = 100;
+        api.start_native_message("ABCD".into(), Some(window));
+        api.tick_text(100);
+        let id = api.text_runtime.target_node.unwrap();
+        assert_eq!(api.text_nodes[&id].text, "A");
+        api.recreate_native_bitmap(101, 180, 90, 2);
+        let mut erase = [window, 0, 0, 101, 128, 0].map(Value::Int).to_vec();
+        call_graph(&mut api, 0x92, 0x8d, &mut erase).unwrap();
+        assert!(api.presentation_text_nodes(id, &api.text_nodes[&id]).is_empty());
+
+        api.tick_text(1000);
+        let node = &api.text_nodes[&id];
+        let visible = api.presentation_text_nodes(id, node);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].text, "BCD");
+        assert!(visible[0].x > node.x);
+        assert_eq!(visible[0].y, node.y);
+    }
+
+    #[test]
+    fn graph92_formatted_text_uses_the_horizontal_boundary_offset_operand() {
+        let manager =
+            crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let window = api.alloc_window_surface(175, 90).unwrap();
+        api.graph_defaults.text_layout.boundary_offset = 16;
+        api.surface_text_states.entry(window).or_default().font_size = 14;
+        let message = "甲乙丙丁戊己庚辛壬癸子丑";
+
+        for (selector, operands) in [(0x90, 15), (0x91, 11)] {
+            for (offset_flag, x, lines) in [(0, 0.0, 1), (1, 16.0, 2)] {
+                api.clear_window_text(window);
+                let mut args = vec![
+                    Value::Int(window),
+                    Value::Str(message.into()),
+                    Value::Int(0xffffff),
+                    Value::Int(offset_flag),
+                ];
+                args.resize(operands, Value::Int(0));
+                call_graph(&mut api, 0x92, selector, &mut args).unwrap();
+                api.tick_text(10_000);
+
+                let id = api.text_runtime.target_node.unwrap();
+                let node = &api.text_nodes[&id];
+                assert_eq!(node.x, x);
+                assert_eq!(node.text.lines().count(), lines);
+                assert_eq!(node.text.replace('\n', ""), message);
+            }
+        }
+    }
+
+    #[test]
+    fn formatted_window_text_reserves_ruby_height_before_reveal_only_when_needed() {
+        let manager =
+            crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let window = api.alloc_window_surface(195, 70).unwrap();
+        api.graph_defaults.text_style.ruby_height = 12;
+        api.graph_defaults.text_layout.boundary_offset = 16;
+        api.start_native_message("Plain text".into(), Some(window));
+        let node = api.text_runtime.target_node.unwrap();
+        assert_eq!(api.text_nodes[&node].x, 16.0);
+        assert_eq!(api.formatted_text_layout(&api.text_nodes[&node]).body_y_offset, 0.0);
+
+        api.clear_window_text(window);
+        api.start_native_message("<Rreading>ruby</R>".into(), Some(window));
+        let node = api.text_runtime.target_node.unwrap();
+        let before = api.text_nodes[&node].clone();
+        assert!(before.ruby_spans.is_empty());
+        assert_eq!(api.formatted_text_layout(&before).body_y_offset, 12.0);
+        api.tick_text(10_000);
+        let after = &api.text_nodes[&node];
+        assert_eq!(after.ruby_spans.len(), 1);
+        assert_eq!(api.formatted_text_layout(after).body_y_offset, 12.0);
     }
 
     #[test]
@@ -18421,9 +18702,9 @@ mod input_tests {
         let node_id = api.text_runtime.target_node.unwrap();
         let mut node = api.text_nodes[&node_id].clone();
         node.text = "　だ".into();
-        let partial = api.presentation_text_nodes(&node)[0].x;
+        let partial = api.presentation_text_nodes(node_id, &node)[0].x;
         node.text = "　だるい。\n空".into();
-        let lines = api.presentation_text_nodes(&node);
+        let lines = api.presentation_text_nodes(node_id, &node);
         assert_eq!(partial, lines[0].x);
         assert_eq!(lines.len(), 2);
         assert!(lines[1].x > lines[0].x);
@@ -18482,6 +18763,7 @@ mod input_tests {
             size: 18.0,
             line_height: 24.0,
             formatted_layout: false,
+            reserve_ruby_band: false,
             color: [1.0; 4],
             z: 0,
             ruby_spans: Vec::new(),
@@ -18527,6 +18809,7 @@ mod input_tests {
             size: 28.0,
             line_height: 28.0,
             formatted_layout: false,
+            reserve_ruby_band: false,
             color: [0.0, 0.0, 0.0, 1.0],
             z: 0,
             ruby_spans: Vec::new(),
@@ -18593,6 +18876,7 @@ mod input_tests {
             size: 28.0,
             line_height: 36.0,
             formatted_layout: true,
+            reserve_ruby_band: false,
             color: [1.0; 4],
             z: 0,
             ruby_spans: vec![RuntimeRubySpan {
@@ -19435,6 +19719,7 @@ mod input_tests {
                 size: 12.0,
                 line_height: 18.0,
                 formatted_layout: false,
+                reserve_ruby_band: false,
                 color: [1.0; 4],
                 z: 11,
                 ruby_spans: Vec::new(),
@@ -20328,6 +20613,7 @@ mod input_tests {
             size: 28.0,
             line_height: 36.0,
             formatted_layout: false,
+            reserve_ruby_band: false,
             color: [1.0; 4],
             z: 0,
             ruby_spans: Vec::new(),
@@ -20384,6 +20670,7 @@ mod input_tests {
                 size: 28.0,
                 line_height: 36.0,
                 formatted_layout: false,
+                reserve_ruby_band: false,
                 color: [1.0; 4],
                 z: 0,
                 ruby_spans: Vec::new(),
@@ -21247,6 +21534,7 @@ mod input_tests {
                     size: 18.0,
                     line_height: 24.0,
                     formatted_layout: false,
+                    reserve_ruby_band: false,
                     color: [1.0; 4],
                     z: 0,
                     ruby_spans: Vec::new(),
@@ -22804,6 +23092,7 @@ mod window_release_tests {
                     size: 28.0,
                     line_height: 35.0,
                     formatted_layout: true,
+                    reserve_ruby_band: false,
                     color: [1.0; 4],
                     z: window,
                     ruby_spans: Vec::new(),
@@ -28687,6 +28976,10 @@ impl crate::GraphApi for RuntimeTraceApi {
                 } else {
                     self.retain_surface_backing(window, source_bitmap)
                 };
+                if retained {
+                    // sub_42B6D0 re-enables +0x178 on both successful paths.
+                    self.set_window_background_layer(window, 1);
+                }
                 trace_graph!(
                     self,
                     "window #{window} background bitmap=#{source_bitmap} retained={retained} diagnostic=({decoration_error_context},{frame_error_context})"
@@ -28847,12 +29140,14 @@ impl crate::GraphApi for RuntimeTraceApi {
                 let args = pop_args(stack, 6);
                 let values = args.iter().map(value_to_i32).collect::<Vec<_>>();
                 let mut applied = false;
-                if let [alpha, mode, source, y, x, destination] = values.as_slice() {
+                if let [level, mode, source, y, x, destination] = values.as_slice() {
                     // sub_486DA0: validators, then sub_4411D0 -> sub_42B950.
-                    self.graph92_check_window_draw(*destination, *source, *x, *y, *mode, *alpha)?;
-                    applied = self
-                        .composite_graph_bitmap(*destination, *source, *x, *y, *mode, *alpha)
-                        .is_some();
+                    self.graph92_check_window_draw(*destination, *source, *x, *y, *mode, *level)?;
+                    applied = if Self::is_window_surface_handle(*destination) {
+                        self.composite_window_text_bitmap(*destination, *source, *x, *y, *mode, *level)
+                    } else {
+                        self.composite_graph_bitmap(*destination, *source, *x, *y, *mode, *level).is_some()
+                    };
                 }
                 tracing::debug!(args = ?summarize_values(&args), applied, "GraphApplyEffectResource");
                 return Ok(crate::Value::None);
@@ -29177,13 +29472,20 @@ impl crate::GraphApi for RuntimeTraceApi {
                     );
                 }
             }
-            (0x90, 0x87) => {
+            (0x90, 0x87 | 0x8b) if id == 0x87 || self.native_abi.variants.window_mask_8b => {
+                // BGI 1.29 forwards the third operand to the mode 0x40 blit.
+                let mask_parameter = if id == 0x8b {
+                    pop_int_value(stack).unwrap_or_default()
+                } else {
+                    1
+                };
                 let value = pop_int_value(stack).unwrap_or_default();
                 let window = pop_int_value(stack).unwrap_or_default();
                 let updated = Self::is_window_surface_handle(window)
                     && self.graph_surfaces.get_mut(&window).is_some_and(|record| {
-                        if record.punch_items != (value != 0) {
+                        if record.punch_items != (value != 0) || record.punch_items_mask_parameter != mask_parameter {
                             record.punch_items = value != 0;
+                            record.punch_items_mask_parameter = mask_parameter;
                             self.graph_redraw_requested = Some(false);
                         }
                         true
@@ -30785,11 +31087,7 @@ impl crate::GraphApi for RuntimeTraceApi {
                 let value = pop_int_value(stack).unwrap_or_default();
                 let object = pop_int_value(stack).unwrap_or_default();
                 self.graph92_require_window(object)?;
-                self.graph_object_properties
-                    .entry(object)
-                    .or_default()
-                    .properties
-                    .insert(0x88, (value, 0));
+                self.set_window_background_layer(object, value);
                 tracing::debug!(object, value, "GraphSetTextObjectValue");
             }
             (0x90, 0x0e) => {
@@ -30840,9 +31138,9 @@ impl crate::GraphApi for RuntimeTraceApi {
                 if Self::is_window_surface_handle(target) {
                     self.graph91_window_with_font(target)?;
                 }
-                // Source order (object, text, colour, _, _, _, five style
-                // fields): the system scripts pass their text colour setting
-                // and its edge style here.
+                // The 1.680 formatter (487A80) applies the horizontal
+                // boundary offset only when the operand after the colour is nonzero.
+                let apply_boundary_offset = args.get(7).map(value_to_i32).unwrap_or_default() != 0;
                 let style = (args.len() == 11).then(|| {
                     let int = |index: usize| value_to_i32(&args[index]);
                     self.message_text_style(
@@ -30856,7 +31154,13 @@ impl crate::GraphApi for RuntimeTraceApi {
                 self.surface_text_states.entry(target).or_default().alignment_reserve_cell =
                     args.get(5).map(value_to_i32).unwrap_or_default() != 0;
                 if let Some(text) = text.as_deref() {
-                    self.draw_formatted_window_text(target, text, text_encoding, style);
+                    self.draw_formatted_window_text(
+                        target,
+                        text,
+                        text_encoding,
+                        style,
+                        apply_boundary_offset,
+                    );
                 }
                 tracing::debug!(
                     target,
@@ -30911,8 +31215,8 @@ impl crate::GraphApi for RuntimeTraceApi {
                 if Self::is_window_surface_handle(target) {
                     self.graph91_window_with_font(target)?;
                 }
-                // Source order (object, text, colour, _, _, _, five style
-                // fields, ...), the same head as Graph92:91.
+                // Same horizontal boundary-offset operand as Graph92:91.
+                let apply_boundary_offset = args.get(11).map(value_to_i32).unwrap_or_default() != 0;
                 let style = (args.len() == 15).then(|| {
                     let int = |index: usize| value_to_i32(&args[index]);
                     self.message_text_style(
@@ -30935,6 +31239,7 @@ impl crate::GraphApi for RuntimeTraceApi {
                         Some(target),
                         text_encoding,
                         style,
+                        apply_boundary_offset,
                     );
                     let class = if self
                         .graph_surfaces
