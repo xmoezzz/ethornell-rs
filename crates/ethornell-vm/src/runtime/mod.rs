@@ -5971,6 +5971,10 @@ impl RuntimeTraceApi {
         self.graph_links.unlink(surface);
         self.display_tree.remove(surface);
         self.remove_surface_control_layers(surface);
+        self.clear_selection_overlays(surface);
+        for id in self.item_grid_nodes.remove(&surface).unwrap_or_default() {
+            self.text_nodes.remove(&id);
+        }
         self.detach_graph_surface_relations(surface);
         self.graph_bindings.remove(&surface);
         // Window backgrounds are private retained copies registered under
@@ -13354,7 +13358,7 @@ mod input_tests {
         }
         assert_eq!(api.graph_surfaces[&window].line_spacing_percent, 50);
         assert_eq!(api.surface_text_states[&window].font_size, 28);
-        assert!(api.graph_surfaces[&window].isolated_group);
+        assert!(api.graph_surfaces[&window].punch_items);
         assert_eq!(api.graph_object_properties[&window].properties[&0x88].0, 0);
         assert!(!api.window_text_visible(window));
         vm.stack.extend([Value::Int(window), Value::Int(1)]);
@@ -13394,7 +13398,7 @@ mod input_tests {
         call_graph(&mut api, 0x91, 0x9a, &mut unknown_property).unwrap();
         assert!(!api.graph_config.text_global_properties.contains_key(&0x8000_0004));
 
-        assert!(api.graph_surfaces[&surface].isolated_group);
+        assert!(api.graph_surfaces[&surface].punch_items);
         assert_eq!(api.graph_surfaces[&surface].line_spacing_percent, 50);
         assert_eq!(api.surface_text_states[&surface].font_size, 28);
         assert_eq!(api.surface_text_states[&surface].scale_percent, 100);
@@ -29178,7 +29182,10 @@ impl crate::GraphApi for RuntimeTraceApi {
                 let window = pop_int_value(stack).unwrap_or_default();
                 let updated = Self::is_window_surface_handle(window)
                     && self.graph_surfaces.get_mut(&window).is_some_and(|record| {
-                        record.isolated_group = value != 0;
+                        if record.punch_items != (value != 0) {
+                            record.punch_items = value != 0;
+                            self.graph_redraw_requested = Some(false);
+                        }
                         true
                     });
                 // sub_47E950 -> sub_463070: unknown window fatal.
@@ -29190,7 +29197,7 @@ impl crate::GraphApi for RuntimeTraceApi {
                 tracing::info!(window, value, updated, "GraphSetWindowIsolatedComposition");
                 trace_graph!(
                     self,
-                    "window #{window} isolated-composition={} updated={updated}",
+                    "window #{window} punch-items={} updated={updated}",
                     value != 0
                 );
             }

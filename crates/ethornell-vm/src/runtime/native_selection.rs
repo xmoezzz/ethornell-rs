@@ -9,6 +9,7 @@ pub(crate) struct SelectionRegistry {
     next_id: u64,
     states: BTreeMap<u64, Selection>,
     overlays: BTreeMap<(i32, usize), i32>,
+    overlay_formats: BTreeMap<i32, i32>,
 }
 
 #[derive(Debug)]
@@ -391,6 +392,10 @@ impl RuntimeTraceApi {
             }
         }
         if finished {
+            if cancelled {
+                self.clear_selection_overlays(window);
+                self.graph_redraw_requested = Some(false);
+            }
             if state.pointer_plain {
                 self.registered_pointer_input_scopes.unregister_one(scope);
             }
@@ -619,6 +624,7 @@ impl RuntimeTraceApi {
         let window = state.request.window;
         if state.current < 0 {
             self.clear_selection_overlays(window);
+            self.graph_redraw_requested = Some(false);
             return;
         }
         let index = state.current as usize;
@@ -668,7 +674,8 @@ impl RuntimeTraceApi {
                         if let Some(image) =
                             state.bracket_images.as_ref().and_then(|b| b[i].clone())
                         {
-                            self.set_selection_image_overlay(window, i + 1, image, x, rect[1] + dy);
+                            let format = self.bitmap_formats.get(&bitmap).copied().unwrap_or(2);
+                            self.set_selection_image_overlay(window, i + 1, image, format, x, rect[1] + dy);
                         }
                     }
                 }
@@ -753,7 +760,17 @@ impl RuntimeTraceApi {
         node
     }
 
-    fn clear_selection_overlays(&mut self, window: i32) {
+    pub(super) fn window_selection_overlays(&self, window: i32) -> impl Iterator<Item = (i32, i32)> + '_ {
+        self.native_selections
+            .overlays
+            .range((window, 0)..=(window, 7))
+            .filter_map(|(_, &node)| {
+                (self.graph_layers.contains_key(&node) || self.text_nodes.contains_key(&node))
+                    .then(|| (node, self.native_selections.overlay_formats.get(&node).copied().unwrap_or(2)))
+            })
+    }
+
+    pub(super) fn clear_selection_overlays(&mut self, window: i32) {
         let ids = self
             .native_selections
             .overlays
@@ -762,6 +779,7 @@ impl RuntimeTraceApi {
             .collect::<Vec<_>>();
         for id in ids {
             self.graph_layers.remove(&id);
+            self.native_selections.overlay_formats.remove(&id);
             self.release_screen_text_node(id);
         }
     }
@@ -780,7 +798,8 @@ impl RuntimeTraceApi {
             }
             return;
         };
-        self.set_selection_image_overlay(window, slot, image, x, y);
+        let format = self.bitmap_formats.get(&bitmap).copied().unwrap_or(2);
+        self.set_selection_image_overlay(window, slot, image, format, x, y);
     }
 
     fn set_selection_image_overlay(
@@ -788,10 +807,12 @@ impl RuntimeTraceApi {
         window: i32,
         slot: usize,
         image: DecodedImage,
+        format: i32,
         x: i32,
         y: i32,
     ) {
         let node = self.selection_overlay_node(window, slot);
+        self.native_selections.overlay_formats.insert(node, format);
         let source = RuntimeClipRect {
             x: 0.0,
             y: 0.0,
@@ -875,6 +896,82 @@ mod tests {
                 blink_confirmation: id == 0xA3,
             },
         }
+    }
+
+    #[test]
+    fn window_punch_tracks_selection_and_restores_text_on_cancel() {
+        let (mut api, window) = runtime();
+        let font = crate::render::FontProvider::load_system_cjk_font().unwrap();
+        let _session = snapshot::enter_font_session(&font);
+        api.graph_surfaces.get_mut(&window).unwrap().punch_items = true;
+        api.graph_item_selection_highlight_styles = [0x00ff00; 2];
+        let selection = api.start_selection(items(window, 0xA0)).unwrap();
+        let capture = |api: &RuntimeTraceApi| snapshot::compose_graph_object(api, window, None).unwrap();
+        let frame = |api: &RuntimeTraceApi| {
+            snapshot::compose_runtime_region(api, true, None, [0, 0], (320, 96))
+        };
+        let baseline = capture(&api);
+        let baseline_frame = frame(&api);
+        assert!(api.poll_selection(selection, &[], false).is_none());
+        let check = |api: &RuntimeTraceApi, active: usize| {
+            let plane = snapshot::mask_window_text(api, window, false, None).unwrap();
+            let grid = &api.item_grid_nodes[&window];
+            assert_eq!(plane.nodes.len(), grid.len());
+            assert!(grid.iter().all(|id| plane.nodes.contains(id)));
+            let visible_in = |column: usize| {
+                plane.image.rgba.chunks_exact(4).enumerate().any(|(i, px)| {
+                    i / 320 < 20 && (i % 320) / 160 == column && px[3] != 0
+                })
+            };
+            assert!(!visible_in(active));
+            assert!(visible_in(1 - active));
+            assert!(snapshot::mask_window_text(api, window, false, Some(text::MESSAGE_TEXT_Z)).is_none());
+        };
+        check(&api, 0);
+        let first = capture(&api);
+        assert_ne!(first.rgba, baseline.rgba);
+        assert_ne!(frame(&api).rgba, baseline_frame.rgba);
+        apply_runtime_input_event(&mut api, RuntimeInputEvent::KeyPress { descriptor: 39 });
+        assert!(api.poll_selection(selection, &[], false).is_none());
+        check(&api, 1);
+        assert!(api.poll_selection(selection, &[], true).is_some());
+        assert!(snapshot::mask_window_text(&api, window, false, None).is_none());
+        assert_eq!(capture(&api).rgba, baseline.rgba);
+        assert_eq!(frame(&api).rgba, baseline_frame.rgba);
+    }
+
+    #[test]
+    fn window_punch_uses_bitmap_coverage_in_frame_and_window_coordinates() {
+        let (mut api, window) = runtime();
+        let font = crate::render::FontProvider::load_system_cjk_font().unwrap();
+        let _session = snapshot::enter_font_session(&font);
+        let surface = api.graph_surfaces.get_mut(&window).unwrap();
+        surface.punch_items = true;
+        surface.x = 13.0;
+        surface.y = 9.0;
+        api.draw_window_text_at_once(window, "Test", None, None);
+        let pixel = |rgba: [u8; 4]| DecodedImage { width: 1, height: 1, rgba: rgba.to_vec() };
+        let capture = |api: &RuntimeTraceApi| snapshot::compose_graph_object(api, window, None).unwrap();
+        let frame = |api: &RuntimeTraceApi| {
+            snapshot::compose_runtime_region(api, true, None, [13, 9], (320, 96))
+        };
+        let original = capture(&api);
+        let index = original.rgba.chunks_exact(4).position(|px| px[3] > 128).unwrap();
+        let x = (index % 320) as i32;
+        let y = (index / 320) as i32;
+        let sample = |image: DecodedImage| image.rgba[index * 4..index * 4 + 4].to_vec();
+        api.set_selection_image_overlay(window, 1, pixel([0, 0, 255, 128]), 2, x, y);
+        assert_eq!(sample(capture(&api)), [0, 0, 128, 128]);
+        assert_eq!(sample(frame(&api)), [0, 0, 128, 255]);
+        api.set_selection_image_overlay(window, 1, pixel([0, 0, 255, 0]), 2, x, y);
+        assert_eq!(sample(capture(&api)), sample(original.clone()));
+        api.set_selection_image_overlay(window, 1, pixel([0, 0, 255, 0]), 1, x, y);
+        let plane = snapshot::mask_window_text(&api, window, true, None).unwrap();
+        assert_eq!(sample(plane.image), [0; 4]);
+        api.graph_surfaces.get_mut(&window).unwrap().punch_items = false;
+        assert!(snapshot::mask_window_text(&api, window, true, None).is_none());
+        api.clear_selection_overlays(window);
+        assert_eq!(capture(&api).rgba, original.rgba);
     }
 
     #[test]

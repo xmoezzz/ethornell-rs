@@ -134,16 +134,6 @@ fn prepare_scene_frame(
             api.ensure_graph_image_materialized(&item.key);
         }
     }
-    let used = items
-        .iter()
-        .map(|i| i.key.as_str())
-        .collect::<BTreeSet<_>>();
-    let mut texture_bytes = 0usize;
-    for key in &used {
-        if let Some(image) = api.graph_images.get(*key) {
-            texture_bytes = texture_bytes.saturating_add(image_bytes(image)?);
-        }
-    }
     let mut text_bytes = 0usize;
     let mut command_count = items.len().saturating_add(1);
     for node in api
@@ -170,6 +160,29 @@ fn prepare_scene_frame(
             }
         }
     }
+    // Selection planes are frame-local. Keep them out of the game's bitmap
+    // registry and let normal unused-texture eviction retire them on release.
+    let mut planes = BTreeMap::new();
+    let mut masked_nodes = BTreeSet::new();
+    for &window in api.graph_surfaces.keys() {
+        if let Some(plane) = snapshot::mask_window_text(api, window, false, None) {
+            command_count = command_count.saturating_add(1);
+            masked_nodes.extend(plane.nodes);
+            planes.insert(plane.item.key.clone(), plane.image);
+            items.push(plane.item);
+        }
+    }
+    let image_for = |key: &str| planes.get(key).or_else(|| api.graph_images.get(key));
+    let used = items
+        .iter()
+        .map(|i| i.key.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut texture_bytes = 0usize;
+    for key in &used {
+        if let Some(image) = image_for(key) {
+            texture_bytes = texture_bytes.saturating_add(image_bytes(image)?);
+        }
+    }
     check_frame_budget(command_count, texture_bytes, text_bytes.saturating_mul(2))?;
     // Console backends have finite texture slots that can fill before the
     // byte budget is reached. Free unused slots before uploading this scene.
@@ -192,10 +205,14 @@ fn prepare_scene_frame(
         }
     }
     for key in &used {
-        let Some(image) = api.graph_images.get(*key) else {
+        let Some(image) = image_for(key) else {
             continue;
         };
-        let revision = api.graph_image_revision(key);
+        let revision = if planes.contains_key(*key) {
+            frame_counter
+        } else {
+            api.graph_image_revision(key)
+        };
         let bytes = image.rgba.len();
         match textures.get_mut(*key) {
             Some(cached) if cached.revision != revision => {
@@ -238,13 +255,14 @@ fn prepare_scene_frame(
             }
         }
     }
-    compose_commands(api, items, textures)
+    compose_commands(api, items, textures, &masked_nodes)
 }
 
 fn compose_commands(
     api: &RuntimeTraceApi,
     items: Vec<crate::runtime::graph::RuntimeGraphDrawItem>,
     textures: &BTreeMap<String, CachedGraphTexture>,
+    masked_nodes: &BTreeSet<i32>,
 ) -> Result<Vec<RenderCommand>> {
     let mut commands = vec![RenderCommand::Clear {
         color: [0.0, 0.0, 0.0, 1.0],
@@ -255,6 +273,10 @@ fn compose_commands(
             continue;
         };
         let texture = &cached.handle;
+        if item.key.starts_with(snapshot::MASKED_WINDOW_TEXT_PREFIX) {
+            commands.push(texture_command(&item, texture, text_render_z(item.z)));
+            continue;
+        }
         // Preserve the recovered BackF exception for projected Sprite 5/6:
         // stable renderer z sorting must not undo native display-tree order.
         flattened_z = item.z.max(flattened_z);
@@ -262,9 +284,9 @@ fn compose_commands(
     }
     for node in api
         .text_nodes
-        .values()
-        .filter(|n| api.should_draw_text_node(n))
-        .flat_map(|n| api.presentation_text_nodes(n))
+        .iter()
+        .filter(|(id, n)| !masked_nodes.contains(*id) && api.should_draw_text_node(n))
+        .flat_map(|(_, n)| api.presentation_text_nodes(n))
     {
         // compose_commands is also exercised without a GPU in regression tests.
         validate_text(&node.text, node.size)?;
@@ -544,6 +566,59 @@ mod tests {
     }
 
     #[test]
+    fn window_punch_submits_one_plane_and_keeps_the_highlight() {
+        use crate::native_selection::{NativeSelectionData, NativeSelectionRequest};
+        let mut api = api();
+        let font = crate::render::FontProvider::load_system_cjk_font().unwrap();
+        let _session = snapshot::enter_font_session(&font);
+        let window = api.alloc_window_surface(320, 96).unwrap();
+        api.graph_surfaces.get_mut(&window).unwrap().punch_items = true;
+        api.surface_text_states.entry(window).or_default().font_size = 20;
+        let selection = api.start_selection(NativeSelectionRequest {
+            owner_thread_id: 1,
+            opcode: crate::NativeOpcode { group: 0x90, id: 0xa0 },
+            window,
+            allow_cancel: true,
+            data: NativeSelectionData::Items {
+                text: vec!["First".into(), "Second".into()],
+                columns: 1,
+                centered: false,
+                color: 0xffffff,
+                initial: 0,
+                overlays: None,
+                blink_confirmation: false,
+            },
+        }).unwrap();
+        assert!(api.poll_selection(selection, &[], false).is_none());
+        let plane = snapshot::mask_window_text(&api, window, false, None).unwrap();
+        let textures = BTreeMap::from([(
+            plane.item.key.clone(),
+            CachedGraphTexture {
+                handle: TextureHandle { id: 73, width: 320, height: 96 },
+                revision: 1,
+                last_used_frame: 1,
+                bytes: plane.image.rgba.len(),
+            },
+        )]);
+        let nodes = plane.nodes.into_iter().collect();
+        let commands = compose_commands(&api, vec![plane.item], &textures, &nodes).unwrap();
+        let mut textures = 0;
+        let mut highlights = 0;
+        for command in commands {
+            match command {
+                RenderCommand::DrawTexture { texture: 73, .. } => textures += 1,
+                RenderCommand::DrawText { text, .. } => {
+                    assert_eq!(text, "First");
+                    highlights += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(textures, 1);
+        assert!(highlights > 0);
+    }
+
+    #[test]
     fn shared_commands_preserve_native_order_sampling_clip_and_blend() {
         let textures = BTreeMap::from([(
             "test".into(),
@@ -559,7 +634,7 @@ mod tests {
             },
         )]);
         let commands =
-            compose_commands(&api(), vec![item(100), item(40), item(i32::MAX)], &textures).unwrap();
+            compose_commands(&api(), vec![item(100), item(40), item(i32::MAX)], &textures, &BTreeSet::new()).unwrap();
         let mut zs = Vec::new();
         for command in commands.into_iter().skip(1) {
             let RenderCommand::DrawTexture {
@@ -637,7 +712,7 @@ mod tests {
         api.surface_text_states.entry(window).or_default().font_size = 28;
         api.start_native_message("ab\ncd".into(), Some(window));
         api.reveal_text_on_input();
-        let commands = compose_commands(&api, Vec::new(), &BTreeMap::new()).unwrap();
+        let commands = compose_commands(&api, Vec::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
         let pitches = commands
             .iter()
             .filter_map(|command| match command {
@@ -685,7 +760,7 @@ mod tests {
         };
         let layout = api.formatted_text_layout(&node);
         api.text_nodes.insert(2, node.clone());
-        let commands = compose_commands(&api, Vec::new(), &BTreeMap::new()).unwrap();
+        let commands = compose_commands(&api, Vec::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
         assert_eq!(commands.len(), 5);
         let RenderCommand::DrawText {
             text,

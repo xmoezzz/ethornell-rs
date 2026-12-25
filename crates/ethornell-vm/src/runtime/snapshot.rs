@@ -1,5 +1,6 @@
 use crate::runtime::{
     RuntimeTraceApi,
+    text::RuntimeTextNode,
     graph::{RuntimeGraphDrawItem, RuntimeGraphLayer},
 };
 use ab_glyph::{Font, FontArc, PxScale, point};
@@ -377,6 +378,135 @@ pub(crate) fn compose_runtime_frame_through_priority(
     compose_runtime_region(api, include_text, maximum_priority, [0, 0], runtime_frame_size(api))
 }
 
+pub(super) struct MaskedWindowText {
+    pub(super) image: DecodedImage,
+    pub(super) item: RuntimeGraphDrawItem,
+    pub(super) nodes: Vec<i32>,
+}
+
+pub(super) const MASKED_WINDOW_TEXT_PREFIX: &str = "runtime:masked-window-text:";
+
+/// Rasterize only windows with active selection items. The retained text stays
+/// intact so moving or blinking an item restores the previous pixels.
+pub(super) fn mask_window_text(
+    api: &RuntimeTraceApi,
+    window: i32,
+    capture: bool,
+    maximum_priority: Option<i32>,
+) -> Option<MaskedWindowText> {
+    let surface = api.graph_surfaces.get(&window)?;
+    if !surface.punch_items || !api.window_text_visible(window) {
+        return None;
+    }
+    let visible = |node: &RuntimeTextNode| {
+        node.target_surface == Some(window)
+            && maximum_priority.is_none_or(|limit| node.z <= limit)
+            && if capture {
+                node.enabled && api.object_enabled_for_layer(node.owner_object) && !node.text.is_empty()
+            } else {
+                api.should_draw_text_node(node)
+            }
+    };
+    let overlays = api.window_selection_overlays(window)
+        .filter(|&(id, _)| {
+            api.text_nodes.get(&id).is_some_and(visible)
+                || api.graph_layers.get(&id).is_some_and(|layer| {
+                    layer.target_surface == Some(window)
+                        && layer.enabled && layer.draw_enabled
+                        && maximum_priority.is_none_or(|limit| layer.z <= limit)
+                        && (capture || api.should_draw_graph_layer(id, layer))
+                })
+        })
+        .collect::<Vec<_>>();
+    if overlays.is_empty() {
+        return None;
+    }
+    let nodes: Vec<_> = api.text_nodes.iter()
+        .filter(|(id, node)| visible(node) && !overlays.iter().any(|&(overlay, _)| overlay == **id))
+        .map(|(&id, _)| id)
+        .collect();
+    let z = nodes.iter().map(|id| api.text_nodes[id].z).max()?;
+    let mut image = new_raster(surface.width.round() as u32, surface.height.round() as u32)?;
+    let (x, y) = api.surface_world_position(window);
+    let clip = api.surface_chain_clip(window).map(|mut clip| {
+        clip.x -= x;
+        clip.y -= y;
+        clip
+    });
+    let draw = |dest: &mut DecodedImage, node: &RuntimeTextNode| {
+        for positioned in api.presentation_text_nodes(node) {
+            let mut positioned = (*positioned).clone();
+            positioned.style_spans = api.text_node_style_spans(&positioned);
+            draw_transformed_text_node(
+                dest,
+                &positioned,
+                api.formatted_text_layout(&positioned),
+                api.text_node_shadow(&positioned),
+                clip,
+                api.named_font_transform(Some(window)),
+            );
+        }
+    };
+    for id in &nodes {
+        draw(&mut image, &api.text_nodes[id]);
+    }
+    for (id, format) in overlays {
+        if let Some(layer) = api.graph_layers.get(&id)
+            && layer.enabled
+            && let Some(mask) = api.graph_images.get(&layer.key)
+        {
+            super::bitmap_blend::blit_mask_clear(
+                &mut image, mask, format, layer.x as i32, layer.y as i32, 1,
+            );
+        }
+        if let Some(node) = api.text_nodes.get(&id)
+            && node.enabled
+        {
+            let mut mask = new_raster(image.width, image.height)?;
+            draw(&mut mask, node);
+            super::bitmap_blend::blit_mask_clear(&mut image, &mask, 2, 0, 0, 1);
+        }
+    }
+    // Glyphs blended onto a transparent raster have premultiplied RGB.
+    // Both the CPU compositor and GPU textures expect straight alpha.
+    for pixel in image.rgba.as_chunks_mut::<4>().0 {
+        let alpha = u32::from(pixel[3]);
+        if alpha != 0 && alpha != 255 {
+            for channel in &mut pixel[..3] {
+                *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+    }
+    let width = image.width as f32;
+    let height = image.height as f32;
+    Some(MaskedWindowText {
+        image,
+        nodes,
+        item: RuntimeGraphDrawItem {
+            key: format!("{MASKED_WINDOW_TEXT_PREFIX}{window}"),
+            owner_object: Some(window),
+            x,
+            y,
+            width,
+            height,
+            src_x: 0.0,
+            src_y: 0.0,
+            src_width: width,
+            src_height: height,
+            opacity: if capture { 1.0 } else { api.surface_display_opacity(window) },
+            ignore_source_alpha: false,
+            rotation_degrees: 0.0,
+            destination_quad: None,
+            linear_sampling: false,
+            clip: api.surface_chain_clip(window),
+            z,
+            blend_mode: 128,
+            order_serial: 0,
+            hit_id: 0,
+        },
+    })
+}
+
 /// The same retained scene traversal, in a caller-supplied bitmap viewport.
 /// Graph91:05 captures at (-x,-y); objects beyond the screen edge can still
 /// contribute to the offscreen destination.
@@ -428,7 +558,18 @@ pub(crate) fn compose_runtime_region(
     }
 
     if include_text && std::env::var_os("ETHORNELL_SNAPSHOT_HIDE_TEXT").is_none() {
-        for node in api.text_nodes.values().flat_map(|n| api.presentation_text_nodes(n)) {
+        let mut masked_nodes = std::collections::BTreeSet::new();
+        for &window in api.graph_surfaces.keys() {
+            if let Some(plane) = mask_window_text(api, window, false, maximum_priority) {
+                masked_nodes.extend(plane.nodes);
+                let item = translated_item(plane.item, origin);
+                composite_runtime_item(&mut out, &plane.image, &item);
+            }
+        }
+        for node in api.text_nodes.iter()
+            .filter(|(id, _)| !masked_nodes.contains(*id))
+            .flat_map(|(_, node)| api.presentation_text_nodes(node))
+        {
             if maximum_priority.is_none_or(|maximum| node.z <= maximum)
                 && api.should_draw_text_node(&node)
             {
@@ -491,9 +632,9 @@ pub(crate) fn compose_graph_object(
         .collect::<Vec<_>>();
     let selected_text = api
         .text_nodes
-        .values()
-        .filter(|node| node.target_surface.is_none_or(|id| api.window_text_visible(id)))
-        .filter(|node| {
+        .iter()
+        .filter(|(_, node)| node.target_surface.is_none_or(|id| api.window_text_visible(id)))
+        .filter(|(_, node)| {
             surface.is_some_and(|_| node.target_surface == Some(object))
                 || node.owner_object == Some(object)
         })
@@ -519,7 +660,7 @@ pub(crate) fn compose_graph_object(
             max_x = max_x.max(x + (layer.width * layer.scale_x).abs());
             max_y = max_y.max(y + (layer.height * layer.scale_y).abs());
         }
-        for node in &selected_text {
+        for (_, node) in &selected_text {
             let (surface_x, surface_y) = node
                 .target_surface
                 .filter(|id| api.graph_surfaces.contains_key(id))
@@ -603,7 +744,21 @@ pub(crate) fn compose_graph_object(
         composite_runtime_item(&mut out, source, &item);
     }
 
-    for node in selected_text.into_iter().flat_map(|n| api.presentation_text_nodes(n)) {
+    let masked = mask_window_text(api, object, true, None);
+    if let Some(plane) = &masked {
+        let mut item = plane.item.clone();
+        item.x -= origin_x;
+        item.y -= origin_y;
+        if let Some(clip) = &mut item.clip {
+            clip.x -= origin_x;
+            clip.y -= origin_y;
+        }
+        composite_runtime_item(&mut out, &plane.image, &item);
+    }
+    for node in selected_text.into_iter()
+        .filter(|(id, _)| masked.as_ref().is_none_or(|plane| !plane.nodes.contains(id)))
+        .flat_map(|(_, node)| api.presentation_text_nodes(node))
+    {
         if !node.enabled || !api.object_enabled_for_layer(node.owner_object) || node.text.is_empty()
         {
             continue;

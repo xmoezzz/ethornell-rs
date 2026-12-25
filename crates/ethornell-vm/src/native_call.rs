@@ -9736,9 +9736,9 @@ pub mod opcodes {
     };
     /// `90:87` — `Graph90_87_SetWindowIsolatedComposition`, BGI 1.622 handler `sub_47E950`.
     ///
-    /// Turn isolated composition of a window on or off.
+    /// Toggle selection cutouts in the window text layer.
     ///
-    /// Stores the flag at CDspObjWindow+0x3D8 (sub_42B790). When set, the window's back, frame and text layers are composed as one group before they are blended onto the screen. Invalidates the window.
+    /// Stores the flag at CDspObjWindow+0x3D8 (sub_42B790). When set, enabled selection items mask the text beneath them during composition. The original text is retained. Invalidates the window.
     ///
     /// # ABI
     ///
@@ -9747,7 +9747,7 @@ pub mod opcodes {
     /// | # | Name | Type | Meaning | Range |
     /// |---|---|---|---|---|
     /// | 0 | `window` | handle | Window handle. | live window |
-    /// | 1 | `enabled` | bool | Nonzero enables isolated composition. | any |
+    /// | 1 | `enabled` | bool | Nonzero enables selection cutouts. | any |
     ///
     /// Returns: nothing
     ///
@@ -25228,7 +25228,7 @@ const GRAPH90_SET_WINDOW_ISOLATED_COMPOSITION_PARAMETERS: &[NativeParameterSpec]
     NativeParameterSpec {
         name: "enabled",
         kind: "bool/i32",
-        description: "Nonzero precomposes backing/frame/text as an isolated group.",
+        description: "Nonzero masks window text under active selection items.",
     },
 ];
 const GRAPH90_SET_WINDOW_VALID_REGION_PARAMETERS: &[NativeParameterSpec] = &[
@@ -35095,7 +35095,7 @@ const DOCUMENTED_OPCODES: &[NativeOpcodeSpec] = &[
         parameters: GRAPH90_SET_WINDOW_ISOLATED_COMPOSITION_PARAMETERS,
         returns: "void",
         scheduling: NativeSchedulingEffect::Continue,
-        notes: "sub_47E950 -> sub_463070: isolated composition; unknown window fatal.",
+        notes: "sub_47E950 -> sub_463070: selection cutouts; unknown window fatal.",
     },
     NativeOpcodeSpec {
         opcode: opcodes::GRAPH90_SET_WINDOW_VALID_REGION,

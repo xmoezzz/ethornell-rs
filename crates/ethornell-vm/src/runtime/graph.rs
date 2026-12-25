@@ -365,9 +365,8 @@ pub(crate) struct RuntimeSurface {
     pub(crate) composition_order: [i32; 3],
     /// Native blend selector written by Graph90:85.
     pub(crate) blend_mode: i32,
-    /// CDspObjWindow+956. When set, the backing bitmap and child layers are
-    /// composed as one isolated group before the result reaches its parent.
-    pub(crate) isolated_group: bool,
+    /// Cut active selection items out of a temporary copy of the text layer.
+    pub(crate) punch_items: bool,
     /// CDspObjWindow+864. Native text layout adds this percentage of the font
     /// height to each line advance; accepted values are 0..=800.
     pub(crate) line_spacing_percent: i32,
@@ -402,7 +401,7 @@ impl RuntimeSurface {
             resource_id: None,
             composition_order: [0, 1, 2],
             blend_mode: 0,
-            isolated_group: false,
+            punch_items: false,
             line_spacing_percent: 0,
             message_variant: 0,
             enabled: true,
