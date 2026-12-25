@@ -464,89 +464,43 @@ impl<'a> CbgV2Decoder<'a> {
         if width == 0 || height == 0 {
             return;
         }
-        // First row: only left neighbor exists.
-        if pixel_size == 1 {
-            let mut left = output[0];
-            for px in &mut output[1..width] {
-                left = px.wrapping_add(left);
-                *px = left;
-            }
-        } else {
-            for x in 1..width {
-                let pixel = x * pixel_size;
-                for p in 0..pixel_size {
-                    output[pixel + p] =
-                        output[pixel + p].wrapping_add(output[pixel + p - pixel_size]);
+        // With a fixed number of channels, keep the left pixel in registers
+        // and walk the previous row alongside the one being restored
+        fn restore<const N: usize>(pixels: &mut [u8], width: usize) {
+            let mut rows = pixels.as_chunks_mut::<N>().0.chunks_exact_mut(width);
+            let Some(mut prev) = rows.next() else {
+                return;
+            };
+            let mut left = [0u8; N];
+            for pixel in prev.iter_mut() {
+                for c in 0..N {
+                    left[c] = pixel[c].wrapping_add(left[c]);
                 }
+                *pixel = left;
+            }
+            for row in rows {
+                // At x = 0 the sole predictor is the pixel above
+                let mut left = prev[0];
+                for (pixel, up) in row.iter_mut().zip(prev.iter()) {
+                    for c in 0..N {
+                        left[c] = pixel[c].wrapping_add(left[c].midpoint(up[c]));
+                    }
+                    *pixel = left;
+                }
+                prev = row;
             }
         }
-        // Remaining rows: x == 0 uses top neighbor, x > 0 uses average of left and top.
+
         match pixel_size {
-            1 => {
-                for y in 1..height {
-                    let (head, tail) = output.split_at_mut(y * stride);
-                    let prev = &head[(y - 1) * stride..(y - 1) * stride + width];
-                    let curr = &mut tail[..width];
-                    let mut left = curr[0].wrapping_add(prev[0]);
-                    curr[0] = left;
-                    for (c, &up) in curr[1..].iter_mut().zip(&prev[1..]) {
-                        left = c.wrapping_add(((u16::from(left) + u16::from(up)) >> 1) as u8);
-                        *c = left;
-                    }
-                }
-            }
-            4 => {
-                for y in 1..height {
-                    let line = y * stride;
-                    let prev = line - stride;
-                    for p in 0..4 {
-                        output[line + p] = output[line + p].wrapping_add(output[prev + p]);
-                    }
-                    let mut p = line + 4;
-                    let mut up = prev + 4;
-                    for _ in 1..width {
-                        output[p] = output[p].wrapping_add(
-                            ((u16::from(output[p - 4]) + u16::from(output[up])) >> 1) as u8,
-                        );
-                        output[p + 1] = output[p + 1].wrapping_add(
-                            ((u16::from(output[p - 3]) + u16::from(output[up + 1])) >> 1) as u8,
-                        );
-                        output[p + 2] = output[p + 2].wrapping_add(
-                            ((u16::from(output[p - 2]) + u16::from(output[up + 2])) >> 1) as u8,
-                        );
-                        output[p + 3] = output[p + 3].wrapping_add(
-                            ((u16::from(output[p - 1]) + u16::from(output[up + 3])) >> 1) as u8,
-                        );
-                        p += 4;
-                        up += 4;
-                    }
-                }
-            }
-            3 => {
-                for y in 1..height {
-                    let line = y * stride;
-                    let prev = line - stride;
-                    for p in 0..3 {
-                        output[line + p] = output[line + p].wrapping_add(output[prev + p]);
-                    }
-                    let mut p = line + 3;
-                    let mut up = prev + 3;
-                    for _ in 1..width {
-                        output[p] = output[p].wrapping_add(
-                            ((u16::from(output[p - 3]) + u16::from(output[up])) >> 1) as u8,
-                        );
-                        output[p + 1] = output[p + 1].wrapping_add(
-                            ((u16::from(output[p - 2]) + u16::from(output[up + 1])) >> 1) as u8,
-                        );
-                        output[p + 2] = output[p + 2].wrapping_add(
-                            ((u16::from(output[p - 1]) + u16::from(output[up + 2])) >> 1) as u8,
-                        );
-                        p += 3;
-                        up += 3;
-                    }
-                }
-            }
+            1 => restore::<1>(output, width),
+            2 => restore::<2>(output, width),
+            3 => restore::<3>(output, width),
+            4 => restore::<4>(output, width),
             _ => {
+                // Native buffers can use other pixel sizes
+                for p in pixel_size..stride {
+                    output[p] = output[p].wrapping_add(output[p - pixel_size]);
+                }
                 for y in 1..height {
                     let line = y * stride;
                     let prev = line - stride;
