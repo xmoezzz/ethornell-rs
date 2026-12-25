@@ -7,7 +7,7 @@ use winit::event::{
 };
 use winit::event_loop::DndAction;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::PhysicalKey;
+use winit::keyboard::{ModifiersState, PhysicalKey};
 use winit::monitor::Fullscreen;
 use winit::window::{
     ImeCapabilities, ImeEnableRequest, ImeRequest, ImeRequestData, ImeRequestError, Window,
@@ -27,6 +27,7 @@ struct Graphics {
     scheduled_redraw: bool,
     occluded: bool,
     ime: Option<EditIme>,
+    paste: EditPaste,
 }
 
 /// Tracks the control registered with the window, independently of whether
@@ -94,6 +95,48 @@ impl EditIme {
             _ => {}
         }
     }
+}
+
+#[derive(Default)]
+struct EditPaste {
+    modifiers: ModifiersState,
+    consumed_v: bool,
+}
+
+impl EditPaste {
+    fn press(
+        &mut self,
+        api: &mut RuntimeTraceApi,
+        code: KeyCode,
+        synthetic: bool,
+        read: impl FnOnce() -> Option<String>,
+    ) -> bool {
+        if code != KeyCode::KeyV {
+            return false;
+        }
+        let shortcut = self.modifiers.control_key()
+            || (cfg!(target_os = "macos") && self.modifiers.meta_key());
+        self.consumed_v = shortcut && !self.modifiers.alt_key() && api.native_edit_is_focused();
+        // Focus restoration can synthesize key presses. Only a real shortcut
+        // outside an active IME composition should access the clipboard.
+        if self.consumed_v && !synthetic && !api.handle_native_edit_key(code)
+            && let Some(text) = read()
+        {
+            api.append_native_edit_text(&text);
+        }
+        self.consumed_v
+    }
+
+    fn release(&mut self, code: KeyCode) -> bool {
+        // The modifier may have been released first.
+        code == KeyCode::KeyV && std::mem::take(&mut self.consumed_v)
+    }
+}
+
+fn clipboard_text() -> Option<String> {
+    arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.get_text())
+        .ok()
 }
 
 struct WindowApp {
@@ -255,6 +298,7 @@ impl ApplicationHandler for WindowApp {
             scheduled_redraw,
             occluded,
             ime,
+            paste,
         }) = graphics.as_mut()
         else {
             return;
@@ -305,10 +349,16 @@ impl ApplicationHandler for WindowApp {
                     }
                 }
             }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                paste.modifiers = modifiers.state();
+            }
             WindowEvent::Focused(focused) => {
                 // Alt+Tab away delivers the Alt release to the other window,
                 // so a stale flag would turn the next Enter into Alt+Enter.
                 *alt_held = false;
+                if !focused {
+                    *paste = EditPaste::default();
+                }
                 if let Some(runtime) = runtime.as_mut() {
                     runtime
                         .api
@@ -395,6 +445,7 @@ impl ApplicationHandler for WindowApp {
                         repeat,
                         ..
                     },
+                is_synthetic,
                 ..
             } => {
                 if matches!(code, KeyCode::AltLeft | KeyCode::AltRight) {
@@ -404,7 +455,8 @@ impl ApplicationHandler for WindowApp {
                     .as_ref()
                     .is_some_and(|runtime| runtime.api.has_visible_user_modeless_dialog());
                 let edit_consumed = runtime.as_mut().is_some_and(|runtime| {
-                    runtime.api.handle_native_edit_key(code)
+                    paste.press(&mut runtime.api, code, is_synthetic, clipboard_text)
+                        || runtime.api.handle_native_edit_key(code)
                         || text
                             .as_deref()
                             .is_some_and(|text| runtime.api.append_native_edit_text(text))
@@ -435,6 +487,9 @@ impl ApplicationHandler for WindowApp {
                     },
                 ..
             } => {
+                if paste.release(code) {
+                    return;
+                }
                 let system = *alt_held || code == KeyCode::F10;
                 if matches!(code, KeyCode::AltLeft | KeyCode::AltRight) {
                     *alt_held = false;
@@ -1030,6 +1085,7 @@ impl WindowApp {
             scheduled_redraw: false,
             occluded: false,
             ime: None,
+            paste: EditPaste::default(),
         })
     }
 }
@@ -1195,8 +1251,8 @@ mod tests {
 }
 
 #[cfg(test)]
-mod ime_tests {
-    use super::{EditIme, Ime, ImeRequest, KeyCode, RuntimeTraceApi};
+mod edit_tests {
+    use super::{EditIme, EditPaste, Ime, ImeRequest, KeyCode, ModifiersState, RuntimeTraceApi};
     use crate::{NativeCallFrame, NativeOpcode, SoundApi, Value, archive::ResourceManager};
 
     fn dispatch(api: &mut RuntimeTraceApi, id: u16, args: &[i32]) {
@@ -1217,6 +1273,77 @@ mod ime_tests {
         let mut api = RuntimeTraceApi::new(manager);
         let ime = create(&mut api, 18);
         (api, ime)
+    }
+
+    #[test]
+    fn paste_uses_the_platform_shortcut_and_consumes_the_matching_release() {
+        let (mut api, _) = editor();
+        let mut paste = EditPaste::default();
+        for (mods, expected) in [
+            (ModifiersState::empty(), false),
+            (ModifiersState::CONTROL, true),
+            (ModifiersState::META, cfg!(target_os = "macos")),
+            (ModifiersState::CONTROL | ModifiersState::ALT, false),
+            (ModifiersState::META | ModifiersState::ALT, false),
+        ] {
+            paste.modifiers = mods;
+            assert!(!paste.press(&mut api, KeyCode::KeyC, false, || panic!()));
+            let mut read = false;
+            let consumed = paste.press(&mut api, KeyCode::KeyV, false, || {
+                read = true;
+                Some("V".into())
+            });
+            assert_eq!((consumed, read), (expected, expected));
+            paste.modifiers = ModifiersState::empty();
+            assert!(!paste.release(KeyCode::ControlLeft));
+            assert_eq!(paste.release(KeyCode::KeyV), expected);
+            assert!(!paste.release(KeyCode::KeyV));
+        }
+    }
+
+    #[test]
+    fn paste_respects_focus_and_leaves_ime_composition_intact() {
+        let (mut api, ime) = editor();
+        let mut paste = EditPaste {
+            modifiers: ModifiersState::CONTROL,
+            ..Default::default()
+        };
+        let no_read = || panic!("unexpected clipboard access");
+        assert!(paste.press(&mut api, KeyCode::KeyV, true, no_read));
+        ime.handle(&mut api, Ime::Preedit("に".into(), None));
+        assert!(paste.press(&mut api, KeyCode::KeyV, false, no_read));
+        assert!(api.handle_native_edit_key(KeyCode::Enter));
+        ime.handle(&mut api, Ime::Commit("日".into()));
+        assert_eq!(api.current_user_text(), "日");
+        api.sync_host_window_state(false, false);
+        assert!(!paste.press(&mut api, KeyCode::KeyV, false, no_read));
+        api.sync_host_window_state(true, false);
+        dispatch(&mut api, 0x24, &[0]);
+        assert!(!paste.press(&mut api, KeyCode::KeyV, false, no_read));
+        dispatch(&mut api, 0x24, &[1]);
+        assert!(api.handle_native_edit_key(KeyCode::Enter));
+        assert!(!paste.press(&mut api, KeyCode::KeyV, false, no_read));
+    }
+
+    #[test]
+    fn paste_uses_the_same_filter_and_length_checks_as_typing() {
+        let (mut api, _) = editor();
+        let mut paste = EditPaste {
+            modifiers: ModifiersState::CONTROL,
+            ..Default::default()
+        };
+        assert!(paste.press(&mut api, KeyCode::KeyV, false, || None));
+        assert_eq!(api.current_user_text(), "");
+        dispatch(&mut api, 0x29, &[1]);
+        assert!(paste.press(&mut api, KeyCode::KeyV, false, || Some("Aあ\nB".into())));
+        assert_eq!(api.current_user_text(), "あ");
+        dispatch(&mut api, 0x29, &[0]);
+        assert!(paste.press(&mut api, KeyCode::KeyV, false, || Some("a\r\nb".repeat(12))));
+        assert_eq!(api.current_user_text(), format!("あ{}a", "ab".repeat(8)));
+        let (mut api, _) = editor();
+        create(&mut api, 256);
+        assert!(paste.press(&mut api, KeyCode::KeyV, false, || Some("あ".repeat(128))));
+        assert_eq!(api.current_user_text(), "あ".repeat(127));
     }
 
     #[test]

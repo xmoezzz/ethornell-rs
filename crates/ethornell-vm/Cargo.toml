@@ -19,7 +19,7 @@ runtime = [
     "dep:kira", "dep:symphonia", "dep:cpal", "dep:core-foundation",
     "dep:objc2-core-graphics", "dep:objc2-quartz-core", "dep:web-sys", "dep:vitasdk-sys",
 ]
-desktop = ["runtime", "dep:winit", "image/ico", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
+desktop = ["runtime", "dep:winit", "dep:arboard", "image/ico", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
 mobile = ["runtime", "dep:jni", "dep:ndk-context"]
 web = ["runtime", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys"]
 console = ["runtime"]
@@ -56,6 +56,7 @@ symphonia = { version = "0.5.5", default-features = false, features = ["mp2", "a
 
 [target.'cfg(not(any(target_os = "vita", target_os = "horizon")))'.dependencies]
 winit = { version = "0.31.0-beta.3", optional = true }
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"], optional = true }
 raw-window-handle = { version = "0.6", optional = true }
 kira = { version = "0.8", optional = true }
 getrandom = { version = "0.3", optional = true }

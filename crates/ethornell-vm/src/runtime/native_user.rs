@@ -833,15 +833,19 @@ impl RuntimeTraceApi {
         items
     }
 
-    pub(super) fn native_edit_ime_target(&self) -> Option<(u64, [i32; 4])> {
+    pub(super) fn native_edit_is_focused(&self) -> bool {
         let edit = &self.native_user.edit;
-        (edit.active
+        edit.active
             && edit.visible
             && edit.focused
             && self.window_focused
             && !self.window_iconic
-            && !self.native_user.inspectors.focused())
-        .then_some((
+            && !self.native_user.inspectors.focused()
+    }
+
+    pub(super) fn native_edit_ime_target(&self) -> Option<(u64, [i32; 4])> {
+        let edit = &self.native_user.edit;
+        self.native_edit_is_focused().then_some((
             edit.ime_generation,
             [edit.x, edit.y, edit.width, edit.height],
         ))
@@ -933,7 +937,7 @@ impl RuntimeTraceApi {
     }
 
     pub(super) fn tick_native_user_state(&mut self, elapsed_ms: u64) {
-        if !self.native_user.edit.preedit.is_empty() && self.native_edit_ime_target().is_none() {
+        if !self.native_user.edit.preedit.is_empty() && !self.native_edit_is_focused() {
             self.clear_native_edit_preedit();
         }
         self.refresh_native_edit_surface();
