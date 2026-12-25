@@ -325,8 +325,8 @@ impl NativeRuntimeProfile {
         }
         // BGI 1.494 starts in mode 2 (445C19 -> 43D4B0), even if the
         // bootstrap never calls Sys80:60. Keep later startup defaults intact.
-        use ethornell_vm::NativeAbiProfile::{Legacy163, Tayutama, WaveMaster};
-        if matches!(self.abi.bp, WaveMaster | Legacy163 | Tayutama) {
+        use ethornell_vm::NativeAbiProfile::{Legacy163, Tayutama, WaveMaster, WaveMaster2};
+        if matches!(self.abi.bp, WaveMaster | WaveMaster2 | Legacy163 | Tayutama) {
             api.apply_display_canvas();
             api.apply_windowed_client_size();
         }
@@ -6881,6 +6881,14 @@ impl RuntimeTraceApi {
             ));
         }
 
+        // Build 297.25: both 90:20 and 90:21 enter 40C460. Before the
+        // first tick, 40C4F8 calls the recursive draw setter with true.
+        if self.native_abi.graph90 == ethornell_vm::NativeAbiProfile::WaveMaster2 {
+            self.set_graph_object_draw_enabled(object, true);
+            if let Some(group) = self.graph_groups.get_mut(&object) {
+                group.draw_enabled = true;
+            }
+        }
         let (native_position, from_transparency) = self.graph_control_origin(object);
         let target_position = target_position.unwrap_or(native_position);
         // sub_41B740 calls selector -1 of sub_41B750, which reads the
@@ -8195,7 +8203,7 @@ impl RuntimeTraceApi {
     }
 
     fn retain_surface_backing(&mut self, surface_id: i32, bitmap_id: i32) -> bool {
-        let Some(source) = self.graph_bitmap_image(bitmap_id) else {
+        let Some(mut source) = self.graph_bitmap_image(bitmap_id) else {
             return false;
         };
         // sub_42B2A0 clears the window's back bitmap (window size) and copies
@@ -8208,6 +8216,15 @@ impl RuntimeTraceApi {
         }) else {
             return false;
         };
+        if self.native_abi.graph90 == ethornell_vm::NativeAbiProfile::WaveMaster2
+            && self.bitmap_formats.get(&bitmap_id) == Some(&1)
+        {
+            // XRGB has no coverage channel. Set it before the canvas blit
+            // so the RGB bytes survive and padding stays transparent.
+            for pixel in source.rgba.chunks_exact_mut(4) {
+                pixel[3] = 255;
+            }
+        }
         let image = fit_decoded_image_canvas(&source, width, height);
         let key = format!("runtime:surface:{surface_id}:backing");
         let dimensions = (image.width, image.height);
@@ -14107,6 +14124,19 @@ mod input_tests {
     }
 
     #[test]
+    fn wave_master_ii_background_uses_the_last_operand_as_transparency() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.native_abi = ethornell_vm::NativeAbiProfile::WaveMaster2.into();
+        activate_backgrounds(&mut api);
+        store_test_bitmap(&mut api, 128, "test:backf", [200, 100, 50, 255]);
+        let mut configure = [0, 0, 128, 0, 0, 32767, -1, 160].map(Value::Int).to_vec();
+        call_graph(&mut api, 0x90, 0x43, &mut configure).unwrap();
+        assert_eq!(api.graph_object_properties[&0].transparency_parameter(), 160);
+    }
+
+    #[test]
     fn graph90_43_backf_draws_its_secondary_beneath_the_primary() {
         let manager =
             ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
@@ -17188,6 +17218,30 @@ mod input_tests {
     }
 
     #[test]
+    fn wave_master_ii_fade_reenables_the_dialogue_group_and_its_window() {
+        use ethornell_vm::NativeAbiProfile::{Tayutama, WaveMaster2};
+        for (profile, visible) in [(WaveMaster2, true), (Tayutama, false)] {
+            let manager =
+                ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            let mut api = super::RuntimeTraceApi::new(manager);
+            api.native_abi = profile.into();
+            let window = api.alloc_window_surface(608, 128).unwrap();
+            let Value::Int(group) = call_graph(&mut api, 0x90, 0xe0, &mut vec![]).unwrap() else {
+                panic!("expected group handle");
+            };
+            let mut attach = vec![Value::Int(group), Value::Int(window), Value::Int(27), Value::Int(469)];
+            call_graph(&mut api, 0x90, 0xe8, &mut attach).unwrap();
+            let mut hide = vec![Value::Int(group), Value::Int(0)];
+            call_graph(&mut api, 0x90, 0xe4, &mut hide).unwrap();
+            assert!(!api.graph_object_draw_enabled[&window]);
+            let mut fade = [group, 0, 100, 120, 0, 0].map(Value::Int).to_vec();
+            call_graph(&mut api, 0x90, 0x20, &mut fade).unwrap();
+            assert_eq!(api.graph_object_draw_enabled[&window], visible);
+            assert_eq!(api.graph_groups[&group].draw_enabled, visible);
+        }
+    }
+
+    #[test]
     fn native_group_uses_tagged_handle_and_preserves_member_ownership() {
         let manager =
             ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
@@ -19007,6 +19061,30 @@ mod input_tests {
             .text_nodes
             .values()
             .all(|node| node.target_surface != Some(windows[0])));
+    }
+
+    #[test]
+    fn wave_master_ii_icon_batches_restore_the_bound_xrgb_background() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.native_abi = ethornell_vm::NativeAbiProfile::WaveMaster2.into();
+        let window = api.alloc_window_surface(8, 4).unwrap();
+        store_test_bitmap(&mut api, 101, "test:back", [10, 20, 30, 0]);
+        store_test_bitmap(&mut api, 102, "test:icon", [80, 90, 100, 255]);
+        let mut bind = [window, -1, -1, 101].map(Value::Int).to_vec();
+        call_graph(&mut api, 0x90, 0x86, &mut bind).unwrap();
+        let icon = |x| GraphIconRecord { x, y: 0, bitmap: 102, parameter: 0 };
+        assert!(api.draw_graph_icon_batch(window, &[icon(0)]));
+        assert!(api.draw_graph_icon_batch(window, &[icon(4)]));
+        let image = api.graph_bitmap_image(window).unwrap();
+        assert_eq!(&image.rgba[..4], &[10, 20, 30, 255]);
+        assert_eq!(&image.rgba[16..20], &[80, 90, 100, 255]);
+        assert_eq!(&image.rgba[96..100], &[0; 4]);
+        let mut clear = [window, -1, -1, -1].map(Value::Int).to_vec();
+        call_graph(&mut api, 0x90, 0x86, &mut clear).unwrap();
+        assert!(api.draw_graph_icon_batch(window, &[icon(4)]));
+        assert_eq!(&api.graph_bitmap_image(window).unwrap().rgba[..4], &[0; 4]);
     }
 
     #[test]
@@ -24345,7 +24423,7 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
             }
             HostRequest::Native { opcode, args } => {
                 let (g, id) = (opcode.group, opcode.id);
-                if g == 0x80 && self.native_abi.system == ethornell_vm::NativeAbiProfile::WaveMaster
+                if g == 0x80 && self.native_abi.system.uses_wave_master()
                     && id == 0xf7
                 {
                     // The early capability query has no filesystem or UI effects.
@@ -27843,14 +27921,19 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
         let height = surface.height.max(1.0) as u32;
         let composite_key = format!("runtime:bitmap:{window}");
         self.clear_bitmap_text(window);
-        self.store_graph_image(
-            composite_key.clone(),
-            DecodedImage {
-                width,
-                height,
-                rgba: vec![0; width as usize * height as usize * 4],
-            },
-        );
+        // 297.25 draws the icon plane over the window backing (422F50).
+        // Restart from the retained bitmap on every batch to erase old icons.
+        let backing = if self.native_abi.graph90 == ethornell_vm::NativeAbiProfile::WaveMaster2 {
+            self.graph_images.get(&format!("runtime:surface:{window}:backing")).cloned()
+        } else {
+            None
+        };
+        let image = backing.unwrap_or_else(|| DecodedImage {
+            width,
+            height,
+            rgba: vec![0; width as usize * height as usize * 4],
+        });
+        self.store_graph_image(composite_key.clone(), image);
         self.graph_resources
             .insert(window, RuntimeGraphResource::whole(composite_key.clone()));
         if let Some(surface) = self.graph_surfaces.get_mut(&window) {
@@ -28393,6 +28476,9 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                     )));
                 }
                 let retained = if source_bitmap == -1 {
+                    let key = format!("runtime:surface:{window}:backing");
+                    self.graph_images.remove(&key);
+                    self.graph_image_revisions.remove(&key);
                     self.graph_resources.remove(&window);
                     self.graph_surfaces.get_mut(&window).is_some_and(|surface| {
                         surface.resource_id = None;

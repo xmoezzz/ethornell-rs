@@ -76,6 +76,23 @@ impl Vm {
                 (0x91, 0x8f) => Some((0x91, 0x8d)),
                 _ => None,
             }
+        } else if profile == NativeAbiProfile::WaveMaster2 {
+            match (code, id) {
+                (0x90, 0x1a) => Some((0x92, 0x1c)),
+                (0x90, 0x1b) => Some((0x92, 0x1d)),
+                // 41CCA0 -> 4057E0 inverts each byte in a type-3 bitmap.
+                (0x90, 0x1d) => Some((0x92, 0x19)),
+                (0x90, 0x1f) => Some((0x90, 0x0f)),
+                (0x90, 0x44) => Some((0x90, 0x4c)),
+                (0x90, 0x55) => Some((0x90, 0x56)),
+                (0x90, 0x56) => Some((0x90, 0x58)),
+                // 41E070 -> 408ED0 controls composition of the window background.
+                (0x90, 0x8f) => Some((0x92, 0x88)),
+                (0x90, 0x87) => Some((0x91, 0x88)),
+                (0x90, 0x8a) => Some((0x91, 0x89)),
+                (0x90, 0x8c) => Some((0x92, 0x8e)),
+                _ => None,
+            }
         } else if profile == NativeAbiProfile::WaveMaster {
             // 4192F0 -> 411080 reads a 16-byte tile header. Only the
             // trailing u16 tile grid is passed to the display backend.
@@ -112,7 +129,7 @@ impl Vm {
         if let Some((group, target)) = equivalent {
             let mut args = self.take_dispatch_call_frame(code, id)?;
             match (code, id) {
-                (0x90, 0x19) => {
+                (0x90, 0x19 | 0x1a | 0x1b) => {
                     // 418640 resolves the string before drawing into the bitmap.
                     args[3] = Value::Str(self.value_as_string_lossy(args[3].clone())?);
                 }

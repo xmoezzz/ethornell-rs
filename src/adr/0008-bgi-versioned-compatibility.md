@@ -148,6 +148,22 @@ entire module body and string pool. Keep `80:4C` and `80:4D` distinct in
 this build. Its `90:9A` consumes one operand and returns nothing. The later
 three-operand forms follow the return conventions described above.
 
+WaveMaster II 1.08 build 297.25 (Lamb) already uses the later BP grammar.
+Confirm the runtime banner, sparse BP table and BP04 frame tag together.
+The 297.22 launcher is a separate executable. Without the runtime, match
+the decoded bootstrap and title scripts together. The optional game name
+for this profile is `lamb`.
+
+Keep the 297.25 contracts separate from 265.5. The runtime loads 32 SE
+channels and accepts BW files carrying Ogg audio. The system call `80:80`
+returns only the load status. The bitmap query `90:17` writes a six-DWORD
+record. Both `90:20` and `90:21` call the recursive draw setter before the
+first animation tick (40C4F8). This makes a previously hidden dialogue
+group visible when it fades in, including its window and background.
+On this build, the eighth argument to `90:43` sets transparency. When
+`90:B4` replaces an icon batch, redraw it over the retained `90:86`
+background so the configuration screen keeps its labels and sliders.
+
 Build 396.2 declares version 1.63 in its ASCII banner. Confirm the sparse
 x86 BP table and BP04 frame tag together with this banner. The build uses
 the legacy BP grammar. Its window operations still use Graph90 for font

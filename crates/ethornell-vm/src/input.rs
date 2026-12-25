@@ -15,6 +15,11 @@ impl Vm {
         api: &mut A,
         opcode: NativeOpcode,
     ) -> VmResult<Option<Value>> {
+        if self.native_abi.system == NativeAbiProfile::WaveMaster2
+            && opcode == (NativeOpcode { group: 0x80, id: 0x1b })
+        {
+            return Ok(Some(Value::Int(api.query_input_event_bits(self.pop_int()?))));
+        }
         if self.native_abi.system == NativeAbiProfile::WaveMaster && opcode.group == 0x80 {
             // Build 265.5 at 41B1D0, 41B230 and 41B260 respectively.
             let result = match opcode.id {

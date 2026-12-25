@@ -2987,12 +2987,14 @@ impl RuntimeTraceApi {
                 ethornell_vm::Value::None
             }
             (0x90, 0x43) => {
-                let count = if self.native_abi.graph90 == ethornell_vm::NativeAbiProfile::WaveMaster {
-                    8
-                } else {
-                    9
-                };
-                let args = Self::graph90_source_args(stack, count);
+                let profile = self.native_abi.graph90;
+                let count = if profile.uses_wave_master() { 8 } else { 9 };
+                let mut args = Self::graph90_source_args(stack, count);
+                if profile == ethornell_vm::NativeAbiProfile::WaveMaster2 && args.len() == 8 {
+                    // 41092E binds the mask alone, then 410965 sets alpha
+                    // from argument eight. There is no separate mask shift.
+                    args.insert(7, 0);
+                }
                 // sub_47B7C0 checks the alpha (sub_497DB0) before anything else.
                 if let Some(&alpha) = args.get(8)
                     && alpha as u32 > 0x100
@@ -3013,7 +3015,6 @@ impl RuntimeTraceApi {
                     mask_parameter,
                     alpha_parameter @ ..,
                 ] = args.as_slice()
-                    && args.len() == count
                 {
                     if let Err(reason) = self.graph90_sync_backf_layers(
                         object,

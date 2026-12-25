@@ -61,15 +61,15 @@ impl DispatchEvidence {
         // A confirmed extended legacy dispatch excludes both the early
         // sparse WaveMaster table and the later fused decoder.
         matches!(self, Self::Unknown)
-            || !matches!(abi, NativeAbiProfile::ModernFused | NativeAbiProfile::WaveMaster | NativeAbiProfile::Legacy163)
+            || !matches!(abi, NativeAbiProfile::ModernFused | NativeAbiProfile::WaveMaster | NativeAbiProfile::WaveMaster2 | NativeAbiProfile::Legacy163)
     }
 }
 
 pub(super) fn runtime_profile(abi: NativeAbiProfile) -> NativeRuntimeProfile {
-    if abi == NativeAbiProfile::WaveMaster {
+    if abi.uses_wave_master() {
         return NativeRuntimeProfile {
             abi: abi.into(),
-            se_channels: 16,
+            se_channels: if abi == NativeAbiProfile::WaveMaster2 { 32 } else { 16 },
             ..NativeRuntimeProfile::default()
         };
     }

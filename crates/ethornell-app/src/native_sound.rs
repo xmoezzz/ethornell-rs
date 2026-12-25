@@ -32,10 +32,17 @@ impl RuntimeTraceApi {
         }
         // 41AC70 -> 420930 controls the already loaded WaveMaster BGM.
         let wave_master_bgm_control =
-            self.native_abi.sound == ethornell_vm::NativeAbiProfile::WaveMaster && id == 0x11;
+            self.native_abi.sound.uses_wave_master() && id == 0x11;
         let wave_master_ramp =
-            self.native_abi.sound == ethornell_vm::NativeAbiProfile::WaveMaster && id == 0x14;
-        let id = if wave_master_bgm_control { 0x14 } else { id };
+            self.native_abi.sound.uses_wave_master() && id == 0x14;
+        let id = if wave_master_bgm_control {
+            0x14
+        } else if id == 0x21 && self.native_abi.sound == ethornell_vm::NativeAbiProfile::WaveMaster2 {
+            // 41F6E0 -> 4259F0 releases the resident SE buffer.
+            0x22
+        } else {
+            id
+        };
 
         // BGI 1.622 sub_4984C0/498510/498560/4985B0 validate as
         // unsigned, even when no buffer is loaded. Parameter checks precede
@@ -106,7 +113,7 @@ impl RuntimeTraceApi {
                 let volume = pop_int_value(stack).unwrap_or(128);
                 let file = pop_string_value(stack).unwrap_or_default();
                 let channel = pop_int_value(stack).unwrap_or_default();
-                if self.native_abi.sound == ethornell_vm::NativeAbiProfile::WaveMaster {
+                if self.native_abi.sound.uses_wave_master() {
                     if let Err(error) = target_checks::volume(volume) {
                         return Some(Err(error));
                     }
@@ -122,7 +129,10 @@ impl RuntimeTraceApi {
                         ))));
                     };
                     let info = ethornell_audio::probe_audio(&bytes);
-                    if info.kind != ethornell_audio::AudioKind::BurikoWaveBoxWaveMaster {
+                    // WaveMaster II also ships BW containers with an Ogg payload.
+                    let ogg = self.native_abi.sound == ethornell_vm::NativeAbiProfile::WaveMaster2
+                        && info.kind == ethornell_audio::AudioKind::BurikoWaveBoxOgg;
+                    if !ogg && info.kind != ethornell_audio::AudioKind::BurikoWaveBoxWaveMaster {
                         return Some(Err(ethornell_vm::VmError::Runtime(format!(
                             "Unsupported WaveMaster BGM format in {file}"
                         ))));

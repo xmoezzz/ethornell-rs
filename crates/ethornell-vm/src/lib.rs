@@ -4313,7 +4313,7 @@ impl Vm {
                 if (code, id) == (0x80, 0x3c) {
                     self.resolve_sys80_3c_file(api)?;
                 }
-                let early_message = self.native_abi.system == NativeAbiProfile::WaveMaster
+                let early_message = self.native_abi.system.uses_wave_master()
                     && (code, id) == (0x80, 0xff);
                 if !early_message && api.host_requests_enabled() {
                     if self.intercept_native_host_request(api, opcode)? {
@@ -4331,6 +4331,10 @@ impl Vm {
                     }
                     api.message_box("", &text);
                     Value::None
+                } else if self.native_abi.system == NativeAbiProfile::WaveMaster2
+                    && code == 0x80 && matches!(id, 0x7c..=0x7f)
+                {
+                    self.wave_master_edit(api, id)?
                 } else if let Some(result) = self.dispatch_scheduler_opcode(
                     api,
                     opcode,
@@ -4872,7 +4876,11 @@ impl Vm {
                     self.clear_shadow_values(destination, bytes.len());
                     self.write_int(written, 2, bytes.len() as u32)?;
                     Value::None
-                } else if (code, id) == (0x90, 0x16) {
+                } else if (code, id) == (0x90, 0x16)
+                    || ((code, id) == (0x90, 0x17)
+                        && self.native_abi.graph90 == NativeAbiProfile::WaveMaster2)
+                {
+                    // Build 297.25: 41C5E0 -> 402310 copies the same six DWORDs.
                     let bitmap = self.pop_value()?.as_i32();
                     let destination = self.pop_ptr()?;
                     let info = api.query_bitmap_info(bitmap);
@@ -5468,7 +5476,11 @@ impl Vm {
                         tracing::debug!(source, count, "GraphCountTextSubstitutionMatches");
                     }
                     Value::Int(count)
-                } else if (code, id) == (0x90, 0xa7) {
+                } else if (code, id) == (0x90, 0xa7)
+                    || ((code, id) == (0x90, 0xa6)
+                        && self.native_abi.graph90 == NativeAbiProfile::WaveMaster2)
+                {
+                    // Build 297.25: 41E850 -> 409760 copies the same 16 anchors.
                     // sub_47E9E0 converts the second BP argument and
                     // sub_42C7A0 copies exactly sixteen DWORD column anchors.
                     let layout_ptr = self.pop_ptr()?;
@@ -6285,7 +6297,21 @@ impl Vm {
                 } else {
                     self.take_dispatch_call_frame(code, id)?
                 };
-                let mut call = NativeCallFrame::new(NativeOpcode { group: code, id }, call_stack);
+                // Build 297.25 places the child-window handlers at the start
+                // of B0. Keep the original opcode for accounting and returns.
+                let host_id = if code == 0xb0 && self.native_abi.user == NativeAbiProfile::WaveMaster2 {
+                    match id {
+                        0x00 => 0x10,
+                        0x01 => 0x11,
+                        0x04 => 0x14,
+                        0x08 => 0x17,
+                        0x11 => 0x19,
+                        _ => id,
+                    }
+                } else {
+                    id
+                };
+                let mut call = NativeCallFrame::new(NativeOpcode { group: code, id: host_id }, call_stack);
                 api.observe_user(&call);
                 let host_result = if let Some(result) = direct_result {
                     Some(result)
@@ -7099,7 +7125,7 @@ impl Vm {
             args.push(self.pop_value()?);
         }
         args.reverse();
-        if self.native_abi.sound == NativeAbiProfile::WaveMaster && (group, id) == (0xa0, 0x11) {
+        if self.native_abi.sound.uses_wave_master() && (group, id) == (0xa0, 0x11) {
             // WaveMaster takes a channel and an integer playback flag here.
             return Ok(args);
         }
@@ -11433,8 +11459,11 @@ impl Vm {
             (0x80, 0x45) => Value::None,
             (0x80, 0x80) => {
                 let result = self.load_global_user_data(api)?;
-                self.push_value(Value::Int(result.window_x));
-                self.push_value(Value::Int(result.window_y));
+                // 4209E0 returns only the load status, without window coordinates.
+                if self.native_abi.system != NativeAbiProfile::WaveMaster2 {
+                    self.push_value(Value::Int(result.window_x));
+                    self.push_value(Value::Int(result.window_y));
+                }
                 Value::Int(result.status)
             }
             (0x80, 0x81) => Value::Int(i32::from(self.save_global_user_data(api))),
@@ -12151,7 +12180,8 @@ impl Vm {
 
     fn normalize_sound_string_args(&mut self, group: u8, id: u16) -> VmResult<()> {
         let positions_from_top: &[usize] = match (group, id) {
-            (0xa0, 0x11) if self.native_abi.sound == NativeAbiProfile::WaveMaster => &[],
+            (0xa0, 0x11) if self.native_abi.sound.uses_wave_master() => &[],
+            (0xa0, 0x21) if self.native_abi.sound == NativeAbiProfile::WaveMaster2 => &[],
             (0xa0, 0x11) => &[2, 3],
             // funcs_487CFE[0x12] -> sub_487280 converts source arguments
             // 2/3/4 through sub_48DF50. They are archive, diagnostic name,
@@ -12210,6 +12240,7 @@ impl Vm {
         }
         let positions_from_top: &[usize] = match (group, id) {
             // sub_4783D0 pops height/width/y/x before resolving the title.
+            (0xb0, 0x00) if self.native_abi.user == NativeAbiProfile::WaveMaster2 => &[4],
             (0xb0, 0x10) => &[4],
             (0xb0, 0x15) | (0xb0, 0x1C) | (0xb0, 0x26) => &[0],
             (0xb0, 0x1A) => &[6],
@@ -16746,6 +16777,11 @@ mod tests {
 
     #[test]
     fn bitmap_query_writes_the_native_six_dword_record() {
+        check_bitmap_query(0x16, NativeAbiProfile::Tayutama);
+        check_bitmap_query(0x17, NativeAbiProfile::WaveMaster2);
+    }
+
+    fn check_bitmap_query(selector: u8, profile: NativeAbiProfile) {
         let destination = 0x2600u32;
         let program = BpProgram {
             script_name: Some("bitmap-info-record".into()),
@@ -16766,7 +16802,7 @@ mod tests {
                     vec![0x01],
                     vec![BpOperand::U16(3792)],
                 ),
-                test_instruction(0x18, 0x90, "grp1", vec![0x90, 0x16], Vec::new()),
+                test_instruction(0x18, 0x90, "grp1", vec![0x90, selector], Vec::new()),
                 test_instruction(0x1a, 0x17, "ret", vec![0x17], Vec::new()),
             ]),
             labels: Default::default(),
@@ -16777,6 +16813,7 @@ mod tests {
         let mut api = SchedulingApi::default();
         let mut vm = Vm::new();
 
+        vm.set_native_abi_profile(profile);
         let report = vm.run(&program, &mut api, &VmRunOptions::default());
 
         assert_eq!(report.stop_reason, VmStopReason::Completed);

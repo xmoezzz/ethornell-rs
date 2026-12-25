@@ -267,11 +267,40 @@ pub(super) fn replace_native_string(
 }
 
 impl Vm {
+    // 420850..4209C0 use the system table for the later B0 edit operations.
+    pub(super) fn wave_master_edit<A: SoundApi>(&mut self, api: &mut A, id: u16) -> VmResult<Value> {
+        let target = match id {
+            0x7c => 0x20,
+            0x7d => 0x24,
+            0x7e => 0x26,
+            0x7f => {
+                let destination = self.pop_ptr()?;
+                let written = self.write_c_string_bounded(destination, &api.current_user_text(), 255)?;
+                return Ok(Value::Int(written as i32));
+            }
+            _ => return Err(VmError::UnknownDispatch { group: 0x80, id }),
+        };
+        let args = if id == 0x7e {
+            vec![Value::Str(self.pop_string_lossy()?)]
+        } else {
+            self.take_dispatch_call_frame(0x80, id)?
+        };
+        let mut call = NativeCallFrame::new(NativeOpcode { group: 0xb0, id: target }, args);
+        api.call_user(&mut call)?.ok_or(VmError::UnknownDispatch { group: 0x80, id })
+    }
+
     fn wave_master_install<A: SysApi>(&mut self, api: &mut A) -> VmResult<Value> {
+        // 4216A0 adds a mode and a per-disc data filename to 41C8C0.
+        let second = self.native_abi.system == NativeAbiProfile::WaveMaster2;
+        let mode = if second { self.pop_int()? } else { 0 };
         let prompt = self.pop_string_lossy()?;
         let info_file = self.pop_string_lossy()?;
         let uninstall_source = self.pop_string_lossy()?;
         let product = self.pop_string_lossy()?;
+        let mut metadata = vec![info_file];
+        if second {
+            metadata.push(self.pop_string_lossy()?);
+        }
         let flags = self.pop_int()?;
         let messages = self.pop_ptr()?;
         let markers = self.pop_ptr()?;
@@ -307,9 +336,9 @@ impl Vm {
             product,
             uninstall_source,
             prompt,
-            mode: 0,
+            mode,
             flags,
-            metadata: vec![info_file],
+            metadata,
         });
         Ok(Value::Int(i32::from(installed)))
     }
@@ -320,7 +349,10 @@ impl Vm {
         group: u8,
         id: u16,
     ) -> VmResult<Option<Value>> {
-        if self.native_abi.system == NativeAbiProfile::WaveMaster && group == 0x80 {
+        if group == 0x80 && (self.native_abi.system == NativeAbiProfile::WaveMaster
+            || (self.native_abi.system == NativeAbiProfile::WaveMaster2
+                && matches!(id, 0x62 | 0x64 | 0xf2 | 0xf7..=0xf9 | 0xfc)))
+        {
             let result = match id {
                 // 41B480/41B4D0 transfer the first 256 bytes of global data.
                 0x38 | 0x39 => {

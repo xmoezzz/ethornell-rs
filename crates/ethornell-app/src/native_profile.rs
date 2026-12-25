@@ -564,32 +564,51 @@ fn inspect_wave_master(exe: &Executable<'_>) -> Option<Capabilities> {
     // banner and sparse x86 dispatch table identify the runtime together.
     const BANNER: &[u8] =
         b"Ethornell with WaveMaster - Buriko General Interpreter ver 1.00 ( build : 265.5 )\0";
-    if exe.width != 4
-        || !exe.pe.section_headers().iter().any(|section| {
-            section.Characteristics & 0x20000000 == 0
-                && exe.pe.get_section_bytes(section).is_ok_and(|data| {
-                    data.windows(BANNER.len()).any(|window| window == BANNER)
-                })
-        })
-    {
+    const SECOND: &[u8] =
+        b"Ethornell with WaveMaster II - Buriko General Interpreter ver 1.08 ( build : 297.25 )\0";
+    if exe.width != 4 {
         return None;
     }
-    let tables = exe.tables(
-        &[0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 12, 0x40, 0x41, 0x70, 0x71, 0x80, 0x90, 0xa0],
-        &[7, 0x3d, 0x76, 0x81, 0x91, 0x92, 0xb0, 0xc0, 0xff],
-    );
+    let has_banner = |banner: &[u8]| {
+        exe.pe.section_headers().iter().any(|section| {
+            section.Characteristics & 0x20000000 == 0
+                && exe.pe.get_section_bytes(section).is_ok_and(|data| {
+                    data.windows(banner.len()).any(|window| window == banner)
+                })
+        })
+    };
+    // The installer has a different banner (297.22). Never use its version
+    // to select the game runtime. BP table 44BCE4 moved sine/cosine to 48/49.
+    let second = has_banner(SECOND);
+    if !second && !has_banner(BANNER) {
+        return None;
+    }
+    let tables = if second {
+        exe.tables(
+            &[0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 12, 0x40, 0x48, 0x49, 0x70, 0x71, 0x80, 0x90, 0xa0, 0xb0],
+            &[7, 0x3d, 0x41, 0x76, 0x81, 0x91, 0x92, 0xc0, 0xff],
+        )
+    } else {
+        exe.tables(
+            &[0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 12, 0x40, 0x41, 0x70, 0x71, 0x80, 0x90, 0xa0],
+            &[7, 0x3d, 0x76, 0x81, 0x91, 0x92, 0xb0, 0xc0, 0xff],
+        )
+    };
     let [table] = tables.as_slice() else { return None };
-    // BP04 at 416FA0 tags frame-relative addresses with 0x10000000.
+    // BP04 at 416FA0 / 41A800 tags frame-relative addresses with 0x10000000.
     let push_frame = exe.code(table[4])?.get(..40)?;
     if !push_frame.windows(5).any(|bytes| bytes == [0x0d, 0, 0, 0, 0x10]) {
         return None;
     }
     Some(Capabilities {
         variants: InstructionVariants::default(),
-        version: NativeVersion { engine: Some([1, 0, 265, 5]), compatibility: None },
+        version: NativeVersion {
+            engine: Some(if second { [1, 8, 297, 25] } else { [1, 0, 265, 5] }),
+            compatibility: None,
+        },
         regions: None,
-        // A0:20 calls the SE channel validator at 41EE10, which accepts 0..15.
-        sound: Some(16),
+        // The SE validators at 41EE10 and 423F30 accept 16 and 32 channels.
+        sound: Some(if second { 32 } else { 16 }),
         display_modes: None,
         modern_tags: false,
         wave_master: true,
@@ -1097,7 +1116,11 @@ impl Capabilities {
             return Legacy163.into();
         }
         if self.wave_master {
-            return WaveMaster.into();
+            return if self.version.engine == Some([1, 8, 297, 25]) {
+                WaveMaster2.into()
+            } else {
+                WaveMaster.into()
+            };
         }
         if self.modern_tags {
             return if self.fused_bp { ModernFused } else { Modern }.into();

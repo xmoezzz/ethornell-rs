@@ -75,6 +75,11 @@ struct Game {
 // Multiple releases can share a profile without adding detection candidates.
 const GAMES: &[Game] = &[
     Game {
+        names: &["lamb", "ラム", "Lamb -ラム-"],
+        profile: Profile::Base(WaveMaster2),
+        scripts: Some(((1392, 0x7f0971f454a5ccf1), (2512, 0x57e60b996906285b))),
+    },
+    Game {
         names: &["magical-charming", "magicha"],
         profile: Profile::LegacyStatus,
         scripts: Some(((4272, 0x5a5fd498a1348cbb), (10688, 0xd3d83a23d18e8aca))),
@@ -203,6 +208,10 @@ mod tests {
                 assert_eq!(by_name(name).unwrap().abi, game.profile.runtime().abi);
             }
         }
+        let lamb = by_name("Lamb -ラム-").unwrap();
+        assert_eq!(lamb.abi.bp, WaveMaster2);
+        assert_eq!(lamb.se_channels, 32);
+        assert_eq!(by_name("platinum-wind").unwrap().abi.bp, WaveMaster);
         let prism = by_name("PrismRhythm").unwrap();
         assert_eq!(by_name("MAGICAL_charming！").unwrap().abi, prism.abi);
         assert_eq!(by_name("magicha").unwrap().abi, prism.abi);

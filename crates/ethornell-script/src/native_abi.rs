@@ -25,6 +25,8 @@ pub enum NativeAbiProfile {
     Tayutama,
     /// Early BGI 1.00 runtime with the WaveMaster sound engine.
     WaveMaster,
+    /// BGI 1.08 build 297.25, with WaveMaster II and the later BP math opcodes.
+    WaveMaster2,
     /// Version 1.63, build 396.2, before window operations moved to Graph91/92.
     Legacy163,
     Amachoco,
@@ -147,8 +149,53 @@ impl GetcharLayout {
 }
 
 impl NativeAbiProfile {
+    pub fn uses_wave_master(self) -> bool {
+        matches!(self, Self::WaveMaster | Self::WaveMaster2)
+    }
+
     /// Names for selectors whose reference-table labels would be misleading.
     pub fn call_name_override(self, group: u8, id: u16) -> Option<&'static str> {
+        if self == Self::WaveMaster2 {
+            return Some(match (group, id) {
+                (0x80, 0x1b) => "QueryInputScopeEvents",
+                (0x80, 0x62) => "SetCursorIndex",
+                (0x80, 0x64) => "SetWindowTitle",
+                (0x80, 0x7c) => "ConfigureEditControl",
+                (0x80, 0x7d) => "SetEditControlVisible",
+                (0x80, 0x7e) => "SetEditText",
+                (0x80, 0x7f) => "GetEditText",
+                (0x80, 0x80) => "LoadGlobalUserData",
+                (0x80, 0xf2) => "ShowInstallerDialog",
+                (0x80, 0xf7) => "CheckDirectX",
+                (0x80, 0xf8) => "CheckFolderFile",
+                (0x80, 0xf9) => "GetSpecialFolder",
+                (0x80, 0xfc) => "QueryLauncherMode",
+                (0x80, 0xff) => "ShowMessage",
+                (0x90, 0x17) => "GraphGetBitmapInfo",
+                (0x90, 0x1a) => "GraphDrawBitmapText",
+                (0x90, 0x1b) => "GraphDrawBitmapTextEx",
+                (0x90, 0x1d) => "GraphInvertBitmapAlpha",
+                (0x90, 0x1f) => "GraphSetUnblendColor",
+                (0x90, 0x43) => "GraphConfigureCurrentObjectSpriteMask",
+                (0x90, 0x44) => "GraphSetRendererOptions",
+                (0x90, 0x55) => "GraphConfigureSpriteSingleBitmap",
+                (0x90, 0x56) => "GraphConfigureSpriteDualBitmap",
+                (0x90, 0x87) => "GraphSetWindowFont",
+                (0x90, 0x8a) => "GraphSetWindowLineSpacing",
+                (0x90, 0x8c) => "GraphClearWindowText",
+                (0x90, 0x8f) => "GraphSetWindowBackgroundEnabled",
+                (0x90, 0xa6) => "GraphSetColumnAnchors",
+                (0xa0, 0x11) => "SoundControlLoadedBgm",
+                (0xa0, 0x14) => "SoundRampBgmVolume",
+                (0xa0, 0x21) => "SoundReleaseSe",
+                (0xb0, 0x00) => "CreateChildWindow",
+                (0xb0, 0x01) => "CloseChildWindow",
+                (0xb0, 0x04) => "SetChildWindowVisible",
+                (0xb0, 0x08) => "GetChildWindowPosition",
+                (0xb0, 0x11) => "DrawChildWindowBitmap",
+                _ => return None,
+            });
+        }
         if self != Self::Legacy163 {
             return None;
         }
@@ -184,7 +231,7 @@ impl NativeAbiProfile {
     }
 
     pub fn supports_graph91_resource_mode(self) -> bool {
-        !matches!(self, Self::Tayutama | Self::WaveMaster | Self::Legacy163)
+        !matches!(self, Self::Tayutama | Self::WaveMaster | Self::WaveMaster2 | Self::Legacy163)
     }
 
     pub fn supports_charset_font_enumeration(self) -> bool {
@@ -239,6 +286,37 @@ pub fn extension_contract(profile: NativeAbiProfile, group: u8, id: u16) -> Opti
         if let Some((args, results)) = early {
             return Some(NativeCallAbi::direct(args, results));
         }
+    }
+    if profile == NativeAbiProfile::WaveMaster2 {
+        // Build 297.25 uses the later file and thread APIs, while several
+        // display, input and sound selectors retain their early meanings.
+        let contract = match (group, id) {
+            (0x80, 0x1b | 0x7f) => (1, 1),
+            (0x80, 0x62 | 0x64 | 0x7d | 0x7e | 0xf9 | 0xff) => (1, 0),
+            (0x80, 0x7c) => (8, 0),
+            (0x80, 0x80) => (0, 1),
+            (0x80, 0xf7 | 0xfc) => (0, 1),
+            (0x80, 0xf8) => (2, 1),
+            (0x80, 0xf2) => (13, 1),
+            (0x90, 0x1a) => (10, 1),
+            (0x90, 0x1b) => (11, 1),
+            (0x90, 0x1d) => (1, 1),
+            (0x90, 0x1f | 0x8c) => (1, 0),
+            (0x90, 0x43) => (8, 0),
+            (0x90, 0x44 | 0x8a | 0x8f | 0xa6) => (2, 0),
+            (0x90, 0x55 | 0x87) => (7, 0),
+            (0x90, 0x56) => (9, 0),
+            (0xa0, 0x11) => (2, 0),
+            (0xa0, 0x14) => (3, 0),
+            (0xa0, 0x21) => (1, 0),
+            (0xb0, 0x00) => (5, 1),
+            (0xb0, 0x01) => (1, 0),
+            (0xb0, 0x04) => (2, 0),
+            (0xb0, 0x08) => (1, 2),
+            (0xb0, 0x11) => (6, 0),
+            _ => return extension_contract(NativeAbiProfile::Tayutama, group, id),
+        };
+        return Some(NativeCallAbi::direct(contract.0, contract.1));
     }
     if profile == WaveMaster {
         let early = match (group, id) {
@@ -697,6 +775,22 @@ pub fn installs_procedure(group: u8, id: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave_master_ii_preserves_the_297_25_operand_stack() {
+        use NativeAbiProfile::*;
+        for (group, id, args, outputs) in [
+            (0x80, 0x80, 0, 1), (0x80, 0xfc, 0, 1), (0x80, 0x7c, 8, 0),
+            (0x90, 0x17, 2, 1), (0x90, 0x44, 2, 0), (0x90, 0xa6, 2, 0),
+            (0xa0, 0x11, 2, 0), (0xa0, 0x21, 1, 0), (0xb0, 0x08, 1, 2),
+        ] {
+            let call = lookup_profile(WaveMaster2, group, id).unwrap();
+            assert_eq!((call.argc, call.stack_outputs), (args, outputs), "{group:X}:{id:X}");
+            assert!(WaveMaster2.call_name_override(group, id).is_some());
+        }
+        assert_eq!(lookup_profile(Tayutama, 0x80, 0x80).unwrap().stack_outputs, 3);
+        assert_eq!(lookup_profile(Tayutama, 0x90, 0x44).unwrap().argc, 3);
+    }
 
     #[test]
     fn shared_extensions_preserve_stack_and_procedure_contracts() {
