@@ -22,9 +22,10 @@ wiped; one interrupted session lost a day of 0xD0 reading that way.
 1. Every subsystem goes **raw export → cleaned C → Rust** (`src/README.md`).
 2. Raw exports from the senmomo binary live in `src/raw/bgi1622/`, produced by
    `src/tools/ida_export_closure.py` (closure of one dispatch table: direct
-   calls, functions taken by address, vtables). Both pseudocode (`.c`) and
-   disassembly (`.asm`) are checked in, because Hex-Rays loses `__usercall`
-   register arguments and x87 operand order; the asm settles those.
+   calls, functions taken by address, vtables). Keep both pseudocode (`.c`) and
+   disassembly (`.asm`) in the local, Git-ignored export directory. The
+   disassembly preserves the register arguments and x87 operand order that
+   Hex-Rays may omit.
 3. Cleaned C goes to `src/engine/<subsystem>.c` with a header comment naming
    the raw addresses it covers. The Rust port cites the same addresses.
 4. Every multi-session effort gets an ADR with a **Progress / next step**

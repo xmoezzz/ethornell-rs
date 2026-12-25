@@ -25,6 +25,7 @@ rustc-ice-*.txt
 
 out/
 reverse/
+/src/raw/
 testcase/
 pack_source.sh
 docs/

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Print functions from the checked-in BGI 1.622 export (src/raw/bgi1622).
+"""Print functions from a local BGI 1.622 export (src/raw/bgi1622).
 
 Usage:
     python3 src/tools/raw_fn.py 46DF00 [--depth N] [--asm]
@@ -17,7 +17,16 @@ depth = int(args[args.index("--depth") + 1]) if "--depth" in args else 0
 asm = "--asm" in args
 target = args[0].upper()
 
-text = (ROOT / ("native_all.asm" if asm else "native_all.c")).read_text(errors="replace")
+
+def read_export(name):
+    path = ROOT / name
+    try:
+        return path.read_text(errors="replace")
+    except FileNotFoundError:
+        sys.exit(f"Missing local export: {path}. See src/README.md for the export workflow.")
+
+
+text = read_export("native_all.asm" if asm else "native_all.c")
 funcs = {}
 for chunk in re.split(r"\n(?=(?://|;)==== )", text):
     m = re.match(r"(?://|;)==== ([0-9A-F]+) ", chunk)
@@ -25,7 +34,7 @@ for chunk in re.split(r"\n(?=(?://|;)==== )", text):
         funcs[m.group(1)] = chunk.rstrip()
 
 if ":" in target:
-    head = (ROOT / "native_all.c").read_text(errors="replace")[:200000]
+    head = read_export("native_all.c")[:200000]
     m = re.search(r"//\s+" + re.escape(target) + r" -> ([0-9A-F]+)", head)
     if not m:
         sys.exit(f"no handler for {target}")

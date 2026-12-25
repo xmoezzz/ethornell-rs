@@ -7,7 +7,7 @@ control flow so the port cannot drift.
 
 | Path | What it is |
 |---|---|
-| `raw/text_XXXXXX.c` | Lossless export of all 5679 functions of `Tayutama2_trial_TG.exe`, grouped in 0x4000-byte windows. Never edit. |
+| `raw/text_XXXXXX.c` | Local export of all 5679 functions of `Tayutama2_trial_TG.exe`, grouped in 0x4000-byte windows. |
 | `raw/INDEX.csv`, `raw/FAILED.txt` | Address → name → decompilation status; the 12 functions Hex-Rays could not decompile. |
 | `include/ida_prelude.h` | Types/macros the pseudocode needs. |
 | `include/globals.h` | 2232 data symbols (auto-names found in the pseudocode plus `names`/`strings`). |
@@ -16,14 +16,15 @@ control flow so the port cannot drift.
 | `handlers/closure.csv` | For each of the 695 native selectors: handler and every function reachable by direct call. |
 | `handlers/shared_core.txt` | Functions used by ≥ 8 selectors — port these first. |
 | `tools/export_decompiled.py`, `tools/handler_closure.py` | Regenerate the above from `reverse/BGI.sqlite`. |
-| `raw/bgi1622/` | Exports from the BGI 1.622 reference binary (senmomo trial), one native table at a time: `<group>.c` pseudocode, `<group>.asm` disassembly + vtables. Never edit. |
+| `raw/bgi1622/` | Local exports from the BGI 1.622 reference binary (senmomo trial), with pseudocode, disassembly and vtables. |
 | `tools/ida_export_closure.py` | IDAPython: regenerate a `raw/bgi1622/` table export. |
 | `adr/` | Decision records; each open effort says where it stopped. Start here when resuming. |
 
-`reverse/` is not tracked; `raw/` and `handlers/` are the checked-in copy of its
-decompilations. 2946 functions are engine code (the rest is CRT/MSVC); 1977 of
-them are used by exactly one selector. Virtual calls (`(**v)(v, 1)`) are not
-visible to the closure walk and must be followed through the vtables by hand.
+The Git ignore rules cover the local analysis databases in `reverse/` and the
+generated exports in `src/raw/`. The repository includes the handler indexes in
+`handlers/`. Of the exported functions, 2946 are engine code and 1977 are used
+by exactly one selector. Follow virtual calls (`(**v)(v, 1)`) through the vtables
+by hand.
 
 ## Status
 

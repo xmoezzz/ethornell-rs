@@ -25,6 +25,7 @@ lists the selector -> handler map.  The file is lossless and is never edited
 by hand; cleaned code goes to src/engine/.
 """
 import os
+from pathlib import Path
 
 import ida_auto
 import ida_bytes
@@ -40,7 +41,7 @@ GROUP = os.environ.get("SEL_GROUP", "??")
 TABLES = ([(group, int(address, 16)) for group, address in
            (item.split(":") for item in os.environ["SEL_TABLES"].split(","))]
           if os.environ.get("SEL_TABLES") else [(GROUP, int(os.environ["SEL_TABLE"], 16))])
-OUT = os.environ["SEL_OUT"]
+OUT = Path(os.environ["SEL_OUT"])
 # CThread pop int / pop pointer / push / script error; cthread.c covers them.
 STOP = {0x445480, 0x48EA40, 0x4454A0, 0x464C50}
 VTABLES = set()  # vtables referenced from closure code
@@ -101,7 +102,8 @@ def main():
         seen.add(ea)
         queue.extend(successors(fn))
 
-    with open(OUT, "w", encoding="utf-8") as out:
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    with OUT.open("w", encoding="utf-8") as out:
         if len(TABLES) == 1:
             group, table = TABLES[0]
             out.write(f"// Hex-Rays export of the 0x{group} native table at 0x{table:X} and its closure.\n")
@@ -128,8 +130,10 @@ def main():
                     out.write(f"// {head:06X}  {idc.GetDisasm(head)}\n")
             out.write("\n\n")
 
-    if os.environ.get("SEL_ASM"):
-        with open(os.environ["SEL_ASM"], "w", encoding="utf-8") as out:
+    if asm_output := os.environ.get("SEL_ASM"):
+        asm_path = Path(asm_output)
+        asm_path.parent.mkdir(parents=True, exist_ok=True)
+        with asm_path.open("w", encoding="utf-8") as out:
             for ea in sorted(VTABLES):
                 name = ida_name.get_name(ea)
                 out.write(f";vtable {ea:06X} {ida_name.demangle_name(name, 0) or name}\n")
