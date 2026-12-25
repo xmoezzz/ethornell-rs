@@ -1497,6 +1497,153 @@ mod tests {
     }
 
     #[test]
+    fn v1_mixes_short_codes_with_codes_longer_than_the_lookup() {
+        // Fibonacci weights give the two rarest bytes 15-bit codes
+        let mut weights = [0u32; 256];
+        weights[..2].fill(1);
+        for i in 2..16 {
+            weights[i] = weights[i - 1] + weights[i - 2];
+        }
+        let tree = HuffmanTree::new(&weights, false);
+        let mut bits = Bits::default();
+        let mut expected = Vec::new();
+        for i in 0..32_773 {
+            let byte = if i % 37 == 0 { 0 } else { 15 - (i % 5) };
+            bits.token(&tree, byte, 0, 0);
+            expected.push(byte as u8);
+        }
+        let mut decoded = vec![0; expected.len()];
+        tree.decode_v1_bytes(&bits.bytes, &mut decoded).unwrap();
+        assert_eq!(decoded, expected);
+
+        bits.bytes.pop();
+        assert!(tree.decode_v1_bytes(&bits.bytes, &mut decoded).is_err());
+    }
+
+    #[test]
+    fn v1_checks_the_entire_declared_stream() {
+        // A single pixel of value 1 encodes as [literal count 1, value 1]
+        // Both use the same one-bit code. Only the left branch is valid
+        let mut data = v1_picture(1, 1, 8, &[1]);
+        data.extend_from_slice(&[0; 4095]);
+        data[32..36].copy_from_slice(&32_768u32.to_le_bytes());
+        assert_eq!(decode_cbg(&data).unwrap().rgba, [1, 1, 1, 255]);
+        // An invalid branch in the middle and at the very last bit
+        for (offset, bit) in [(data.len() - 2048, 0x40), (data.len() - 1, 1)] {
+            data[offset] = bit;
+            assert!(decode_cbg(&data).is_err());
+            data[offset] = 0;
+        }
+        data.pop();
+        assert!(decode_native_buffer(&data).is_err());
+    }
+
+    fn v1_picture(width: u16, height: u16, bpp: u16, pixels: &[u8]) -> Vec<u8> {
+        let mut header = [0; 16];
+        header[..2].copy_from_slice(&width.to_le_bytes());
+        header[2..4].copy_from_slice(&height.to_le_bytes());
+        header[4..6].copy_from_slice(&bpp.to_le_bytes());
+        header[8..].copy_from_slice(&[2, 0, 1, 0, 7, 0, 9, 0]);
+        crate::image::encode_cbg_v1(&header, pixels, 1234)
+    }
+
+    #[test]
+    fn v1_restores_display_and_native_pixels() {
+        for bpp in [8u16, 16, 24, 32] {
+            for (w, h) in [(1, 17), (17, 1), (157, 103)] {
+                let size = usize::from(bpp / 8);
+                let len = usize::from(w) * usize::from(h) * size;
+                let pixels: Vec<_> = (0..len)
+                    .map(|i| if i % 97 < 55 { (i * 131 + 17) as u8 } else { 0 })
+                    .collect();
+                let data = v1_picture(w, h, bpp, &pixels);
+                let mut native = data[16..32].to_vec();
+                if bpp == 24 {
+                    native[4..6].copy_from_slice(&32u16.to_le_bytes());
+                    native[8..10].copy_from_slice(&7u16.to_le_bytes());
+                }
+                let mut rgba = Vec::new();
+                for pixel in pixels.chunks_exact(size) {
+                    native.extend_from_slice(pixel);
+                    if bpp == 24 {
+                        native.push(0);
+                    }
+                    rgba.extend_from_slice(&match *pixel {
+                        [g] => [g, g, g, 255],
+                        [lo, hi] => {
+                            let word = u32::from(u16::from_le_bytes([lo, hi]));
+                            let r = (word >> 11) * 255 / 31;
+                            let g = ((word >> 5) & 63) * 255 / 63;
+                            let b = (word & 31) * 255 / 31;
+                            [r as u8, g as u8, b as u8, 255]
+                        }
+                        [b, g, r] => [r, g, b, 255],
+                        [b, g, r, a] => [r, g, b, a],
+                        _ => unreachable!(),
+                    });
+                }
+                assert_eq!(decode_cbg(&data).unwrap().rgba, rgba);
+                assert_eq!(decode_native_buffer(&data).unwrap(), native);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "timing only, run with --release -- --ignored --nocapture"]
+    fn time_cbg_v1() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        for (name, width, height, bpp) in [
+            ("icon", 32u16, 32u16, 32u16),
+            ("gray", 1280, 720, 8),
+            ("rgb565", 1280, 720, 16),
+            ("bgr", 1280, 720, 24),
+            ("bgra", 1280, 720, 32),
+            ("sprite", 1280, 720, 32),
+            ("flat", 1280, 720, 32),
+            ("noise", 1280, 720, 32),
+        ] {
+            // A gradient with a little deterministic noise, plus two extremes
+            let mut seed = 42u32;
+            let mut pixels = Vec::new();
+            for y in 0..height {
+                for x in 0..width {
+                    for c in 0..bpp / 8 {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        let noise = (seed >> 24) as u8;
+                        let gradient = (x / 4 + y / 5 + 61 * c) as u8;
+                        pixels.push(match name {
+                            "flat" => 0,
+                            "noise" => noise,
+                            "sprite" if x < width / 4 || x >= 3 * width / 4 => 0,
+                            "sprite" if c == 3 => 255,
+                            _ => gradient.wrapping_add(noise >> 5),
+                        });
+                    }
+                }
+            }
+            let data = v1_picture(width, height, bpp, &pixels);
+            drop(pixels);
+            let measure = |decode: fn(&[u8]) -> Vec<u8>| {
+                black_box(decode(&data));
+                let mut times = [0; 11];
+                for t in &mut times {
+                    let start = Instant::now();
+                    let output = decode(black_box(&data));
+                    *t = start.elapsed().as_micros();
+                    black_box(output);
+                }
+                times.sort_unstable();
+                times[5]
+            };
+            let rgba = measure(|data| decode_cbg(data).unwrap().rgba);
+            let native = measure(|data| decode_native_buffer(data).unwrap());
+            println!("{name:8} {width}x{height}x{bpp}  RGBA {rgba} us  native {native} us");
+        }
+    }
+
+    #[test]
     fn a_strip_decodes_the_codes_in_its_last_byte() {
         // One 8x8 block of a 24-bit image: grey, with a horizontal Cr
         // coefficient that makes it redder on the left.
