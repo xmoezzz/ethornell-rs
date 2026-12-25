@@ -6848,6 +6848,20 @@ impl RuntimeTraceApi {
         (position, alpha)
     }
 
+    fn enable_legacy_control_target(&mut self, object: i32) {
+        use ethornell_vm::NativeAbiProfile::{Legacy163, WaveMaster2};
+
+        // These control initializers call the recursive draw setter before
+        // the first tick. Updating alpha alone leaves hidden children invisible.
+        // 297.25: 40C4F8. 396.2: 4165B9 / 416D55. 398.3: 416DF9 / 417595.
+        if matches!(self.native_abi.graph90, WaveMaster2 | Legacy163) {
+            self.set_graph_object_draw_enabled(object, true);
+            if let Some(group) = self.graph_groups.get_mut(&object) {
+                group.draw_enabled = true;
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn schedule_native_cdspobj_control(
         &mut self,
@@ -6881,14 +6895,7 @@ impl RuntimeTraceApi {
             ));
         }
 
-        // Build 297.25: both 90:20 and 90:21 enter 40C460. Before the
-        // first tick, 40C4F8 calls the recursive draw setter with true.
-        if self.native_abi.graph90 == ethornell_vm::NativeAbiProfile::WaveMaster2 {
-            self.set_graph_object_draw_enabled(object, true);
-            if let Some(group) = self.graph_groups.get_mut(&object) {
-                group.draw_enabled = true;
-            }
-        }
+        self.enable_legacy_control_target(object);
         let (native_position, from_transparency) = self.graph_control_origin(object);
         let target_position = target_position.unwrap_or(native_position);
         // sub_41B740 calls selector -1 of sub_41B750, which reads the
@@ -7004,6 +7011,10 @@ impl RuntimeTraceApi {
                 middle_position.0, target_position.0
             )));
         };
+        // A rejected path must leave the object's draw state untouched.
+        if self.native_abi.graph90 == ethornell_vm::NativeAbiProfile::Legacy163 {
+            self.enable_legacy_control_target(object);
+        }
         self.register_native_control_input_latch(control_id, input_enabled, input_descriptor);
         trace_graph!(
             self,
@@ -17218,9 +17229,21 @@ mod input_tests {
     }
 
     #[test]
-    fn wave_master_ii_fade_reenables_the_dialogue_group_and_its_window() {
-        use ethornell_vm::NativeAbiProfile::{Tayutama, WaveMaster2};
-        for (profile, visible) in [(WaveMaster2, true), (Tayutama, false)] {
+    fn legacy_controls_reenable_the_dialogue_group_and_its_window() {
+        use ethornell_vm::NativeAbiProfile::{Legacy163, Tayutama, WaveMaster2};
+        for (profile, selector, args, visible) in [
+            (WaveMaster2, 0x20, &[0, 100, 120, 0, 0][..], true),
+            (Legacy163, 0x20, &[0, 100, 120, 0, 0], true),
+            (Legacy163, 0x21, &[20, 0, 0, 0, 150, 120, 0, 0], true),
+            // Nursery Rhyme starts a fade with the entire dialogue group hidden.
+            (Legacy163, 0x22, &[0, 150, 120, 9, 0, 0], true),
+            (Legacy163, 0x23, &[20, 0, 0, 0, 150, 120, 9, 0, 0], true),
+            (Legacy163, 0x24, &[10, 4, 20, 0, 0, 0, 150, 120, 9, 0, 0], true),
+            (Legacy163, 0x28, &[20, 0, 0, 0, 0, 0, 150, 120, 9, 0, 0], true),
+            (Tayutama, 0x20, &[0, 100, 120, 0, 0], false),
+            (Tayutama, 0x22, &[0, 150, 120, 9, 0, 0], false),
+            (Tayutama, 0x24, &[10, 4, 20, 0, 0, 0, 150, 120, 9, 0, 0], false),
+        ] {
             let manager =
                 ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
             let mut api = super::RuntimeTraceApi::new(manager);
@@ -17234,10 +17257,20 @@ mod input_tests {
             let mut hide = vec![Value::Int(group), Value::Int(0)];
             call_graph(&mut api, 0x90, 0xe4, &mut hide).unwrap();
             assert!(!api.graph_object_draw_enabled[&window]);
-            let mut fade = [group, 0, 100, 120, 0, 0].map(Value::Int).to_vec();
-            call_graph(&mut api, 0x90, 0x20, &mut fade).unwrap();
-            assert_eq!(api.graph_object_draw_enabled[&window], visible);
-            assert_eq!(api.graph_groups[&group].draw_enabled, visible);
+            if selector == 0x24 {
+                // The middle X is beyond the endpoint. No control starts.
+                let mut invalid = [group, 30, 4, 20, 0, 0, 0, 150, 120, 9, 0, 0]
+                    .map(Value::Int).to_vec();
+                assert!(call_graph(&mut api, 0x90, selector, &mut invalid).is_err());
+                assert!(!api.graph_object_draw_enabled[&window]);
+                assert!(!api.graph_groups[&group].draw_enabled);
+            }
+            let mut control = vec![Value::Int(group)];
+            control.extend(args.iter().copied().map(Value::Int));
+            call_graph(&mut api, 0x90, selector, &mut control).unwrap();
+            assert!(control.is_empty());
+            assert_eq!(api.graph_object_draw_enabled[&window], visible, "{profile:?} {selector:X}");
+            assert_eq!(api.graph_groups[&group].draw_enabled, visible, "{profile:?} {selector:X}");
         }
     }
 
@@ -18749,6 +18782,44 @@ mod input_tests {
         api.start_native_message("Third line.".into(), Some(window));
         api.tick_text(10_000);
         assert_eq!(shown_message(&api), "Third line.");
+    }
+
+    #[test]
+    fn legacy_graph91_messages_match_skipped_text_colour_and_shadow() {
+        for (selector, disable_shadow) in [(0x90, false), (0x92, false), (0x92, true)] {
+            let render = |immediate: bool| {
+                let manager = ethornell_archive::ResourceManager::open_game(
+                    env!("CARGO_MANIFEST_DIR"),
+                ).unwrap();
+                let mut api = super::RuntimeTraceApi::new(manager);
+                api.native_abi = ethornell_vm::NativeAbiProfile::Legacy163.into();
+                let window = message_window(&mut api);
+                api.surface_text_states.entry(window).or_default().font_size = 24;
+                api.graph_defaults.shadow_enabled = true;
+                api.graph_defaults.configure_shadow(5, 5, 192);
+                let mut args = vec![Value::Int(window), Value::Str("Text".into()), Value::Int(0x24004a)];
+                if selector == 0x92 {
+                    args.push(Value::Int(i32::from(disable_shadow)));
+                }
+                if !immediate {
+                    args.extend([0, 0, 1, 1, 1].map(Value::Int));
+                }
+                args.extend([Value::Int(1), Value::Int(0)]);
+                let id = selector + u16::from(immediate);
+                call_graph(&mut api, 0x91, id, &mut args).unwrap();
+                assert!(args.is_empty());
+                api.tick_text(10_000);
+                let node = &api.text_nodes[&api.text_runtime.target_node.unwrap()];
+                (node.color, api.text_node_shadow(node))
+            };
+            let animated = render(false);
+            assert_eq!(animated, render(true));
+            assert_eq!(animated.0, [36.0 / 255.0, 0.0, 74.0 / 255.0, 1.0]);
+            let super::snapshot::TextNodeShadow::Message(shadow) = animated.1 else {
+                panic!("missing message style");
+            };
+            assert_eq!(shadow.is_none(), disable_shadow);
+        }
     }
 
     #[test]

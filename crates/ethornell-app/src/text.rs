@@ -1574,6 +1574,17 @@ impl RuntimeTraceApi {
         if text.is_empty() {
             return;
         }
+        let style = self.legacy_window_text_style(target, rgb, no_shadow);
+        self.surface_text_states.entry(target).or_default().message_style = Some(style);
+        self.draw_formatted_window_text(target, text, None, None);
+    }
+
+    pub(super) fn legacy_window_text_style(
+        &self,
+        target: i32,
+        rgb: i32,
+        no_shadow: bool,
+    ) -> MessageTextStyle {
         let size = self.window_text_state(Some(target)).font_size as i32;
         let shadow = if no_shadow {
             None
@@ -1581,13 +1592,7 @@ impl RuntimeTraceApi {
             self.graph_defaults.shadow_parameters()
         };
         let style = shadow.map_or([0; 5], |(x, y, alpha)| [1, x, y, 0, alpha]);
-        self.surface_text_states
-            .entry(target)
-            .or_default()
-            .message_style = Some(crate::graph_defaults::MessageTextStyle::from_operands(
-            rgb, style, size,
-        ));
-        self.draw_formatted_window_text(target, text, None, None);
+        MessageTextStyle::from_operands(rgb, style, size)
     }
 
     pub(crate) fn start_native_message(

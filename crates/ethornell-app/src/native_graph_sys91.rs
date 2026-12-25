@@ -971,7 +971,17 @@ impl RuntimeTraceApi {
             }
             if let Some(text) = text.as_deref() {
                 self.native_message_surface_target = Some(target);
-                self.start_native_message(text.to_string(), Some(target));
+                // 398.3: 4398A0 and 4399F0 pass RGB and a shadow-disable
+                // flag to 440930. The short form supplies zero for the flag.
+                // scrmsg._bp sends the same pair to 91:93 when skipping.
+                let style = (self.native_abi.graph91 == ethornell_vm::NativeAbiProfile::Legacy163)
+                    .then(|| {
+                        let rgb = args.get(count - 3).map(value_to_i32).unwrap_or_default();
+                        let no_shadow = id == 0x92
+                            && args.get(count - 4).map(value_to_i32).unwrap_or_default() != 0;
+                        self.legacy_window_text_style(target, rgb, no_shadow)
+                    });
+                self.start_native_message_with_encoding(text.to_string(), Some(target), None, style);
                 let mut config = self.native_message_procedure_config(
                     ethornell_vm::NativeMessageProcedureClass::DspMsgEx,
                     target,

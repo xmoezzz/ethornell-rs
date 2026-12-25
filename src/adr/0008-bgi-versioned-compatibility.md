@@ -172,7 +172,19 @@ Graph90 and Graph91 each have a six-argument bitmap operation at `8D`.
 Later runtimes reuse some of those slots for other operations. Keep each
 override local to its own dispatch group.
 
-System `80:EC` in this build takes no arguments and pushes the result of
+Builds 396.2 (1.63) and 398.3 (1.64, Nursery Rhyme) share the Graph90
+control behavior. Before the first animation tick, `90:20` through `90:23`
+and `90:28` call the recursive draw setter with true (4165B9 and 416DF9).
+The three-point path `90:24` does the same after it validates the path
+(416D55 and 417595). Nursery Rhyme hides its dialogue group with `90:E4`
+and relies on `90:22` to show the group and its windows again.
+
+In this Graph91 layout, animated messages (`91:90`, `91:92`) and immediate
+text (`91:91`, `91:93`) share the third operand for RGB. The extended forms
+take a fourth operand to disable the global shadow. Nursery Rhyme passes
+the same style to both paths in `scrmsg._bp` when switching skip mode.
+
+System `80:EC` in build 396.2 takes no arguments and pushes the result of
 the installation registration check. The host must verify registration
 through a trusted provider. Without a provider, report the unavailable
 check and return failure to the script, which controls retry and cancel.
