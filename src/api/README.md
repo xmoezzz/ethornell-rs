@@ -2,13 +2,13 @@
 
 Look up a call by its two hexadecimal bytes. The first selects the group and the second selects the operation. Search the group page for the full number, such as `90:56`.
 
-**864 selectors** across 11 groups, with side-by-side comparisons for **87** of them. The 1.622 audit covers 741 of them. The other 123 come from earlier handlers, extensions and diagnostic tables. Each selector has one entry even when its meaning changes.
+**864 selectors** across 11 groups. **91** have multiple known variants. The 1.622 audit covers 741 of them. The other 123 come from earlier handlers, extensions and diagnostic tables.
 
-| Group | Operations | Selectors | With version comparisons |
+| Group | Operations | Selectors | With multiple variants |
 |:--|:--|--:|--:|
 | [7F](7f.md) | [Sorting and buffers](7f.md) | 12 | 0 |
-| [80](80.md) | [System, files and input](80.md) | 189 | 37 |
-| [81](81.md) | [System services and streams](81.md) | 93 | 5 |
+| [80](80.md) | [System, files and input](80.md) | 189 | 38 |
+| [81](81.md) | [System services and streams](81.md) | 93 | 8 |
 | [90](90.md) | [Graphics and controls](90.md) | 194 | 28 |
 | [91](91.md) | [Effects, text and movies](91.md) | 113 | 4 |
 | [92](92.md) | [Rendering and typography](92.md) | 46 | 0 |
@@ -18,26 +18,15 @@ Look up a call by its two hexadecimal bytes. The first selects the group and the
 | [D0](d0.md) | [Maps, physics and routing](d0.md) | 58 | 0 |
 | [E0](e0.md) | [Diagnostics](e0.md) | 13 | 2 |
 
-## Where versions disagree
-
-| Selector | What to check |
-|:--|:--|
-| [`80:1C`](80.md#801c) | A key test, a six-argument cursor move and a class mask query share a number. |
-| [`80:31`](80.md#8031) | Version 1.00 writes a file. Later handlers read a range from raw or decoded data. |
-| [`80:80`](80.md#8080) | Some builds return only the load status. Others also push window coordinates. |
-| [`90:1C`](90.md#901c) | Compare whole-image copying, scaled thumbnails and rectangle scaling. |
-| [`90:43`](90.md#9043) | Two eight-argument forms disagree on the last value. It can be a mask parameter or transparency. |
-| [`90:56`](90.md#9056) | The same number replaces a bitmap, blends two bitmaps or configures a single sprite. |
-| [`91:98`](91.md#9198) | The four-, five- and six-argument text layouts place ruby settings in different slots. |
-| [`C0:15`](c0.md#c015) | Both snow style calls read a pointer. Only the later form shifts the value. |
-
 ## Reading the entries
 
 Arguments appear in script order, first pushed first. **In → out** counts stack values consumed and returned immediately. **+ wait** means the handler can install a cooperative procedure. A result written through a pointer or delivered on completion does not count as an immediate stack value.
 
 Parameter names precede their types. Where only the role of an argument is known, its type is left open.
 
-The first row describes the 1.622 reference where available. Each additional row replaces it for the indicated handler. Version numbers identify specific builds or examples, never a continuous range. A game can mix handlers. **Extension** means the VM defines the call but the available evidence does not identify every build that shipped it.
+Each selector has one entry. Each row describes one variant. Builds that share a variant appear together, with separate states when the evidence differs. For example, [90:56](90.md#9056) has three variants. Both 1.08 and 1.29 use the nine-argument blend.
+
+Builds are examples. A game can mix handlers. Where the exact build is unknown, the table names the handler. **Extension** marks a call known to the VM with incomplete build information.
 
 | State | Evidence |
 |:--|:--|
@@ -47,7 +36,14 @@ The first row describes the 1.622 reference where available. Each additional row
 | Partial | The port implements part of the operation or records only the request. |
 | Host | The outcome depends on a service supplied by the host. |
 | Fallback | The portable path supplies a substitute result. |
+| Unimplemented | The call is documented and the port has no handler for this variant yet. |
 | Review | Evidence is incomplete or the implementation and reference disagree. |
+
+## Recording a discovery
+
+Update the group page in the same change that identifies a new call or variant. Keep one heading per selector. Add a row for a change in purpose, argument order, types, units, return values, wait behavior or side effects. Record the build or handler, implementation state and evidence. Mark a missing handler **Unimplemented** and unresolved behavior **Review**.
+
+When another build uses a known variant, add its evidence to that row. Record capacity differences alongside the shared variant under [ADR 0012](../adr/0012-shared-api-capacities.md). A script call identifies the selector alone. Update the index counts when a selector is added or gains its second variant.
 
 ## Build evidence
 
