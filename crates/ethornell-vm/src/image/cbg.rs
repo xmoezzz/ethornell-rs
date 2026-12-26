@@ -39,15 +39,17 @@ pub fn decode_native_buffer(data: &[u8]) -> Result<Vec<u8>> {
     }
     let meta = parse_cbg_metadata(data)?;
     let mut decoder = CbgV2Decoder::new(data)?;
-    let pixels = if meta.version.unwrap_or(0) < 2 {
-        let raw = decoder.unpack_v1_pixels()?;
-        if meta.bpp == 24 {
-            raw.chunks_exact(3)
-                .flat_map(|p| [p[0], p[1], p[2], 0])
-                .collect()
-        } else {
-            raw
+    let pixels: Vec<u8> = if meta.version.unwrap_or(0) < 2 {
+        // Only packed BGR needs expansion. Other native pixel layouts can
+        // be decoded directly after the original descriptor
+        if meta.bpp != 24 {
+            return decoder.unpack_v1_pixels(&data[16..32]);
         }
+        decoder
+            .unpack_v1_pixels(&[])?
+            .chunks_exact(3)
+            .flat_map(|p| [p[0], p[1], p[2], 0])
+            .collect()
     } else {
         let image = decode_cbg(data)?;
         match meta.bpp {
@@ -81,15 +83,20 @@ pub fn decode_native_buffer(data: &[u8]) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-fn pixels_to_rgba(sampled: &[u8], width: u32, height: u32, bpp: u32) -> Result<DecodedImage> {
+fn pixels_to_rgba(mut sampled: Vec<u8>, width: u32, height: u32, bpp: u32) -> Result<DecodedImage> {
+    if bpp == 32 {
+        for pixel in sampled.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        return Ok(DecodedImage {
+            width,
+            height,
+            rgba: sampled,
+        });
+    }
     let mut rgba = vec![0u8; width as usize * height as usize * 4];
     let dst_pixels = rgba.as_chunks_mut::<4>().0;
     match bpp {
-        32 => {
-            for (src, dst) in sampled.as_chunks::<4>().0.iter().zip(dst_pixels) {
-                *dst = [src[2], src[1], src[0], src[3]];
-            }
-        }
         24 => {
             for (src, dst) in sampled.as_chunks::<3>().0.iter().zip(dst_pixels) {
                 *dst = [src[2], src[1], src[0], 0xff];
@@ -172,35 +179,49 @@ impl<'a> CbgV2Decoder<'a> {
         self.unpack_v2()
     }
 
-    fn unpack_v1_pixels(&mut self) -> Result<Vec<u8>> {
+    fn unpack_v1_runs(&mut self) -> Result<Vec<u8>> {
         let encoded = self.read_encoded()?;
         let mut encoded_reader = Reader::new(&encoded);
         let weights = Self::read_weight_table(&mut encoded_reader, 0x100)?;
         let tree = HuffmanTree::new(&weights, false);
         let mut packed = vec![0u8; self.header.intermediate_length as usize];
         tree.decode_v1_bytes(self.input.remaining(), &mut packed)?;
+        Ok(packed)
+    }
 
+    fn unpack_v1_pixels(&mut self, descriptor: &[u8]) -> Result<Vec<u8>> {
+        let packed = self.unpack_v1_runs()?;
         let pixel_size = (self.header.bpp / 8) as usize;
         if pixel_size == 0 {
             return Err(EthornellError::Parse("CBG v1 pixel size is zero".into()));
         }
-        let stride = self.header.width as usize * pixel_size;
-        let mut sampled = vec![0u8; stride * self.header.height as usize];
-        Self::unpack_zeros(&packed, &mut sampled);
+        let overflow = || EthornellError::Parse("CBG v1 pixel buffer size overflows".into());
+        let stride = (self.header.width as usize)
+            .checked_mul(pixel_size)
+            .ok_or_else(overflow)?;
+        let len = stride
+            .checked_mul(self.header.height as usize)
+            .and_then(|bytes| bytes.checked_add(descriptor.len()))
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+            .ok_or_else(overflow)?;
+        let mut output = vec![0u8; len];
+        let (header, sampled) = output.split_at_mut(descriptor.len());
+        header.copy_from_slice(descriptor);
+        Self::unpack_zeros(&packed, sampled);
         Self::reverse_average_sampling(
-            &mut sampled,
+            sampled,
             self.header.width as usize,
             self.header.height as usize,
             stride,
             pixel_size,
         );
-        Ok(sampled)
+        Ok(output)
     }
 
     fn unpack_v1(&mut self) -> Result<DecodedImage> {
-        let sampled = self.unpack_v1_pixels()?;
+        let sampled = self.unpack_v1_pixels(&[])?;
         pixels_to_rgba(
-            &sampled,
+            sampled,
             self.header.width,
             self.header.height,
             self.header.bpp,
@@ -410,39 +431,47 @@ impl<'a> CbgV2Decoder<'a> {
         })
     }
 
-    fn unpack_zeros(input: &[u8], output: &mut [u8]) {
-        let mut dst = 0usize;
-        let mut dec_zero = false;
-        let mut src = 0usize;
-        while dst < output.len() {
-            let mut code_length = 0usize;
-            let mut count = 0usize;
-            loop {
-                if src >= input.len() {
-                    return;
+    // Both v1 and MT expand into fresh, zero-filled pixels. Each literal
+    // run is followed by a count of zeros that can be skipped in place
+    fn unpack_zeros(mut input: &[u8], mut output: &mut [u8]) {
+        fn count(input: &mut &[u8]) -> Option<usize> {
+            let mut len = 0;
+            for shift in (0..usize::BITS).step_by(7) {
+                let (&byte, rest) = input.split_first()?;
+                *input = rest;
+                let part = usize::from(byte & 0x7f);
+                if part > usize::MAX >> shift {
+                    return None;
                 }
-                let code = input[src];
-                src += 1;
-                count |= ((code & 0x7f) as usize) << code_length;
-                code_length += 7;
-                if code & 0x80 == 0 {
-                    break;
+                len |= part << shift;
+                if byte < 128 {
+                    return Some(len);
                 }
             }
-            if dst + count > output.len() {
-                break;
-            }
-            if dec_zero {
-                output[dst..dst + count].fill(0);
+            None
+        }
+
+        while !output.is_empty() {
+            let Some(n) = count(&mut input) else { return };
+            // A fixed-size copy avoids a variable-length memcpy for short
+            // runs. Clear the excess even if the next count is truncated
+            if n <= 16 && input.len() >= 16 && output.len() >= 32 {
+                output[..16].copy_from_slice(&input[..16]);
+                output[n..n + 16].fill(0);
+            } else if n <= input.len() && n <= output.len() {
+                output[..n].copy_from_slice(&input[..n]);
             } else {
-                if src + count > input.len() {
-                    break;
-                }
-                output[dst..dst + count].copy_from_slice(&input[src..src + count]);
-                src += count;
+                return;
             }
-            dec_zero = !dec_zero;
-            dst += count;
+            input = &input[n..];
+            let tail = &mut output[n..];
+            let Some(zeros) = count(&mut input) else {
+                return;
+            };
+            let Some(remaining) = tail.get_mut(zeros..) else {
+                return;
+            };
+            output = remaining;
         }
     }
 
@@ -456,89 +485,43 @@ impl<'a> CbgV2Decoder<'a> {
         if width == 0 || height == 0 {
             return;
         }
-        // First row: only left neighbor exists.
-        if pixel_size == 1 {
-            let mut left = output[0];
-            for px in &mut output[1..width] {
-                left = px.wrapping_add(left);
-                *px = left;
-            }
-        } else {
-            for x in 1..width {
-                let pixel = x * pixel_size;
-                for p in 0..pixel_size {
-                    output[pixel + p] =
-                        output[pixel + p].wrapping_add(output[pixel + p - pixel_size]);
+        // With a fixed number of channels, keep the left pixel in registers
+        // and walk the previous row alongside the one being restored
+        fn restore<const N: usize>(pixels: &mut [u8], width: usize) {
+            let mut rows = pixels.as_chunks_mut::<N>().0.chunks_exact_mut(width);
+            let Some(mut prev) = rows.next() else {
+                return;
+            };
+            let mut left = [0u8; N];
+            for pixel in prev.iter_mut() {
+                for c in 0..N {
+                    left[c] = pixel[c].wrapping_add(left[c]);
                 }
+                *pixel = left;
+            }
+            for row in rows {
+                // At x = 0 the sole predictor is the pixel above
+                let mut left = prev[0];
+                for (pixel, up) in row.iter_mut().zip(prev.iter()) {
+                    for c in 0..N {
+                        left[c] = pixel[c].wrapping_add(left[c].midpoint(up[c]));
+                    }
+                    *pixel = left;
+                }
+                prev = row;
             }
         }
-        // Remaining rows: x == 0 uses top neighbor, x > 0 uses average of left and top.
+
         match pixel_size {
-            1 => {
-                for y in 1..height {
-                    let (head, tail) = output.split_at_mut(y * stride);
-                    let prev = &head[(y - 1) * stride..(y - 1) * stride + width];
-                    let curr = &mut tail[..width];
-                    let mut left = curr[0].wrapping_add(prev[0]);
-                    curr[0] = left;
-                    for (c, &up) in curr[1..].iter_mut().zip(&prev[1..]) {
-                        left = c.wrapping_add(((u16::from(left) + u16::from(up)) >> 1) as u8);
-                        *c = left;
-                    }
-                }
-            }
-            4 => {
-                for y in 1..height {
-                    let line = y * stride;
-                    let prev = line - stride;
-                    for p in 0..4 {
-                        output[line + p] = output[line + p].wrapping_add(output[prev + p]);
-                    }
-                    let mut p = line + 4;
-                    let mut up = prev + 4;
-                    for _ in 1..width {
-                        output[p] = output[p].wrapping_add(
-                            ((u16::from(output[p - 4]) + u16::from(output[up])) >> 1) as u8,
-                        );
-                        output[p + 1] = output[p + 1].wrapping_add(
-                            ((u16::from(output[p - 3]) + u16::from(output[up + 1])) >> 1) as u8,
-                        );
-                        output[p + 2] = output[p + 2].wrapping_add(
-                            ((u16::from(output[p - 2]) + u16::from(output[up + 2])) >> 1) as u8,
-                        );
-                        output[p + 3] = output[p + 3].wrapping_add(
-                            ((u16::from(output[p - 1]) + u16::from(output[up + 3])) >> 1) as u8,
-                        );
-                        p += 4;
-                        up += 4;
-                    }
-                }
-            }
-            3 => {
-                for y in 1..height {
-                    let line = y * stride;
-                    let prev = line - stride;
-                    for p in 0..3 {
-                        output[line + p] = output[line + p].wrapping_add(output[prev + p]);
-                    }
-                    let mut p = line + 3;
-                    let mut up = prev + 3;
-                    for _ in 1..width {
-                        output[p] = output[p].wrapping_add(
-                            ((u16::from(output[p - 3]) + u16::from(output[up])) >> 1) as u8,
-                        );
-                        output[p + 1] = output[p + 1].wrapping_add(
-                            ((u16::from(output[p - 2]) + u16::from(output[up + 1])) >> 1) as u8,
-                        );
-                        output[p + 2] = output[p + 2].wrapping_add(
-                            ((u16::from(output[p - 1]) + u16::from(output[up + 2])) >> 1) as u8,
-                        );
-                        p += 3;
-                        up += 3;
-                    }
-                }
-            }
+            1 => restore::<1>(output, width),
+            2 => restore::<2>(output, width),
+            3 => restore::<3>(output, width),
+            4 => restore::<4>(output, width),
             _ => {
+                // Native buffers can use other pixel sizes
+                for p in pixel_size..stride {
+                    output[p] = output[p].wrapping_add(output[p - pixel_size]);
+                }
                 for y in 1..height {
                     let line = y * stride;
                     let prev = line - stride;
@@ -1014,6 +997,18 @@ struct HuffmanTree {
     lut: Box<[u32; CBG_LUT_SIZE]>,
 }
 
+// A v1 lookup can emit up to four bytes from the next 12 bits
+const V1_PREFIX_BITS: u32 = 12;
+
+// Eight-byte entries allow a single scaled index into the table
+#[derive(Clone, Copy, Default)]
+#[repr(align(4))]
+struct V1Prefix {
+    bytes: [u8; 4],
+    len: u8,
+    bits: u8,
+}
+
 impl HuffmanTree {
     fn build_lut(nodes: &[HuffmanNode]) -> Box<[u32; CBG_LUT_SIZE]> {
         let mut lut = Box::new([CBG_LUT_INVALID; CBG_LUT_SIZE]);
@@ -1120,6 +1115,35 @@ impl HuffmanTree {
         Self { nodes, lut }
     }
 
+    fn v1_prefixes(&self) -> Vec<V1Prefix> {
+        let mut table = vec![V1Prefix::default(); 1 << V1_PREFIX_BITS];
+        self.fill_prefixes(self.nodes.len() - 1, &mut table, V1Prefix::default(), 0);
+        table
+    }
+
+    // The next bit selects a half of the table. Record only whole codes,
+    // so any unfinished code starts the next lookup or tree walk
+    fn fill_prefixes(&self, node: usize, table: &mut [V1Prefix], mut entry: V1Prefix, depth: u8) {
+        let Some(mut branch) = self.nodes.get(node) else {
+            // A tree with just one symbol has no right child
+            table.fill(entry);
+            return;
+        };
+        if !branch.is_parent {
+            entry.bytes[usize::from(entry.len)] = node as u8;
+            entry.len += 1;
+            entry.bits = depth;
+            branch = self.nodes.last().unwrap();
+        }
+        if table.len() == 1 || usize::from(entry.len) == entry.bytes.len() {
+            table.fill(entry);
+            return;
+        }
+        let (left, right) = table.split_at_mut(table.len() / 2);
+        self.fill_prefixes(branch.left_index, left, entry, depth + 1);
+        self.fill_prefixes(branch.right_index, right, entry, depth + 1);
+    }
+
     /// Tight 32-bit-register Huffman byte decoder for CBG v1 streams.
     /// Keeps bit buffer state in local 32-bit registers so 32-bit ARM targets
     /// avoid 64-bit variable shifts and per-byte `Result` plumbing.
@@ -1130,7 +1154,45 @@ impl HuffmanTree {
         let mut bits = 0u32;
         let mut cached = 0u32;
 
-        for dst in out.iter_mut() {
+        // Building the table pays off on longer streams with short codes
+        // Use the input size to estimate whether two codes fit in 12 bits
+        let mut written = 0;
+        if out.len() >= 32 * 1024 && data.len() <= out.len() / 4 * 3 {
+            let prefixes = self.v1_prefixes();
+            while let Some(room) = out[written..].first_chunk_mut::<8>() {
+                // Two lookups consume at most 24 bits. Count only the whole
+                // bytes that fit. Any partial byte is read again next time
+                if cached < 2 * V1_PREFIX_BITS {
+                    let Some(chunk) = data[pos..].first_chunk::<4>() else {
+                        break;
+                    };
+                    bits |= u32::from_be_bytes(*chunk) >> cached;
+                    let bytes = (32 - cached) / 8;
+                    pos += bytes as usize;
+                    cached += bytes * 8;
+                }
+                let mut n = 0;
+                for _ in 0..2 {
+                    let entry = prefixes[(bits >> (32 - V1_PREFIX_BITS)) as usize];
+                    if entry.len == 0 {
+                        // Long or invalid code. Walking the tree can drain the cache
+                        let code = lut[(bits >> (32 - CBG_LUT_BITS)) as usize];
+                        room[n] =
+                            self.decode_v1_byte_slow(data, &mut pos, &mut bits, &mut cached, code)?;
+                        n += 1;
+                        break;
+                    }
+                    // The next write replaces any unused bytes of this entry
+                    room[n..n + 4].copy_from_slice(&entry.bytes);
+                    n += usize::from(entry.len);
+                    bits <<= entry.bits;
+                    cached -= u32::from(entry.bits);
+                }
+                written += n;
+            }
+        }
+
+        for dst in &mut out[written..] {
             if cached < CBG_LUT_BITS {
                 if pos + 2 <= len {
                     let chunk = u16::from_be_bytes([data[pos], data[pos + 1]]);
@@ -1493,6 +1555,186 @@ mod tests {
 
         fn align(&mut self) {
             self.used = self.used.next_multiple_of(8);
+        }
+    }
+
+    #[test]
+    fn v1_mixes_short_codes_with_codes_longer_than_the_lookup() {
+        // Fibonacci weights give the two rarest bytes 15-bit codes
+        let mut weights = [0u32; 256];
+        weights[..2].fill(1);
+        for i in 2..16 {
+            weights[i] = weights[i - 1] + weights[i - 2];
+        }
+        let tree = HuffmanTree::new(&weights, false);
+        let mut bits = Bits::default();
+        let mut expected = Vec::new();
+        for i in 0..32_773 {
+            let byte = if i % 37 == 0 { 0 } else { 15 - (i % 5) };
+            bits.token(&tree, byte, 0, 0);
+            expected.push(byte as u8);
+        }
+        let mut decoded = vec![0; expected.len()];
+        tree.decode_v1_bytes(&bits.bytes, &mut decoded).unwrap();
+        assert_eq!(decoded, expected);
+
+        bits.bytes.pop();
+        assert!(tree.decode_v1_bytes(&bits.bytes, &mut decoded).is_err());
+    }
+
+    #[test]
+    fn v1_checks_the_entire_declared_stream() {
+        // A single pixel of value 1 encodes as [literal count 1, value 1]
+        // Both use the same one-bit code. Only the left branch is valid
+        let mut data = v1_picture(1, 1, 8, &[1]);
+        data.extend_from_slice(&[0; 4095]);
+        data[32..36].copy_from_slice(&32_768u32.to_le_bytes());
+        assert_eq!(decode_cbg(&data).unwrap().rgba, [1, 1, 1, 255]);
+        // An invalid branch in the middle and at the very last bit
+        for (offset, bit) in [(data.len() - 2048, 0x40), (data.len() - 1, 1)] {
+            data[offset] = bit;
+            assert!(decode_cbg(&data).is_err());
+            data[offset] = 0;
+        }
+        data.pop();
+        assert!(decode_native_buffer(&data).is_err());
+    }
+
+    fn v1_picture(width: u16, height: u16, bpp: u16, pixels: &[u8]) -> Vec<u8> {
+        let mut header = [0; 16];
+        header[..2].copy_from_slice(&width.to_le_bytes());
+        header[2..4].copy_from_slice(&height.to_le_bytes());
+        header[4..6].copy_from_slice(&bpp.to_le_bytes());
+        header[8..].copy_from_slice(&[2, 0, 1, 0, 7, 0, 9, 0]);
+        crate::image::encode_cbg_v1(&header, pixels, 1234)
+    }
+
+    #[test]
+    fn v1_preserves_complete_runs_before_an_incomplete_literal() {
+        // A literal, 128 zeros, then two literals with no zeros between
+        // them. The last literal run asks for seven bytes but only six remain
+        let packed = [1, 7, 0x80, 1, 1, 8, 0, 1, 9, 1, 7, 10, 11, 12, 13, 14, 15];
+        let mut pixels = [0; 139];
+        CbgV2Decoder::unpack_zeros(&packed, &mut pixels);
+        assert_eq!(pixels[0], 7);
+        assert_eq!(pixels[1..129], [0; 128]);
+        assert_eq!(pixels[129..131], [8, 9]);
+        assert_eq!(pixels[131..], [0; 8]);
+    }
+
+    #[test]
+    fn v1_stops_at_an_oversized_run_count() {
+        let mut packed = vec![1, 7];
+        packed.extend([0x80; 10]);
+        packed.extend([0, 1, 9]);
+        let mut pixels = [0; 4];
+        CbgV2Decoder::unpack_zeros(&packed, &mut pixels);
+        assert_eq!(pixels, [7, 0, 0, 0]);
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn v1_rejects_an_image_that_overflows_the_pixel_buffer() {
+        let mut data = v1_picture(1, 1, 32, &[0; 4]);
+        data[16..18].copy_from_slice(&32768u16.to_le_bytes());
+        data[18..20].copy_from_slice(&32768u16.to_le_bytes());
+        assert!(decode_cbg(&data).is_err());
+        assert!(decode_native_buffer(&data).is_err());
+    }
+
+    #[test]
+    fn v1_restores_display_and_native_pixels() {
+        for bpp in [8u16, 16, 24, 32] {
+            for (w, h) in [(1, 17), (17, 1), (157, 103)] {
+                let size = usize::from(bpp / 8);
+                let len = usize::from(w) * usize::from(h) * size;
+                let pixels: Vec<_> = (0..len)
+                    .map(|i| if i % 97 < 55 { (i * 131 + 17) as u8 } else { 0 })
+                    .collect();
+                let data = v1_picture(w, h, bpp, &pixels);
+                let mut native = data[16..32].to_vec();
+                if bpp == 24 {
+                    native[4..6].copy_from_slice(&32u16.to_le_bytes());
+                    native[8..10].copy_from_slice(&7u16.to_le_bytes());
+                }
+                let mut rgba = Vec::new();
+                for pixel in pixels.chunks_exact(size) {
+                    native.extend_from_slice(pixel);
+                    if bpp == 24 {
+                        native.push(0);
+                    }
+                    rgba.extend_from_slice(&match *pixel {
+                        [g] => [g, g, g, 255],
+                        [lo, hi] => {
+                            let word = u32::from(u16::from_le_bytes([lo, hi]));
+                            let r = (word >> 11) * 255 / 31;
+                            let g = ((word >> 5) & 63) * 255 / 63;
+                            let b = (word & 31) * 255 / 31;
+                            [r as u8, g as u8, b as u8, 255]
+                        }
+                        [b, g, r] => [r, g, b, 255],
+                        [b, g, r, a] => [r, g, b, a],
+                        _ => unreachable!(),
+                    });
+                }
+                assert_eq!(decode_cbg(&data).unwrap().rgba, rgba);
+                assert_eq!(decode_native_buffer(&data).unwrap(), native);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "timing only, run with --release -- --ignored --nocapture"]
+    fn time_cbg_v1() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        for (name, width, height, bpp) in [
+            ("icon", 32u16, 32u16, 32u16),
+            ("gray", 1280, 720, 8),
+            ("rgb565", 1280, 720, 16),
+            ("bgr", 1280, 720, 24),
+            ("bgra", 1280, 720, 32),
+            ("sprite", 1280, 720, 32),
+            ("flat", 1280, 720, 32),
+            ("noise", 1280, 720, 32),
+        ] {
+            // A gradient with a little deterministic noise, plus two extremes
+            let mut seed = 42u32;
+            let mut pixels = Vec::new();
+            for y in 0..height {
+                for x in 0..width {
+                    for c in 0..bpp / 8 {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        let noise = (seed >> 24) as u8;
+                        let gradient = (x / 4 + y / 5 + 61 * c) as u8;
+                        pixels.push(match name {
+                            "flat" => 0,
+                            "noise" => noise,
+                            "sprite" if x < width / 4 || x >= 3 * width / 4 => 0,
+                            "sprite" if c == 3 => 255,
+                            _ => gradient.wrapping_add(noise >> 5),
+                        });
+                    }
+                }
+            }
+            let data = v1_picture(width, height, bpp, &pixels);
+            drop(pixels);
+            let measure = |decode: fn(&[u8]) -> Vec<u8>| {
+                black_box(decode(&data));
+                let mut times = [0; 11];
+                for t in &mut times {
+                    let start = Instant::now();
+                    let output = decode(black_box(&data));
+                    *t = start.elapsed().as_micros();
+                    black_box(output);
+                }
+                times.sort_unstable();
+                times[5]
+            };
+            let rgba = measure(|data| decode_cbg(data).unwrap().rgba);
+            let native = measure(|data| decode_native_buffer(data).unwrap());
+            println!("{name:8} {width}x{height}x{bpp}  RGBA {rgba} us  native {native} us");
         }
     }
 
