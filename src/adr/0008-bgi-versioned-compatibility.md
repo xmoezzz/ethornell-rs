@@ -24,6 +24,8 @@ individual handlers from the executable first. Use shared implementations
 for matching contracts and use resource-based selection only when executable
 evidence is incomplete. Check operands, results, value
 interpretation, suspension and error paths against the original engine.
+For equivalent calls that differ only in capacity, follow
+[ADR 0012](0012-shared-api-capacities.md).
 
 The original BGI 1.29 build 337.2 identifies itself with a runtime banner.
 Its BP table has the legacy frame pointer tag and a Graph91 dispatcher,
