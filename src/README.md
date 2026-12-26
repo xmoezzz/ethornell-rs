@@ -7,6 +7,7 @@ control flow so the port cannot drift.
 
 | Path | What it is |
 |---|---|
+| [`api/`](api/README.md) | BGI native calls by selector, with arguments, version differences and implementation status. |
 | `raw/text_XXXXXX.c` | Local export of all 5679 functions of `Tayutama2_trial_TG.exe`, grouped in 0x4000-byte windows. |
 | `raw/INDEX.csv`, `raw/FAILED.txt` | Address → name → decompilation status; the 12 functions Hex-Rays could not decompile. |
 | `include/ida_prelude.h` | Types/macros the pseudocode needs. |
