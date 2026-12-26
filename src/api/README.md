@@ -57,6 +57,7 @@ When another build uses a known variant, add its evidence to that row. Record ca
 | 1.63 build 396.2 | Yoake Mae yori Ruriiro na |
 | 1.64 build 398.3 | Nursery Rhyme |
 | 1.494 | Prism Rhythm |
+| 1.553.3 | Hanairo Heptagram (first edition) |
 | 1.573.2 | Magical Charming! |
 | 1.656.3 | Harem Kingdom |
 | 1.689.1 | One Night After |
