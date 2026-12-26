@@ -6220,12 +6220,14 @@ impl Vm {
                         }
                     }
                     Some(Value::None)
-                } else if code == 0xc0 && matches!(id, 0x25 | 0x2d) {
+                } else if code == 0xc0 && (matches!(id, 0x25 | 0x2d)
+                    || (id == 0x15 && self.native_abi.variants.snow_style_15))
+                {
                     // 476A80 dereferences the final source operand; 476ED0
                     // dereferences source operand 14. Preserve the positional
                     // frame, replacing only this raw DWORD pointer with its value.
-                    let count = if id == 0x25 { 11 } else { 18 };
-                    let pointer_index = if id == 0x25 { 10 } else { 14 };
+                    // 4248C0 also reads the final DWORD through a guest pointer.
+                    let (count, pointer_index) = if id == 0x2d { (18, 14) } else { (11, 10) };
                     let mut args = Vec::with_capacity(count);
                     for _ in 0..count { args.push(self.pop_value()?); }
                     args.reverse();
@@ -13097,7 +13099,8 @@ impl Vm {
         if !self.collect_diagnostics {
             return;
         }
-        let label = native_call::display_name(NativeOpcode { group, id });
+        let label = self.native_abi.call_name_override(group, id)
+            .unwrap_or_else(|| native_call::display_name(NativeOpcode { group, id }));
         *self
             .calls
             .entry(format!("{kind}:0x{group:02X}:0x{id:02X}:{label}"))

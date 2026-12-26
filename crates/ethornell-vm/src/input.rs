@@ -15,6 +15,11 @@ impl Vm {
         api: &mut A,
         opcode: NativeOpcode,
     ) -> VmResult<Option<Value>> {
+        if opcode == opcodes::SYS_QUERY_INPUT_CLASS_LEVEL && self.native_abi.variants.cursor_motion_1c {
+            let args = self.take_dispatch_call_frame(opcode.group, opcode.id)?;
+            let mut call = NativeCallFrame::new(opcodes::SYS_CONFIGURE_CURSOR_MOTION, args);
+            return Ok(Some(api.call_sys(&mut call)?));
+        }
         if (self.native_abi.system == NativeAbiProfile::WaveMaster2 || self.native_abi.variants.input_query_1b)
             && opcode == (NativeOpcode { group: 0x80, id: 0x1b })
         {

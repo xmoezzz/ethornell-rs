@@ -64,6 +64,10 @@ impl Vm {
         let variants = self.native_abi.variants;
         let equivalent = if variants.bitmap_text_1a && (code, id) == (0x90, 0x1a) {
             Some((0x92, 0x1c))
+        } else if variants.scale_bitmap_1c && (code, id) == (0x90, 0x1c) {
+            Some((0x91, 0x1c))
+        } else if variants.dual_sprite_56 && (code, id) == (0x90, 0x56) {
+            Some((0x90, 0x58))
         } else if variants.invert_gray_bitmap_1e && (code, id) == (0x90, 0x1e) {
             Some((0x92, 0x19))
         } else if variants.background_control_48 && (code, id) == (0x90, 0x48) {
@@ -80,7 +84,9 @@ impl Vm {
             Some((0x92, 0x8d))
         } else if variants.secondary_offset_92 && (code, id) == (0x92, 0x37) {
             Some((0x91, 0x36))
-        } else if variants.early_text_layout && (code, id) == (0x91, 0x98) {
+        } else if (variants.early_text_layout || variants.four_arg_text_layout)
+            && (code, id) == (0x91, 0x98)
+        {
             Some((0x91, 0x98))
         } else if variants.early_sprite_scale && code == 0x90 && matches!(id, 0x5a | 0x5b) {
             Some((0x90, 0x59))
@@ -165,7 +171,11 @@ impl Vm {
                     // 418640 resolves the string before drawing into the bitmap.
                     args[3] = Value::Str(self.value_as_string_lossy(args[3].clone())?);
                 }
-                (0x91, 0x98) if variants.early_text_layout => {
+                (0x91, 0x98) if variants.early_text_layout || variants.four_arg_text_layout => {
+                    // 40F3D0 has neither the character spacing nor the ruby margin.
+                    if variants.four_arg_text_layout {
+                        args.insert(2, Value::Int(0));
+                    }
                     args[0] = Value::Int((args[0].as_i32() as u32 / 10) as i32);
                     args.insert(4, Value::Int(0));
                 }

@@ -1208,7 +1208,8 @@ pub fn parse_bp_program_with_abi(
                 if let Some(value) = read_u8_operand(&mut cursor, &mut raw_len, &mut warning) {
                     operands.push(BpOperand::U8(value));
                     if !matches!(opcode_byte, 0xd0 | 0xe0) {
-                        known_call = candidate_call_name(opcode_byte, value as u16);
+                        known_call = abi.call_name_override(opcode_byte, value as u16)
+                            .or_else(|| candidate_call_name(opcode_byte, value as u16));
                     }
                 }
             }

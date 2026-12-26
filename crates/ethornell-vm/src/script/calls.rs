@@ -1,3 +1,4 @@
+use crate::script::native_abi::NativeAbi;
 use crate::script::{BpInstruction, BpOperand, BpProgram, candidate_call_name};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -188,7 +189,11 @@ fn is_generic_native_name(key: CallKey) -> bool {
 }
 
 pub fn infer_program_call_arg_counts(program: &BpProgram) -> Vec<CallSiteArgCount> {
-    let mut state = StackEffectState::default();
+    infer_program_call_arg_counts_with_abi(program, NativeAbi::default())
+}
+
+pub fn infer_program_call_arg_counts_with_abi(program: &BpProgram, abi: NativeAbi) -> Vec<CallSiteArgCount> {
+    let mut state = StackEffectState { depth: 0, abi };
     let mut observations = Vec::new();
     for instruction in program.instructions.iter() {
         state.visit(program, instruction, &mut observations);
@@ -233,8 +238,8 @@ pub struct CallSiteArgCount {
     pub arg_count: usize,
 }
 
-#[derive(Default)]
 struct StackEffectState {
+    abi: NativeAbi,
     depth: isize,
 }
 
@@ -256,6 +261,11 @@ impl StackEffectState {
             if (key.group, key.id) == (0x7f, 0) {
                 self.pop(5);
                 self.push(1);
+                return;
+            }
+            if let Some(contract) = self.abi.lookup(key.group, key.id) {
+                self.pop(contract.argc);
+                self.push(contract.stack_outputs);
                 return;
             }
             let argc = key.arg_count().unwrap_or(inferred);

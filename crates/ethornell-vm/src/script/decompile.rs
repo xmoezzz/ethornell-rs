@@ -1,5 +1,6 @@
 use crate::script::bcs::{BcsProgram, BcsValue};
 use crate::script::calls::instruction_call_key;
+use crate::script::native_abi::NativeAbi;
 use crate::script::{BpInstruction, BpOperand, BpProgram};
 use std::collections::BTreeMap;
 
@@ -10,7 +11,12 @@ pub struct DecompileOptions {
 }
 
 pub fn decompile_bp(program: &BpProgram, options: &DecompileOptions) -> String {
+    decompile_bp_with_abi(program, options, NativeAbi::default())
+}
+
+pub fn decompile_bp_with_abi(program: &BpProgram, options: &DecompileOptions, abi: NativeAbi) -> String {
     let mut state = DecompileState {
+        abi,
         stack: Vec::new(),
         lines: Vec::new(),
         show_stack: options.show_stack,
@@ -298,6 +304,7 @@ fn bcs_binary_symbol(name: &str) -> &'static str {
 }
 
 struct DecompileState {
+    abi: NativeAbi,
     stack: Vec<String>,
     lines: Vec<String>,
     show_stack: bool,
@@ -546,58 +553,25 @@ impl DecompileState {
             self.emit(offset, format!("{}(<bad-id>);", instruction.opcode.name()));
             return;
         };
-        let name = key
-            .name()
+        let name = self.abi.call_name_override(key.group, key.id)
+            .or_else(|| key.name())
             .map(str::to_string)
             .unwrap_or_else(|| format!("call_{:02X}_{:02X}", key.group, key.id));
-        let args = key
-            .arg_count()
-            .map(|count| self.pop_args(count))
-            .unwrap_or_default();
-        let arg_text = if args.is_empty() {
-            String::new()
-        } else {
-            args.join(", ")
-        };
-        let returns_value = key.returns_value();
+        let argc = self.abi.arg_count(key.group, key.id);
+        let args = argc.map(|count| self.pop_args(count)).unwrap_or_default();
+        let returns_value = self.abi.lookup(key.group, key.id)
+            .map(|call| call.returns_value())
+            .unwrap_or_else(|| key.returns_value());
         let temp = returns_value.then(|| self.next_temp());
-        let statement = if let Some(temp) = &temp {
-            format!(
-                "{temp} = {}({}) /* group=0x{:02X} id=0x{:02X} argc={} stack_top=[{}] */;",
-                name,
-                arg_text,
-                key.group,
-                key.id,
-                key.arg_count()
-                    .map(|count| count.to_string())
-                    .unwrap_or_else(|| "?".to_string()),
-                self.stack
-                    .iter()
-                    .rev()
-                    .take(8)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        } else {
-            format!(
-                "{}({}) /* group=0x{:02X} id=0x{:02X} argc={} stack_top=[{}] */;",
-                name,
-                arg_text,
-                key.group,
-                key.id,
-                key.arg_count()
-                    .map(|count| count.to_string())
-                    .unwrap_or_else(|| "?".to_string()),
-                self.stack
-                    .iter()
-                    .rev()
-                    .take(8)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        };
+        let prefix = temp.as_ref().map(|t| format!("{t} = ")).unwrap_or_default();
+        let stack_top = self.stack.iter().rev().take(8).cloned().collect::<Vec<_>>().join(", ");
+        let statement = format!(
+            "{prefix}{name}({}) /* group=0x{:02X} id=0x{:02X} argc={} stack_top=[{stack_top}] */;",
+            args.join(", "),
+            key.group,
+            key.id,
+            argc.map(|count| count.to_string()).unwrap_or_else(|| "?".to_string()),
+        );
         self.emit(offset, statement);
         if let Some(temp) = temp {
             self.push(temp);
@@ -697,6 +671,26 @@ fn condition_for_jc(kind: u32, condition: &str) -> String {
 mod tests {
     use super::*;
     use crate::script::parse_bp_program;
+
+    #[test]
+    fn dispatch_uses_the_selected_handler_for_name_arguments_and_result() {
+        let mut abi = NativeAbi::default();
+        abi.variants.cursor_motion_1c = true;
+        let bytes = [0, 42, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0x80, 0x1c];
+        let program = crate::script::parse_bp_program_with_abi(None, &bytes, abi, abi.bp.getchar_layout());
+        let options = DecompileOptions { show_stack: true, ..Default::default() };
+        let text = decompile_bp_with_abi(&program, &options, abi);
+        assert!(text.contains("ConfigureCursorMotion(1, 2, 3, 4, 5, 6)"), "{text}");
+        assert!(text.contains("argc=6 stack_top=[42]"), "{text}");
+        assert!(text.ends_with("stack=[42]"), "{text}");
+        assert!(!decompile_bp(&program, &options).contains("ConfigureCursorMotion"));
+
+        let mut bytes = bytes.to_vec();
+        bytes.extend([0x80, 0x35]);
+        let program = crate::script::parse_bp_program_with_abi(None, &bytes, abi, abi.bp.getchar_layout());
+        let calls = crate::script::calls::infer_program_call_arg_counts_with_abi(&program, abi);
+        assert_eq!(calls[1].arg_count, 1);
+    }
 
     #[test]
     fn getchar_layout_is_shared_by_decompilation_and_stack_analysis() {

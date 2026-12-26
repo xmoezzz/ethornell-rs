@@ -11,11 +11,11 @@ use ethornell_vm::script::{
     BpInstruction,
     bcs::{BcsCommand, BcsValue, parse_bcs},
     calls::{
-        CallKey, CallSite, DISPATCH_GROUPS, infer_program_call_arg_counts, instruction_call_key,
+        CallKey, CallSite, DISPATCH_GROUPS, infer_program_call_arg_counts_with_abi, instruction_call_key,
         scan_program_calls, summarize_call_sites,
         summarize_inferred_arg_counts,
     },
-    decompile::{DecompileOptions, decompile_bcs, decompile_bp},
+    decompile::{DecompileOptions, decompile_bcs, decompile_bp_with_abi},
     detect_script_format, disassemble_bp, disassemble_file, parse_bp_program,
 };
 use serde::Serialize;
@@ -1403,7 +1403,7 @@ fn run_decompile(
         .map(ethornell_vm::runtime::NativeProfileResolution::for_native_inspection)
         .unwrap_or_default();
     let program = ethornell_vm::script::parse_bp_program_with_abi(Some(label), &bytes, abi, layout);
-    let text = decompile_bp(&program, &DecompileOptions { limit, show_stack });
+    let text = decompile_bp_with_abi(&program, &DecompileOptions { limit, show_stack }, abi);
     println!("{text}");
     Ok(())
 }
@@ -1439,7 +1439,7 @@ fn run_call_catalog(
         let program =
             ethornell_vm::script::parse_bp_program_with_abi(Some(label), &bytes, abi, layout);
         sites.extend(scan_program_calls(&program));
-        inferred_arg_counts.extend(infer_program_call_arg_counts(&program));
+        inferred_arg_counts.extend(infer_program_call_arg_counts_with_abi(&program, abi));
         script_count += 1;
     }
 
@@ -1465,7 +1465,7 @@ fn run_call_catalog(
             layout,
         );
         sites.extend(scan_program_calls(&program));
-        inferred_arg_counts.extend(infer_program_call_arg_counts(&program));
+        inferred_arg_counts.extend(infer_program_call_arg_counts_with_abi(&program, abi));
         script_count += 1;
     }
 
@@ -1628,7 +1628,7 @@ fn run_call_sites(
     }
     let mut shown = 0usize;
     'programs: for (script, program) in programs {
-        let decompiled_lines = decompiled.then(|| decompiled_lines_by_offset(&program));
+        let decompiled_lines = decompiled.then(|| decompiled_lines_by_offset(&program, abi));
         for (index, instruction) in program.instructions.iter().enumerate() {
             let Some(key) = instruction_call_key(instruction) else {
                 continue;
@@ -1671,13 +1671,17 @@ fn run_call_sites(
     Ok(())
 }
 
-fn decompiled_lines_by_offset(program: &ethornell_vm::script::BpProgram) -> BTreeMap<u64, String> {
-    decompile_bp(
+fn decompiled_lines_by_offset(
+    program: &ethornell_vm::script::BpProgram,
+    abi: ethornell_vm::script::native_abi::NativeAbi,
+) -> BTreeMap<u64, String> {
+    decompile_bp_with_abi(
         program,
         &DecompileOptions {
             limit: None,
             show_stack: true,
         },
+        abi,
     )
     .lines()
     .filter_map(|line| {

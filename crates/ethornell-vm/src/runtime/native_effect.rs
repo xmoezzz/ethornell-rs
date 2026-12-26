@@ -290,6 +290,15 @@ impl RuntimeTraceApi {
         stack: &mut Vec<crate::Value>,
     ) -> crate::VmResult<crate::Value> {
         use crate::{Value, VmError};
+        // Only redirect the snow handlers identified in this executable.
+        let variants = self.native_abi.variants;
+        let legacy_style = id == 0x15 && variants.snow_style_15;
+        let id = match id {
+            0x10 if variants.snow_count_10 => 0x20,
+            0x14 if variants.snow_bitmap_14 => 0x24,
+            0x15 if legacy_style => 0x25,
+            _ => id,
+        };
         let count = match id {
             0 => 2,
             1 | 8 | 15 | 31 => 1,
@@ -644,7 +653,8 @@ impl RuntimeTraceApi {
                             *value >> 8
                         };
                     }
-                    style[10] = a[10] >> 8;
+                    // 41A4BC copies the dereferenced DWORD verbatim.
+                    style[10] = if legacy_style { a[10] } else { a[10] >> 8 };
                     state.particle_banks.snow.insert(a[0], style);
                 }
                 41 => {
@@ -991,6 +1001,41 @@ pub(super) fn is_native_blend_mode(value: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{NativeEffectState, PARTICLE_HANDLE_BASE, sample_natural_cubic};
+
+    #[test]
+    fn legacy_snow_calls_read_the_style_pointer_once_and_preserve_the_stack() {
+        use crate::runtime::*;
+        use crate::{Value, Vm};
+        let manager = ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = RuntimeTraceApi::new(manager);
+        api.native_abi.variants.snow_count_10 = true;
+        api.native_abi.variants.snow_bitmap_14 = true;
+        api.native_abi.variants.snow_style_15 = true;
+        let mut vm = Vm::new();
+        vm.set_native_abi(api.native_abi);
+        vm.write_int(0x100, 2, 0x1234).unwrap();
+        let handle = api.dispatch_particle_native(0, &mut vec![Value::Int(64), Value::Int(64)])
+            .unwrap().as_i32();
+        api.store_graph_image("legacy:snow".into(), DecodedImage {
+            width: 8, height: 8, rgba: vec![255; 256],
+        });
+        api.graph_resources.insert(1, RuntimeGraphResource::whole("legacy:snow".into()));
+        api.bitmap_formats.insert(1, 2);
+        for (id, args) in [
+            (0x14, vec![0, 1]),
+            (0x15, vec![0, 0, 0, 0, 65536, 0, 0, 0, 0, 0, 0x100]),
+            (0x10, vec![handle, 0, 1, 0]),
+        ] {
+            let p = crate::script::parse_bp_program_profile(None, &[0xc0, id], api.native_abi.bp);
+            vm.stack = vec![Value::Int(42)];
+            vm.stack.extend(args.into_iter().map(Value::Int));
+            vm.dispatch(&p.instructions[0], &mut api).unwrap();
+            assert_eq!(vm.stack, [Value::Int(42)], "c0:{id:x}");
+        }
+        assert!(api.native_effect.particle_banks.primary.contains_key(&(0, 0)));
+        assert_eq!(api.native_effect.particle_banks.snow[&0][10], 0x1234);
+        assert_eq!(api.native_effect.particle_screens[&handle].world.count[0][0], 1);
+    }
 
     #[test]
     fn snow_syscalls_copy_frames_advance_and_render_depth_planes() {

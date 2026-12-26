@@ -453,6 +453,13 @@ impl<'a> Executable<'a> {
             && input.get(12..23) == Some(&[0xc1, 0xe0, 0x18, 0x05, 0xff, 0xff, 0xff, 0, 0x50, 0x50, 0xe8])
             && input.get(27..34) == Some(&[0x83, 0xc4, 8, 0x8b, 0xce, 0x50, 0xe8])
             && input.get(38..42) == Some(&[0x33, 0xc0, 0x5e, 0xc3]);
+        // 429DB0 sends six operands to the cursor interpolator and returns
+        // without the input-state result of the later 80:1C.
+        let motion = handler(0x80, 0x1c);
+        variants.cursor_motion_1c = motion.starts_with(&[0x51, 0x53, 0x55, 0x56])
+            && same_x86_calls(motion, &[11, 20, 29, 38, 49, 60])
+            && motion.get(73..80) == Some(&[0x57, 0x53, 0x55, 0x51, 0x52, 0x50, 0xe8])
+            && motion.get(84..95) == Some(&[0x83, 0xc4, 0x18, 0x33, 0xc0, 0x5f, 0x5e, 0x5d, 0x5b, 0x59, 0xc3]);
         let message = handler(0x80, 0xff);
         variants.message_box_ff = message.starts_with(&[0x8b, 0x44, 0x24, 4, 0x50, 0xe8])
             && message.get(16..22) == Some(&[0x83, 0xc4, 4, 0x6a, 0x40, 0x68])
@@ -480,6 +487,12 @@ impl<'a> Executable<'a> {
             && same_x86_calls(text, &[19, 30, 41, 52, 63, 72, 94, 105, 116])
             && text.get(80) == Some(&0xe8)
             && text.get(340) == Some(&0xe8);
+        // 425E40 allocates the output from two 16.16 scale factors.
+        let scale = handler(0x90, 0x1c);
+        variants.scale_bitmap_1c = scale.starts_with(&[0x81, 0xec, 8, 1, 0, 0])
+            && same_x86_calls(scale, &[19, 28, 39, 50, 59])
+            && scale.get(74..80) == Some(&[0x55, 0x50, 0x51, 0x57, 0x53, 0xe8])
+            && scale.get(84..96) == Some(&[0x83, 0xc4, 0x14, 0x48, 0x74, 0x13, 0x48, 0x74, 0x2e, 0x48, 0x74, 0x49]);
         let invert = handler(0x90, 0x1e);
         variants.invert_gray_bitmap_1e = invert.starts_with(&[0x56, 0x8b, 0x74, 0x24, 8, 0x8b, 0xce, 0xe8])
             && invert.get(12..14) == Some(&[0x50, 0xe8])
@@ -489,6 +502,12 @@ impl<'a> Executable<'a> {
         variants.sprite_bitmap_55 = sprite.starts_with(&[0x83, 0xec, 0x0c, 0x53, 0x55, 0x56])
             && same_x86_calls(sprite, &[13, 22, 31, 40, 51, 62, 73])
             && sprite.get(142..149) == Some(&[0x83, 0xc4, 0x3c, 0x85, 0xc0, 0x75, 0x0e]);
+        let dual = handler(0x90, 0x56);
+        variants.dual_sprite_56 = dual.starts_with(&[0x83, 0xec, 0x14, 0x53, 0x55, 0x56])
+            && same_x86_calls(dual, &[13, 24, 33, 42, 51, 62, 73, 84, 95])
+            && same_x86_calls(dual, &[110, 121])
+            && dual.get(180) == Some(&0xe8)
+            && dual.get(185..192) == Some(&[0x83, 0xc4, 0x4c, 0x85, 0xc0, 0x75, 0x0e]);
         let font = handler(0x90, 0x87);
         variants.window_font_87 = font.starts_with(&[0x81, 0xec, 0x10, 1, 0, 0, 0x53, 0x55, 0x56])
             && same_x86_calls(font, &[19, 28, 37, 48, 59, 70, 79])
@@ -512,6 +531,28 @@ impl<'a> Executable<'a> {
         variants.window_bitmap_8d = bitmap.starts_with(&[0x81, 0xec, 0x0c, 1, 0, 0, 0x53, 0x55, 0x56])
             && same_x86_calls(bitmap, &[19, 28, 37, 46, 57, 68])
             && bitmap.get(121..134) == Some(&[0x83, 0xc4, 0x30, 0x83, 0xf8, 1, 0x74, 0x18, 0x83, 0xf8, 2, 0x74, 0x31]);
+        let layout = handler(0x91, 0x98);
+        variants.four_arg_text_layout = layout.starts_with(&[0x81, 0xec, 0, 1, 0, 0])
+            && same_x86_calls(layout, &[19, 28, 37, 46])
+            && layout.get(51..56) == Some(&[0x53, 0x57, 0x55, 0x50, 0xe8])
+            && layout.get(60..70) == Some(&[0x83, 0xc4, 0x10, 0x3d, 1, 0, 0, 0x80, 0x75, 0x1e]);
+        // The snow routines at 424750, 424800 and 4248C0 predate the
+        // separate particle kinds. Only the style ends in a guest pointer.
+        let count = handler(0xc0, 0x10);
+        variants.snow_count_10 = same_x86_calls(count, &[19, 28, 37, 46])
+            && count.get(51..56) == Some(&[0x53, 0x55, 0x57, 0x50, 0xe8])
+            && count.get(60..71) == Some(&[0x83, 0xc4, 0x10, 0x83, 0xe8, 5, 0x74, 0x18, 0x48, 0x74, 0x33]);
+        let snow = handler(0xc0, 0x14);
+        variants.snow_bitmap_14 = same_x86_calls(snow, &[18, 27])
+            && snow.get(32..37) == Some(&[0x8b, 0xd8, 0x57, 0x53, 0xe8])
+            && snow.get(41..51) == Some(&[0x83, 0xc4, 8, 0x3d, 2, 0, 0, 0x80, 0x74, 0x1a])
+            && snow.get(58..65) == Some(&[0x3d, 5, 0, 0, 0x80, 0x74, 0x48]);
+        let style = handler(0xc0, 0x15);
+        variants.snow_style_15 = style.get(17..19) == Some(&[0x56, 0xe8])
+            && same_x86_calls(style, &[30, 39, 50, 61, 72, 83, 94, 105, 116, 127])
+            && style.get(138..144) == Some(&[0x8b, 3, 0x8d, 0x4c, 0x24, 0x30])
+            && style.get(187) == Some(&0xe8)
+            && style.get(192..199) == Some(&[0x83, 0xc4, 0x2c, 0x85, 0xc0, 0x75, 0x1e]);
         // Build 337.2 leaves archive loading at A0:11. A0:12 pops a
         // channel and play flag and forwards its inverse as pause.
         let playback = handler(0xa0, 0x12);
@@ -1753,7 +1794,9 @@ mod tests {
                 assert!(caps.variants.control_enables_draw);
                 let abi = NativeAbi { variants: caps.variants, ..caps.resolve_abi(NativeAbi::default()) };
                 for (group, selector, args, outputs) in [
-                    (0x80, 0x1b, 1, 1),
+                    (0x80, 0x1b, 1, 1), (0x80, 0x1c, 6, 0),
+                    (0x90, 0x1c, 5, 0), (0x90, 0x56, 9, 0), (0x91, 0x98, 4, 0),
+                    (0xc0, 0x10, 4, 0), (0xc0, 0x14, 2, 0), (0xc0, 0x15, 11, 0),
                     (0x80, 0x62, 1, 0), (0x80, 0x80, 0, 1), (0x80, 0xfc, 0, 1),
                     (0x90, 0x1a, 10, 1), (0x90, 0x1e, 1, 1),
                     (0x90, 0x43, 8, 0), (0x90, 0x48, 2, 0), (0x90, 0x55, 7, 0),

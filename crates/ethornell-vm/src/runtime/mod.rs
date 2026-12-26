@@ -13272,6 +13272,46 @@ mod input_tests {
     }
 
     #[test]
+    fn legacy_cursor_thumbnail_dual_sprite_and_layout_consume_their_own_frames() {
+        use crate::{Value, Vm};
+        let manager = crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.native_abi.variants.cursor_motion_1c = true;
+        api.native_abi.variants.scale_bitmap_1c = true;
+        api.native_abi.variants.dual_sprite_56 = true;
+        api.native_abi.variants.four_arg_text_layout = true;
+        let mut vm = Vm::new();
+        vm.set_native_abi(api.native_abi);
+        let Value::Int(sprite) = call_graph(&mut api, 0x90, 0x50, &mut Vec::new()).unwrap() else {
+            panic!("sprite creation failed")
+        };
+        store_test_bitmap(&mut api, 7, "legacy:first", [10, 20, 30, 255]);
+        store_test_bitmap(&mut api, 8, "legacy:second", [40, 50, 60, 255]);
+        for (group, id, args) in [
+            (0x80, 0x1c, vec![340, 250, 1, 150, 120, 1]),
+            (0x90, 0x1c, vec![9, 7, 32768, 65536, 1]),
+            (0x90, 0x56, vec![sprite, 12, 23, 7, 8, 128, 0, 4, 1]),
+            (0x91, 0x98, vec![253, 30, 40, 1]),
+        ] {
+            let p = crate::script::parse_bp_program_profile(None, &[group, id], api.native_abi.bp);
+            vm.stack = vec![Value::Int(42)];
+            vm.stack.extend(args.into_iter().map(Value::Int));
+            vm.dispatch(&p.instructions[0], &mut api).unwrap();
+            assert_eq!(vm.stack, [Value::Int(42)], "{group:x}:{id:x}");
+        }
+        let motion = api.cursor_motion.as_ref().unwrap();
+        assert_eq!((motion.target, motion.duration_ms), ((340, 250), 150));
+        let image = api.graph_bitmap_image(9).unwrap();
+        assert_eq!((image.width, image.height), (2, 3));
+        assert_eq!(&image.rgba[..4], &[10, 20, 30, 255]);
+        let node = &api.graph_transition_nodes[&sprite];
+        assert_eq!((node.primary_resource, node.secondary_resource, node.alpha_multiplier), (7, 8, 128));
+        let layout = &api.graph_defaults.text_layout;
+        assert_eq!((layout.layout_advance, layout.scale_denominator, layout.font_percent), (25, 30, 40));
+        assert_eq!((layout.boundary_offset, layout.mode_flag), (0, 1));
+    }
+
+    #[test]
     fn legacy_background_and_window_mask_calls_use_their_own_operand_counts() {
         use crate::{Value, Vm};
 

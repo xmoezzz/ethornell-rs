@@ -72,6 +72,13 @@ pub struct InstructionVariants {
     pub input_query_1b: bool,
     pub bitmap_text_1a: bool,
     pub invert_gray_bitmap_1e: bool,
+    pub cursor_motion_1c: bool,
+    pub scale_bitmap_1c: bool,
+    pub dual_sprite_56: bool,
+    pub four_arg_text_layout: bool,
+    pub snow_count_10: bool,
+    pub snow_bitmap_14: bool,
+    pub snow_style_15: bool,
     pub control_enables_draw: bool,
     pub status_only_global_load: bool,
     pub append_string: bool,
@@ -131,6 +138,13 @@ impl InstructionVariants {
         self.input_query_1b |= other.input_query_1b;
         self.bitmap_text_1a |= other.bitmap_text_1a;
         self.invert_gray_bitmap_1e |= other.invert_gray_bitmap_1e;
+        self.cursor_motion_1c |= other.cursor_motion_1c;
+        self.scale_bitmap_1c |= other.scale_bitmap_1c;
+        self.dual_sprite_56 |= other.dual_sprite_56;
+        self.four_arg_text_layout |= other.four_arg_text_layout;
+        self.snow_count_10 |= other.snow_count_10;
+        self.snow_bitmap_14 |= other.snow_bitmap_14;
+        self.snow_style_15 |= other.snow_style_15;
         self.control_enables_draw |= other.control_enables_draw;
         self.status_only_global_load |= other.status_only_global_load;
         self.append_string |= other.append_string;
@@ -150,6 +164,13 @@ impl InstructionVariants {
         match (group, id) {
             (0x7f, _) if self.bp_7f_buffers => buffer_contract(id),
             (0x7f, 0) if self.bp_7f_sort => Some(NativeCallAbi::direct(5, 1)),
+            (0x80, 0x1c) if self.cursor_motion_1c => Some(NativeCallAbi::direct(6, 0)),
+            (0x90, 0x1c) if self.scale_bitmap_1c => Some(NativeCallAbi::direct(5, 0)),
+            (0x90, 0x56) if self.dual_sprite_56 => Some(NativeCallAbi::direct(9, 0)),
+            (0x91, 0x98) if self.four_arg_text_layout => Some(NativeCallAbi::direct(4, 0)),
+            (0xc0, 0x10) if self.snow_count_10 => Some(NativeCallAbi::direct(4, 0)),
+            (0xc0, 0x14) if self.snow_bitmap_14 => Some(NativeCallAbi::direct(2, 0)),
+            (0xc0, 0x15) if self.snow_style_15 => Some(NativeCallAbi::direct(11, 0)),
             (0x80, 0x1b) if self.input_query_1b => Some(NativeCallAbi::direct(1, 1)),
             (0x80, 0x62) if self.cursor_index_62 => Some(NativeCallAbi::direct(1, 0)),
             (0x80, 0x63) if self.early_window => Some(NativeCallAbi::direct(0, 0)),
@@ -246,6 +267,13 @@ impl NativeAbi {
         let v = self.variants;
         Some(match (group, id) {
             (0x7f, 0) if self.has_7f_selector() => "SortRecords",
+            (0x80, 0x1c) if v.cursor_motion_1c => "ConfigureCursorMotion",
+            (0x90, 0x1c) if v.scale_bitmap_1c => "GraphScaleBitmap",
+            (0x90, 0x56) if v.dual_sprite_56 => "GraphConfigureSpriteDualBitmap",
+            (0x91, 0x98) if v.four_arg_text_layout => "GraphSetTextLayout",
+            (0xc0, 0x10) if v.snow_count_10 => "SetSnowParticleCount",
+            (0xc0, 0x14) if v.snow_bitmap_14 => "SetSnowParticleBitmap",
+            (0xc0, 0x15) if v.snow_style_15 => "ConfigureSnowParticles",
             (0x80, 0x1b) if v.input_query_1b => "QueryInputScopeEvents",
             (0x80, 0x31) if v.raw_range_read => "ReadRawFileRange",
             (0x80, 0x62) if v.cursor_index_62 => "SetCursorIndex",
@@ -1004,6 +1032,23 @@ mod tests {
         assert_eq!(abi.lookup(0x90, 0x9a), Some(NativeCallAbi::direct(3, 0)));
         assert_eq!(abi.lookup(0x7f, 0x80), Some(NativeCallAbi::direct(2, 1)));
         assert_eq!(abi.lookup(0x80, 0xec), Some(NativeCallAbi::direct(2, 1)));
+    }
+
+    #[test]
+    fn mixed_handler_evidence_stays_local_to_the_game_and_selector() {
+        let original = NativeAbi::from(NativeAbiProfile::Modern);
+        let mut mixed = original;
+        let mut observed = InstructionVariants::default();
+        observed.scale_bitmap_1c = true;
+        observed.snow_bitmap_14 = true;
+        mixed.variants.merge(observed);
+        assert_eq!(mixed.arg_count(0x90, 0x1c), Some(5));
+        assert_eq!(original.arg_count(0x90, 0x1c), Some(10));
+        assert_eq!(mixed.arg_count(0xc0, 0x14), Some(2));
+        for (group, id) in [(0x80, 0x1c), (0x90, 0x56), (0x91, 0x98), (0xc0, 0x10), (0xc0, 0x15)] {
+            assert_eq!(mixed.lookup(group, id), original.lookup(group, id));
+            assert_eq!(mixed.call_name_override(group, id), original.call_name_override(group, id));
+        }
     }
 
     #[test]
