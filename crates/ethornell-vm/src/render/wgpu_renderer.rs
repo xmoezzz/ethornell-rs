@@ -210,7 +210,7 @@ pub struct Renderer<'w> {
     present_wait: std::time::Duration,
     /// How the game frame fills the surface (Sys81:61's effective mode).
     presentation_scale: PresentationScale,
-    surface: wgpu::Surface<'w>,
+    surface: Option<wgpu::Surface<'w>>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
@@ -323,8 +323,50 @@ impl<'w> Renderer<'w> {
             height,
             device.limits().max_texture_dimension_2d,
         )?;
-        let format = config.format;
         configure_surface(&surface, &device, &config);
+        Self::with_device(Some(surface), device, queue, adapter_name, config, font, gpu_fault)
+    }
+
+    /// Borrow the host device and queue through their shared wgpu handles.
+    /// Device error callbacks and submission remain under host control.
+    pub(crate) fn offscreen(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        font: FontArc,
+        fallback: FontFallback,
+    ) -> Result<Self> {
+        validate_surface_size(width, height, device.limits().max_texture_dimension_2d)?;
+        let config = wgpu::SurfaceConfiguration {
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width,
+            height,
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            view_formats: Vec::new(),
+            desired_maximum_frame_latency: 2,
+        };
+        let mut renderer = Self::with_device(
+            None, device.clone(), queue.clone(), "host".into(), config, font, Default::default(),
+        )?;
+        renderer.font_fallback = fallback;
+        Ok(renderer)
+    }
+
+    fn with_device(
+        surface: Option<wgpu::Surface<'w>>,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter_name: String,
+        config: wgpu::SurfaceConfiguration,
+        font: FontArc,
+        gpu_fault: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    ) -> Result<Self> {
+        let format = config.format;
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ethornell-texture-layout"),
@@ -860,6 +902,7 @@ impl<'w> Renderer<'w> {
     }
 
     pub(crate) fn set_raster_wait(&mut self, enabled: bool) {
+        let Some(surface) = &self.surface else { return };
         let mode = if enabled {
             wgpu::PresentMode::Fifo
         } else {
@@ -868,7 +911,7 @@ impl<'w> Renderer<'w> {
         if self.config.present_mode != mode {
             self.config.present_mode = mode;
             if !self.surface_suspended {
-                configure_surface(&self.surface, &self.device, &self.config);
+                configure_surface(surface, &self.device, &self.config);
             }
             self.invalidate_presentation();
         }
@@ -904,7 +947,9 @@ impl<'w> Renderer<'w> {
         validate_surface_size(width, height, self.device.limits().max_texture_dimension_2d)?;
         self.config.width = width;
         self.config.height = height;
-        configure_surface(&self.surface, &self.device, &self.config);
+        if let Some(surface) = &self.surface {
+            configure_surface(surface, &self.device, &self.config);
+        }
         self.surface_suspended = false;
         self.invalidate_presentation();
         Ok(())
@@ -947,11 +992,14 @@ impl<'w> Renderer<'w> {
         // a FIFO surface and presenting it, excluding command encoding.
         #[cfg(not(target_arch = "wasm32"))]
         let acquire = std::time::Instant::now();
-        let frame = match self.surface.get_current_texture() {
+        let Some(surface) = &self.surface else {
+            return Err(EthornellError::Other("external target requires render_to".into()));
+        };
+        let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                configure_surface(&self.surface, &self.device, &self.config);
+                configure_surface(surface, &self.device, &self.config);
                 return Ok(false);
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
@@ -966,6 +1014,39 @@ impl<'w> Renderer<'w> {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ethornell-render"),
+            });
+        self.encode_frame(&view, &mut encoder, hidpi_text)?;
+        self.queue.submit(Some(encoder.finish()));
+        #[cfg(not(target_arch = "wasm32"))]
+        let present = std::time::Instant::now();
+        self.queue.present(frame);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.present_wait = if self.config.present_mode == wgpu::PresentMode::Fifo {
+                acquired + present.elapsed()
+            } else {
+                std::time::Duration::ZERO
+            };
+        }
+        tracing::trace!("presented window frame");
+        Ok(true)
+    }
+
+    pub(crate) fn external_target(&self) -> bool {
+        self.surface.is_none()
+    }
+
+    pub(crate) fn encode_frame(
+        &mut self,
+        view: &wgpu::TextureView,
+        encoder: &mut wgpu::CommandEncoder,
+        hidpi_text: bool,
+    ) -> Result<()> {
+        self.check_gpu()?;
         let mut draw_items = Vec::new();
         let mut frame_vertices = Vec::<Vertex>::new();
         let mut active_text_keys = BTreeSet::new();
@@ -1204,16 +1285,11 @@ impl<'w> Renderer<'w> {
                 })
         });
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("ethornell-render"),
-            });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ethornell-render-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view,
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations {
@@ -1267,22 +1343,9 @@ impl<'w> Renderer<'w> {
                 }
             }
         }
-        self.queue.submit(Some(encoder.finish()));
-        self.texture_uploads_pending = false;
-        #[cfg(not(target_arch = "wasm32"))]
-        let present = std::time::Instant::now();
-        self.queue.present(frame);
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.present_wait = if self.config.present_mode == wgpu::PresentMode::Fifo {
-                acquired + present.elapsed()
-            } else {
-                std::time::Duration::ZERO
-            };
-        }
         self.presentation_pending = false;
-        tracing::trace!("presented window frame");
-        Ok(true)
+        self.texture_uploads_pending = false;
+        Ok(())
     }
 
     fn game_clip_to_scissor(&self, clip: [f32; 4]) -> Option<(u32, u32, u32, u32)> {

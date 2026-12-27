@@ -239,10 +239,44 @@ impl RuntimeTraceApi {
     }
 }
 
+impl HostConfig {
+    /// Default to the native script and host-provided audio.
+    pub fn new(resource_root: impl Into<PathBuf>, user_root: impl Into<PathBuf>) -> Self {
+        Self {
+            resource_root: resource_root.into(),
+            user_root: user_root.into(),
+            font_path: None,
+            font_data: None,
+            font_face_index: 0,
+            gbk: false,
+            hidpi_text: false,
+            backend: 0,
+            strict: false,
+            trace: false,
+            silent: false,
+        }
+    }
+}
+
+/// An immutable CPU frame. Rows are tightly packed RGBA8 in game coordinates.
+#[derive(Clone, Debug)]
+pub struct HostFrame {
+    pub sequence: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<[u8]>,
+}
+
+const DEFAULT_BOOTSTRAP: &str = "system.arc:ipl._bp";
+
 pub struct HostRuntime {
+    cpu: Option<presentation::CpuPresenter>,
+    frame: Option<HostFrame>,
+    pcm: Vec<[f32; 2]>,
+    pcm_remainder: u64,
     runtime: RuntimeEngine,
-    policy: file_policy::FilePolicy,
-    _writer_lock: file_policy::WriterLock,
+    policy: file_policy::SessionPolicy,
+    _writer_lock: Option<file_policy::WriterLock>,
     renderer: Option<Renderer<'static>>,
     hidpi_text: bool,
     textures: BTreeMap<String, CachedGraphTexture>,
@@ -271,16 +305,47 @@ impl HostRuntime {
             return Err(EthornellError::Other("invalid GPU backend".into()));
         }
         let policy = file_policy::FilePolicy::new(&config.resource_root, &config.user_root)?;
-        Self::create_with_policy(config,policy)
+        Self::create_with_policy(config, policy.into(), DEFAULT_BOOTSTRAP, false)
     }
     /// Existing network capability; saves and locking stay on the local host.
     #[cfg(all(fd_policy,any(feature="nfs",feature="smb")))]
     pub fn create_with_resources(config:HostConfig,directory:game_network::Directory)->Result<Self> {
         if config.backend>2 {return Err(EthornellError::Other("invalid GPU backend".into()));}
         let policy=file_policy::FilePolicy::from_network_directory(directory,&config.user_root)?;
-        Self::create_with_policy(config,policy)
+        Self::create_with_policy(config, policy.into(), DEFAULT_BOOTSTRAP, false)
     }
-    fn create_with_policy(config:HostConfig,policy:file_policy::FilePolicy)->Result<Self> {
+    /// Run without a window or audio device, even when desktop is enabled.
+    pub fn create_embedded(config: HostConfig) -> Result<Self> {
+        Self::create_with_bootstrap(config, DEFAULT_BOOTSTRAP)
+    }
+
+    /// Select an archive:file or a loose BP script for a local embedded session.
+    pub fn create_with_bootstrap(config: HostConfig, bootstrap: &str) -> Result<Self> {
+        let policy = file_policy::FilePolicy::new(&config.resource_root, &config.user_root)?;
+        Self::create_with_policy(config, policy.into(), bootstrap, true)
+    }
+
+    /// Supply session-local resources and restored saves. The host owns
+    /// exclusive access to this store until the session is dropped.
+    pub fn create_with_storage(
+        config: HostConfig,
+        bootstrap: &str,
+        resources: Arc<dyn hosted_files::ResourceFiles>,
+        store: Arc<dyn hosted_files::UserStore>,
+        restored: Vec<(String, Vec<u8>)>,
+    ) -> Result<Self> {
+        let files = hosted_files::VirtualPolicy::from_storage(
+            &config.resource_root, &config.user_root, resources, store, restored,
+        )?;
+        Self::create_with_policy(config, file_policy::SessionPolicy::Injected(files), bootstrap, true)
+    }
+
+    fn create_with_policy(
+        config: HostConfig,
+        policy: file_policy::SessionPolicy,
+        bootstrap: &str,
+        embedded: bool,
+    ) -> Result<Self> {
         let writer_lock = policy.lock_writer()?;
         policy.validate_resource_tree().map_err(|e| {
             EthornellError::Other(format!("host_policy:301:{}", e.raw_os_error().unwrap_or(0)))
@@ -290,14 +355,17 @@ impl HostRuntime {
             encoding.nls = Some(TextEncoding::Gbk);
         }
         let manager = policy.open_manager_with_encoding(encoding.system())?;
-        let (manager, scenario_encoding) = file_policy::scope(&policy, || {
-            super::native_profile::select_native_bootstrap(&manager)
-        })?;
-        encoding.apply_native_locale(scenario_encoding);
+        let manager = if bootstrap.eq_ignore_ascii_case(DEFAULT_BOOTSTRAP) {
+            let (selected, locale) = file_policy::scope(&policy, || {
+                super::native_profile::select_native_bootstrap(&manager)
+            })?;
+            encoding.apply_native_locale(locale);
+            selected
+        } else {
+            manager
+        };
         #[cfg(target_os = "ios")]
         let font_fallback = FontFallback::ios(encoding.scenario() == encoding_rs::GBK, config.strict);
-        #[cfg(not(target_os = "ios"))]
-        let font_fallback = FontFallback::default();
         let font = match (config.font_data, config.font_path.as_deref()) {
             (Some(bytes), _) => {
                 crate::render::FontProvider::load_bytes(bytes, config.font_face_index)?
@@ -312,7 +380,7 @@ impl HostRuntime {
                     "A日本語中文"
                 };
                 let game_font = file_policy::scope(&policy, || {
-                    game_font::load(&policy.resource, required, cfg!(target_os = "ios"))
+                    game_font::load(policy.resource(), required, cfg!(target_os = "ios"))
                 });
                 match game_font {
                     Some(font) => font,
@@ -326,14 +394,31 @@ impl HostRuntime {
                 }
             }
         };
-        let bytes = manager.read_decoded_from_archive("system.arc", "ipl._bp")?;
+        #[cfg(not(target_os = "ios"))]
+        let font_fallback = if embedded && cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux")) {
+            FontFallback::system(&font)
+        } else {
+            FontFallback::default()
+        };
+        let bytes = if let Some((archive, file)) = bootstrap.split_once(':') {
+            manager.read_decoded_from_archive(archive, file)?
+        } else if bootstrap.to_ascii_lowercase().ends_with("._bp") {
+            match policy.read_loose(&format!("bgi-resource/{bootstrap}")) {
+                Ok(data) if crate::script::is_declared_bp_image(&data) => data,
+                Ok(_) => return Err(EthornellError::Parse("invalid loose BP image".into())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => manager.read_decoded(bootstrap)?,
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            manager.read_decoded(bootstrap)?
+        };
         let mut runtime = file_policy::scope(&policy, || {
             snapshot::with_font_fallback(&font, &font_fallback, || {
                 let runtime = RuntimeEngine::new_explicit(
-                    "system.arc:ipl._bp",
+                    bootstrap,
                     &bytes,
                     manager,
-                    policy.resource.clone(),
+                    policy.resource().to_owned(),
                     false,
                     config.strict,
                     encoding,
@@ -347,10 +432,17 @@ impl HostRuntime {
                 Ok(runtime)
             })
         })?;
+        if embedded {
+            runtime.api.virtual_display = true;
+            runtime.api.window_surface_width = runtime.api.screen_width;
+            runtime.api.window_surface_height = runtime.api.screen_height;
+        }
         runtime.use_host_clock();
         runtime.api.configure_host_mode(config.trace);
         let audio = if config.silent {
             None
+        } else if embedded {
+            Some(AudioSystem::for_host()?)
         } else {
             Some(AudioSystem::new()?)
         };
@@ -366,6 +458,10 @@ impl HostRuntime {
             .into(),
         });
         Ok(Self {
+            cpu: embedded.then(presentation::CpuPresenter::default),
+            frame: None,
+            pcm: Vec::new(),
+            pcm_remainder: 0,
             runtime,
             policy,
             _writer_lock: writer_lock,
@@ -391,6 +487,39 @@ impl HostRuntime {
             vm_budget: host_vm_budget(host_physical_memory()),
         })
     }
+    /// Return only the latest changed frame, once. The host retains it
+    /// until the next update. GPU sessions encode directly into a texture.
+    pub fn take_frame(&mut self) -> Option<HostFrame> {
+        self.frame.take()
+    }
+
+    /// Drain interleaved stereo pairs at 48 kHz after each embedded step.
+    pub fn take_pcm(&mut self) -> Vec<[f32; 2]> {
+        std::mem::take(&mut self.pcm)
+    }
+
+    /// Report the game's logical display regardless of the panel size.
+    pub fn use_virtual_display(&mut self) {
+        self.runtime.api.virtual_display = true;
+    }
+
+    pub fn logical_size(&self) -> [u32; 2] {
+        [self.runtime.api.screen_width.max(1) as u32, self.runtime.api.screen_height.max(1) as u32]
+    }
+
+    /// Drop external GPU state and return to CPU output on the next step.
+    #[cfg(not(console_backend))]
+    pub fn detach_graphics(&mut self) -> Result<()> {
+        if self.renderer.as_ref().is_some_and(Renderer::external_target) {
+            self.detach_surface(self.generation)?;
+        }
+        Ok(())
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
     pub fn scope<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let policy = self.policy.clone();
         let font = self.font.clone();
@@ -404,7 +533,7 @@ impl HostRuntime {
         };
         let suspended = !output_ready
             || self.paused != 0
-            || self.renderer.is_none()
+            || (self.renderer.is_none() && self.cpu.is_none())
             || !self.runtime.api.host.pending.is_empty()
             || self.closed;
         if suspended != self.audio_suspended {
@@ -465,6 +594,38 @@ impl HostRuntime {
             "no host surface on this target".into(),
         ))
     }
+    /// Use a host-owned GPU. The format and dimensions must match the
+    /// single-sample render target passed to render_to.
+    #[cfg(not(console_backend))]
+    pub fn attach_graphics(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        let renderer = Renderer::offscreen(
+            device, queue, format, width, height, self.font.clone(), self.font_fallback.clone(),
+        )?;
+        let generation = self.generation.checked_add(1)
+            .ok_or_else(|| EthornellError::Other("surface generation overflow".into()))?;
+        self.attach_renderer(renderer, width, height, generation)
+    }
+
+    /// Encode the retained game scene into the supplied target. The caller
+    /// can append overlays before submitting the encoder and presenting.
+    #[cfg(not(console_backend))]
+    pub fn render_to(
+        &mut self,
+        target: &wgpu::TextureView,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Result<()> {
+        let renderer = self.renderer.as_mut().filter(|r| r.external_target())
+            .ok_or_else(|| EthornellError::Other("attach_graphics required".into()))?;
+        renderer.encode_frame(target, encoder, self.hidpi_text)
+    }
+
     /// Attach a host-created renderer. Desktop hosts can build one with
     /// `Renderer::from_surface` and the session font without starting winit.
     /// Each replacement surface needs a newer generation number.
@@ -497,6 +658,8 @@ impl HostRuntime {
     pub fn resize_surface(&mut self, w: u32, h: u32) -> Result<()> {
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.try_resize(w, h)?;
+        }
+        if self.renderer.is_some() || self.cpu.is_some() {
             self.runtime.api.window_surface_width = w.min(i32::MAX as u32) as i32;
             self.runtime.api.window_surface_height = h.min(i32::MAX as u32) as i32;
         }
@@ -585,12 +748,16 @@ impl HostRuntime {
             Ok(())
         })?;
         self.generation = generation;
+        self.frame = None;
         self.presenter = frame_presenter::GpuPresenter::default();
         Ok(())
     }
     pub fn detach_surface(&mut self, generation: u64) -> Result<()> {
         if generation == self.generation {
             self.renderer = None;
+            if self.cpu.is_some() {
+                self.cpu = Some(presentation::CpuPresenter::default());
+            }
             self.textures.clear();
             self.clear_input();
             self.last_tick = None;
@@ -598,6 +765,7 @@ impl HostRuntime {
         }
         self.sync_audio()
     }
+    /// Pause with any nonzero mask. Pass zero to resume without catch-up.
     pub fn pause(&mut self, mask: u32) -> Result<()> {
         self.paused = mask;
         self.last_tick = None;
@@ -636,6 +804,9 @@ impl HostRuntime {
             Some(HeadlessInputScript::parse(source).map_err(EthornellError::Other)?);
         Ok(())
     }
+    /// Embedded sessions take logical canvas coordinates. Surface sessions
+    /// take physical coordinates. Kinds 1 to 7 are motion, button down/up,
+    /// key down/up, wheel and cancel. The left button has code 1.
     pub fn input(&mut self, kind: u32, x: f32, y: f32, code: i32, value: f32) -> Result<()> {
         if kind == 7 {
             self.clear_input();
@@ -651,10 +822,14 @@ impl HostRuntime {
         if self.closed || self.paused != 0 || !self.runtime.api.host.pending.is_empty() {
             return Ok(());
         }
-        let Some(renderer) = self.renderer.as_ref() else {
+        let point = if self.cpu.is_some() {
+            let [w, h] = self.logical_size();
+            ((0.0..=w as f32).contains(&x) && (0.0..=h as f32).contains(&y)).then_some((x, y))
+        } else if let Some(renderer) = self.renderer.as_ref() {
+            renderer.surface_to_game_point(x, y)
+        } else {
             return Ok(());
         };
-        let point = renderer.surface_to_game_point(x, y);
         if kind == 3 && point.is_none() {
             // CANCEL, not a normal UP at the previous in-content coordinate:
             // an outside release must never activate a deferred button click.
@@ -700,6 +875,8 @@ impl HostRuntime {
         }
         Ok(())
     }
+    /// Advance with an absolute monotonic timestamp in nanoseconds.
+    /// The first call after creation or resume establishes the time origin.
     pub fn step(&mut self, now: u64) -> Result<()> {
         self.scope(|this| {
             this.step_inner(now).map_err(|error| {
@@ -774,6 +951,21 @@ impl HostRuntime {
             })
         })
     }
+    fn mix_elapsed(&mut self, delta_ns: u64) -> Result<()> {
+        if self.cpu.is_some() && let Some(audio) = self.audio.as_mut() {
+            // The BP clock has millisecond resolution. The mixer follows
+            // the host clock directly, including sub-millisecond callbacks.
+            let scaled = u128::from(delta_ns) * 48_000 + u128::from(self.pcm_remainder);
+            let frames = usize::try_from(scaled / 1_000_000_000)
+                .map_err(|_| EthornellError::Other("PCM frame count overflow".into()))?;
+            if frames > 0 {
+                audio.mix_pcm(frames, &mut self.pcm)?;
+            }
+            self.pcm_remainder = (scaled % 1_000_000_000) as u64;
+        }
+        Ok(())
+    }
+
     fn step_inner(&mut self, now: u64) -> Result<()> {
         self.sync_audio()?;
         if self.closed || self.audio_suspended {
@@ -785,9 +977,10 @@ impl HostRuntime {
             between_samples: between_samples(self.last_tick, now),
             ..Default::default()
         };
+        let delta_ns = now.saturating_sub(self.last_tick.unwrap_or(now));
         let Some(raw_elapsed) = admit_step(&mut self.last_tick, &mut self.tick_remainder_ns, now)?
         else {
-            return Ok(());
+            return self.mix_elapsed(delta_ns);
         };
         self.engine_frames += 1;
         let elapsed = raw_elapsed;
@@ -852,6 +1045,7 @@ impl HostRuntime {
                 text: title,
             });
         }
+        self.mix_elapsed(delta_ns)?;
         if self.runtime.api.quit_requested || self.runtime.normal_root_completion() {
             self.close();
             return Ok(());
@@ -860,7 +1054,27 @@ impl HostRuntime {
             self.request_close()?;
         }
         let Some(renderer) = self.renderer.as_mut() else {
-            return Ok(());
+            if let Some(cpu) = self.cpu.as_mut() {
+                let (composition, changed) = cpu.frame_with_change(&mut self.runtime.api);
+                if let Some(error) = snapshot::take_raster_error() {
+                    return Err(EthornellError::Other(error));
+                }
+                if snapshot::take_missing_glyphs() && self.runtime.options.fail_on_stub {
+                    return Err(EthornellError::Other("font lacks CPU frame glyphs".into()));
+                }
+                if changed {
+                    self.runtime.api.presentation_state = self.runtime.api.clock_base_ms
+                        .wrapping_add(self.runtime.api.engine_time_ms as u32) as i32;
+                    let image = &composition.framebuffer;
+                    self.frame = Some(HostFrame {
+                        sequence: self.engine_frames,
+                        width: image.width,
+                        height: image.height,
+                        rgba: Arc::from(image.rgba.as_slice()),
+                    });
+                }
+            }
+            return self.sync_audio();
         };
         renderer.check_gpu()?;
         renderer.set_virtual_size(
@@ -884,7 +1098,7 @@ impl HostRuntime {
         #[cfg(console_backend)]
         renderer.render(self.hidpi_text)?;
         #[cfg(not(console_backend))]
-        if renderer.needs_present() && renderer.render_frame(self.hidpi_text)? {
+        if !renderer.external_target() && renderer.needs_present() && renderer.render_frame(self.hidpi_text)? {
             self.runtime.api.draw_result.account_for_present_wait(renderer.present_wait());
         }
         #[cfg(target_os = "vita")]
@@ -1692,6 +1906,35 @@ mod tests {
         assert_eq!(restarted.api.available_display_size(), (1920, 1080));
         drop(restarted);
         drop(host);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(fd_policy)]
+    fn embedded_reopens_native_user_data_and_preserves_logical_pointer_coordinates() {
+        let (root, initial) = minimal_host("embedded");
+        drop(initial);
+        let config = HostConfig::new(root.join("resource"), root.join("user"));
+        let mut host = HostRuntime::create_embedded(config.clone()).unwrap();
+        host.resize_surface(320, 180).unwrap();
+        host.input(1, 300.0, 160.0, 0, 0.0).unwrap();
+        assert!(matches!(host.input_queue.pop_front(), Some(RuntimeInputEvent::MouseMove { x: 300.0, y: 160.0 })));
+        host.scope(|h| {
+            h.runtime.vm.global_user_data[123] = 0x5a;
+            h.runtime.api.window_outer_position = (31, 42);
+            assert!(h.runtime.vm.save_global_user_data(&mut h.runtime.api));
+        });
+        drop(host);
+        let mut reopened = HostRuntime::create_embedded(config).unwrap();
+        reopened.scope(|h| {
+            // Window coordinates are validated against the current monitor.
+            h.runtime.api.monitor_rects.push([0, 0, 1920, 1080]);
+            let saved = h.runtime.vm.load_global_user_data(&mut h.runtime.api).unwrap();
+            assert_eq!(saved.status, 0);
+            assert_eq!(h.runtime.vm.global_user_data[123], 0x5a);
+            assert_eq!((saved.window_x, saved.window_y), (31, 42));
+        });
+        drop(reopened);
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -443,7 +443,7 @@ pub(crate) fn read_runtime_bytes(
         }
         // Native file reads share the user-data aliases used by writes,
         // existence and size queries. Original installed saves stay separate.
-        let file = super::file_policy::user_data_alias(&scoped_name(archive, file)?);
+        let file = policy.user_path(&scoped_name(archive, file)?);
         let file = file.as_str();
         match policy.read_loose(file) {
             Ok(bytes) => return Some(bytes),
@@ -507,7 +507,7 @@ pub(crate) fn read_runtime_movie_bytes(
             }
             // Fall through to policy-authorized read for loose/aliased files,
             // trying streaming archive slice when no loose file matches.
-            let scoped = super::file_policy::user_data_alias(&scoped_name(archive, file)?);
+            let scoped = policy.user_path(&scoped_name(archive, file)?);
             let scoped_str = scoped.as_str();
             match policy.read_loose(scoped_str) {
                 Ok(bytes) => return Some(super::MovieBytes::from_vec(bytes)),

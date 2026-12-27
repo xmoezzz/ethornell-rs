@@ -1299,7 +1299,7 @@ pub(super) fn is_runtime_executable(root: &std::path::Path, name: &str) -> bool 
 
 fn read_executable(
     root: &std::path::Path,
-    policy: Option<&file_policy::FilePolicy>,
+    policy: Option<&file_policy::SessionPolicy>,
     name: &str,
     remaining: u64,
 ) -> Option<Vec<u8>> {
@@ -1317,7 +1317,7 @@ fn read_executable(
     (bytes.len() as u64 <= remaining).then_some(bytes)
 }
 
-fn executable_names(root: &Path, policy: Option<&file_policy::FilePolicy>) -> Vec<String> {
+fn executable_names(root: &Path, policy: Option<&file_policy::SessionPolicy>) -> Vec<String> {
     let mut names = if let Some(policy) = policy {
         policy
             .enumerate("bgi-resource/*.exe", false, 16, false)

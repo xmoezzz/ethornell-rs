@@ -1450,7 +1450,7 @@ fn discover_native_cd_audio_tracks(
                 continue;
             };
             let bytes = if let Some(policy) = file_policy::active() {
-                let Some(rel) = path.strip_prefix(&policy.resource).ok() else {
+                let Some(rel) = path.strip_prefix(policy.resource()).ok() else {
                     continue;
                 };
                 policy.read_resource(&rel.to_string_lossy(), 128 * 1024 * 1024)

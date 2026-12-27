@@ -39,6 +39,7 @@ pub(crate) type WriterLock = std::fs::File;
 #[cfg(hosted_files)]
 pub(crate) type WriterLock = ();
 
+#[cfg(not(hosted_files))]
 #[derive(Clone, Debug)]
 pub(crate) struct FilePolicy {
     #[cfg(all(fd_policy, any(feature="nfs",feature="smb")))]
@@ -49,26 +50,102 @@ pub(crate) struct FilePolicy {
     resource_dir: std::sync::Arc<std::fs::File>,
     #[cfg(fd_policy)]
     user_dir: std::sync::Arc<std::fs::File>,
-    #[cfg(hosted_files)]
-    hosted: std::sync::Arc<hosted::HostedRoots>,
 }
-#[cfg(hosted_files)]
 pub mod hosted;
-thread_local! { static ACTIVE: RefCell<Option<FilePolicy>> = const { RefCell::new(None) }; }
-pub(crate) fn active() -> Option<FilePolicy> {
+#[cfg(hosted_files)]
+pub(crate) use hosted::VirtualPolicy as FilePolicy;
+
+#[derive(Clone, Debug)]
+pub(crate) enum SessionPolicy {
+    Platform(FilePolicy),
+    Injected(hosted::VirtualPolicy),
+}
+
+impl From<FilePolicy> for SessionPolicy {
+    fn from(policy: FilePolicy) -> Self {
+        Self::Platform(policy)
+    }
+}
+
+// Both backends enforce the same scoped file API. No process-global
+// registration is needed when a host supplies files for a session.
+macro_rules! route {
+    ($name:ident($($arg:ident: $ty:ty),*) -> $result:ty) => {
+        pub(crate) fn $name(&self, $($arg: $ty),*) -> $result {
+            match self {
+                Self::Platform(p) => p.$name($($arg),*),
+                Self::Injected(p) => p.$name($($arg),*),
+            }
+        }
+    };
+}
+
+impl SessionPolicy {
+    pub(crate) fn user_path(&self, name: &str) -> String {
+        match self {
+            #[cfg(not(hosted_files))]
+            Self::Platform(_) => user_data_alias(name),
+            #[cfg(hosted_files)]
+            Self::Platform(p) => p.user_path(name),
+            Self::Injected(p) => p.user_path(name),
+        }
+    }
+
+    pub(crate) fn resource(&self) -> &Path {
+        match self {
+            Self::Platform(p) => &p.resource,
+            Self::Injected(p) => &p.resource,
+        }
+    }
+
+    pub(crate) fn lock_writer(&self) -> io::Result<Option<WriterLock>> {
+        match self {
+            Self::Platform(p) => p.lock_writer().map(Some),
+            Self::Injected(_) => Ok(None),
+        }
+    }
+
+    pub(crate) fn write_profile_cache(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        match self {
+            #[cfg(not(hosted_files))]
+            Self::Platform(p) => p.atomic_write(name, bytes),
+            #[cfg(hosted_files)]
+            Self::Platform(p) => p.write_profile_cache(name, bytes),
+            Self::Injected(p) => p.write_profile_cache(name, bytes),
+        }
+    }
+
+    route!(validate_resource_tree() -> io::Result<()>);
+    route!(open_manager_with_encoding(encoding: &'static encoding_rs::Encoding) -> crate::core::Result<crate::archive::ResourceManager>);
+    route!(read_resource(name: &str, limit: u64) -> io::Result<Vec<u8>>);
+    route!(metadata(name: &str) -> Option<PolicyMetadata>);
+    route!(user_metadata(name: &str) -> Option<PolicyMetadata>);
+    route!(read_loose(name: &str) -> io::Result<Vec<u8>>);
+    route!(enumerate(pattern: &str, recursive: bool, max_count: usize, directories: bool) -> io::Result<Vec<String>>);
+    route!(enumerate_user(pattern: &str, recursive: bool, max_count: usize, directories: bool) -> io::Result<Vec<String>>);
+    route!(create_directory(name: &str) -> io::Result<()>);
+    route!(probe_writable(name: &str) -> io::Result<()>);
+    route!(rename(from: &str, to: &str) -> io::Result<()>);
+    route!(delete(name: &str) -> io::Result<()>);
+    route!(read_user(name: &str) -> io::Result<Vec<u8>>);
+    route!(atomic_write(name: &str, bytes: &[u8]) -> io::Result<()>);
+}
+
+thread_local! { static ACTIVE: RefCell<Option<SessionPolicy>> = const { RefCell::new(None) }; }
+pub(crate) fn active() -> Option<SessionPolicy> {
     ACTIVE.with(|p| p.borrow().clone())
 }
 pub(crate) fn restricted() -> bool {
     ACTIVE.with(|p| p.borrow().is_some())
 }
-pub(crate) fn scope<T>(policy: &FilePolicy, f: impl FnOnce() -> T) -> T {
-    struct Restore(Option<FilePolicy>);
+pub(crate) fn scope<T>(policy: &(impl Clone + Into<SessionPolicy>), f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<SessionPolicy>);
     impl Drop for Restore {
         fn drop(&mut self) {
             ACTIVE.with(|p| *p.borrow_mut() = self.0.take());
         }
     }
-    let _restore = Restore(ACTIVE.with(|p| p.replace(Some(policy.clone()))));
+    let _restore = Restore(ACTIVE.with(|p| p.replace(Some(policy.clone().into()))));
     f()
 }
 fn relative(name: &str) -> Option<PathBuf> {

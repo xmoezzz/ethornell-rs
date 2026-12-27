@@ -1359,6 +1359,11 @@ pub fn parse_bp_program_with_abi(
     }
 }
 
+/// Test a loose BP image using the native loader's header rules.
+pub fn is_declared_bp_image(bytes: &[u8]) -> bool {
+    declared_bp_image(bytes).is_some()
+}
+
 /// The available image bytes and the size advertised to the native loader.
 fn declared_bp_image(buf: &[u8]) -> Option<(CodeRange, u32)> {
     let header = buf.get(..8)?;

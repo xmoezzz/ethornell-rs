@@ -1,12 +1,8 @@
 use crate::core::{EthornellError, Result};
 use kira::dsp::Frame;
 use kira::manager::backend::Backend;
-#[cfg(not(any(target_arch = "wasm32", target_os = "vita", target_os = "horizon", target_os = "android", target_os = "ios")))]
-use kira::manager::backend::DefaultBackend;
-#[cfg(any(
-    target_os = "android", target_os = "ios",
-    all(test, not(any(target_arch = "wasm32", target_os = "vita", target_os = "horizon")))
-))]
+#[cfg(all(feature = "device-audio", any(target_os = "android", target_os = "ios",
+    all(test, not(any(target_arch = "wasm32", target_os = "vita", target_os = "horizon"))))))]
 mod mobile_output;
 
 #[cfg(any(target_arch = "wasm32", target_os = "vita", target_os = "horizon"))]
@@ -15,13 +11,9 @@ mod resample;
 mod wave_master;
 #[cfg(not(target_arch = "wasm32"))]
 mod streamed;
-/// Desktop/mobile use cpal; web and native consoles pull the shared mixer.
-#[cfg(not(any(target_arch = "wasm32", target_os = "vita", target_os = "horizon", target_os = "android", target_os = "ios")))]
-pub type PlatformBackend = DefaultBackend;
-#[cfg(any(target_os = "android", target_os = "ios"))]
-pub type PlatformBackend = mobile_output::MobileOutput;
-#[cfg(any(target_arch = "wasm32", target_os = "vita", target_os = "horizon"))]
-pub type PlatformBackend = pump::PumpBackend;
+
+mod output;
+pub use output::PlatformBackend;
 use kira::manager::{AudioManager, AudioManagerSettings};
 #[cfg(not(target_arch = "wasm32"))]
 use kira::sound::streaming::{StreamingSoundData, StreamingSoundHandle, StreamingSoundSettings};
@@ -159,14 +151,18 @@ impl AudioSystem {
     /// mobile route change the host freezes VM time instead of filling command
     /// queues or restarting the game. Mixer channels and seeks stay intact.
     pub fn output_ready(&mut self) -> Result<bool> {
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        {
-            self.manager.backend_mut().ready().map_err(EthornellError::Other)
-        }
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        {
-            Ok(true)
-        }
+        self.manager.backend_mut().ready().map_err(EthornellError::Other)
+    }
+
+    pub(crate) fn for_host() -> Result<Self> {
+        Self::with_settings(AudioManagerSettings {
+            backend_settings: output::Output::Pcm,
+            ..Default::default()
+        })
+    }
+
+    pub(crate) fn mix_pcm(&mut self, count: usize, samples: &mut Vec<[f32; 2]>) -> Result<()> {
+        self.manager.backend_mut().mix(count, samples).map_err(EthornellError::Other)
     }
 
     pub fn new() -> Result<Self> {
@@ -942,6 +938,22 @@ mod tests {
 
     fn start_tone(audio: &mut AudioSystem<MockBackend>, channel: i32) {
         audio.start_static_sound(channel, tone_data()).unwrap();
+    }
+
+    #[test]
+    fn embedded_mixers_keep_audio_separate_even_with_device_features() {
+        let mut first = AudioSystem::for_host().unwrap();
+        let mut second = AudioSystem::for_host().unwrap();
+        first.start_static_sound(1, tone_data()).unwrap();
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        first.mix_pcm(768, &mut a).unwrap();
+        second.mix_pcm(768, &mut b).unwrap();
+        assert!(a.iter().any(|sample| sample[0] > 0.0));
+        assert_eq!(b, vec![[0.0, 0.0]; 768]);
+        drop(second);
+        first.mix_pcm(768, &mut a).unwrap();
+        assert!(a[768..].iter().any(|sample| sample[1] > 0.0));
     }
 
     #[test]

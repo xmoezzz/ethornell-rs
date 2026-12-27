@@ -3,15 +3,28 @@
 //! BGI virtual machine and resource codecs for standalone and embedded hosts.
 //!
 //! The default build exposes the VM, script formats, archives and image codecs.
-//! Enable `runtime` for game sessions, rendering and audio. Each platform feature
-//! (`desktop`, `mobile`, `web` or `console`) also enables `runtime`.
+//! Enable `embedded` for host-driven sessions, rendering and PCM output.
+//! The `runtime` feature also enables device audio and Flash.
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "embedded")]
 pub mod audio;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "embedded")]
 pub mod render;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "embedded")]
 pub mod runtime;
+
+#[cfg(feature = "embedded")]
+pub use runtime::{HostConfig, HostEvent, HostFrame, HostRuntime};
+
+/// Recognize the untagged bootstrap or a supported publisher language variant.
+pub fn is_bootstrap_archive(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name == "system.arc" || (name.starts_with("system.")
+        && name.matches('.').count() == 2
+        && archive::ResourceManager::is_language_tagged_archive(&name))
+}
+
+pub use script::is_declared_bp_image as is_bootstrap_image;
 #[cfg(feature = "mobile")]
 pub mod mobile;
 #[cfg(all(feature = "web", target_arch = "wasm32", target_os = "unknown"))]

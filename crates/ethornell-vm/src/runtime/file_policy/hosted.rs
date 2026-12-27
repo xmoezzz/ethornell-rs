@@ -1,17 +1,17 @@
-//! Policy roots handed over by the host, for targets without directory
-//! descriptors: the web page passes the picked game folder as
+//! Each embedded session can supply its own file roots.
+//! The web page passes the picked game folder as
 //! [`ResourceFiles`] (read in place, never copied), the consoles their game
 //! directory. User data lives in memory and every change goes to
 //! [`UserStore`], which the host persists. Names resolve as
 //! in the Unix policy: `bgi-resource/` and `bgi-user/` select a root, a bare
 //! name tries the user root and then the resource root, and components match
 //! ignoring ASCII case.
-use super::{FilePolicy, PolicyMetadata, WriterLock, relative, user_data_alias};
+use super::{PolicyMetadata, relative, user_data_alias};
 use crate::archive::ArchiveSource;
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 /// The picked game folder.
 pub trait ResourceFiles: Send + Sync {
@@ -20,28 +20,43 @@ pub trait ResourceFiles: Send + Sync {
     fn open(&self, path: &str) -> io::Result<Box<dyn ArchiveSource>>;
 }
 
-/// Receives every change to user data, so the page can persist it.
+/// Receives changes to user data for the host to persist.
 pub trait UserStore: Send + Sync {
+    /// Redirect native user-file operations under the install root into
+    /// this private store, including games with custom save directories.
+    /// Direct resource reads always use the original resource provider.
+    fn overlay_install_root(&self) -> bool {
+        false
+    }
+
     /// `None` deletes the file.
     fn persist(&self, path: &str, bytes: Option<&[u8]>);
 
+    /// Override this to propagate storage errors to the game.
+    fn try_persist(&self, path: &str, bytes: Option<&[u8]>) -> io::Result<()> {
+        self.persist(path, bytes);
+        Ok(())
+    }
+
     /// Report an optional cache write separately from required save writes.
     fn persist_cache(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
-        self.persist(path, Some(bytes));
-        Ok(())
+        self.try_persist(path, Some(bytes))
     }
 }
 
+#[cfg(hosted_files)]
 struct Backend {
     resources: Arc<dyn ResourceFiles>,
     store: Arc<dyn UserStore>,
     initial_user_files: Mutex<Vec<(String, Vec<u8>)>>,
 }
 
-static BACKEND: OnceLock<Backend> = OnceLock::new();
+#[cfg(hosted_files)]
+static BACKEND: std::sync::OnceLock<Backend> = std::sync::OnceLock::new();
 
 /// Installs the roots of this page's session (first call wins);
 /// `user_files` are the saves the page restored from its storage.
+#[cfg(hosted_files)]
 pub fn install(
     resources: Arc<dyn ResourceFiles>,
     store: Arc<dyn UserStore>,
@@ -127,6 +142,7 @@ impl<F> Tree<F> {
 pub(crate) struct HostedRoots {
     resources: Arc<dyn ResourceFiles>,
     store: Arc<dyn UserStore>,
+    overlay_install_root: bool,
     resource_tree: Tree<u64>,
     user_tree: Mutex<Tree<Vec<u8>>>,
 }
@@ -206,7 +222,7 @@ impl HostedRoots {
                 let mut bytes = Vec::new();
                 self.resources
                     .open(actual)?
-                    .take(limit + 1)
+                    .take(limit.saturating_add(1))
                     .read_to_end(&mut bytes)?;
                 if bytes.len() as u64 > limit {
                     return Err(budget());
@@ -229,8 +245,16 @@ impl HostedRoots {
 
     /// The user-root name for a write: never the resource root, and with
     /// its parent directory present (created when `create`).
+    fn user_path(&self, name: &str) -> String {
+        let path = user_data_alias(name);
+        if self.overlay_install_root && let Some(rest) = path.strip_prefix("bgi-resource/") {
+            return format!("bgi-user/{rest}");
+        }
+        path
+    }
+
     fn user_target(&self, name: &str, create: bool) -> io::Result<(String, String)> {
-        let normalized = user_data_alias(name);
+        let normalized = self.user_path(name);
         if normalized.starts_with("bgi-resource/") {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
@@ -298,7 +322,15 @@ impl HostedRoots {
     }
 }
 
-impl FilePolicy {
+#[derive(Debug, Clone)]
+pub(crate) struct VirtualPolicy {
+    pub resource: std::path::PathBuf,
+    pub user: std::path::PathBuf,
+    hosted: Arc<HostedRoots>,
+}
+
+impl VirtualPolicy {
+    #[cfg(hosted_files)]
     pub fn new(resource: &Path, user: &Path) -> io::Result<Self> {
         let backend = BACKEND.get().ok_or_else(|| {
             io::Error::new(
@@ -306,14 +338,24 @@ impl FilePolicy {
                 "host_policy:101:0 no hosted file roots",
             )
         })?;
+        let files = std::mem::take(&mut *backend.initial_user_files.lock().unwrap());
+        Self::from_storage(resource, user, backend.resources.clone(), backend.store.clone(), files)
+    }
+
+    pub(crate) fn from_storage(
+        resource: &Path,
+        user: &Path,
+        resources: Arc<dyn ResourceFiles>,
+        store: Arc<dyn UserStore>,
+        initial: Vec<(String, Vec<u8>)>,
+    ) -> io::Result<Self> {
         let mut resource_tree = Tree::default();
-        for (path, len) in backend.resources.list() {
+        for (path, len) in resources.list() {
             if key_of(&path).is_ok() {
                 resource_tree.insert(&path, len);
             }
         }
         let mut user_tree = Tree::default();
-        let initial = std::mem::take(&mut *backend.initial_user_files.lock().unwrap());
         for (path, bytes) in initial {
             if key_of(&path).is_ok() {
                 user_tree.insert(&path, bytes);
@@ -323,14 +365,16 @@ impl FilePolicy {
             resource: resource.to_path_buf(),
             user: user.to_path_buf(),
             hosted: Arc::new(HostedRoots {
-                resources: backend.resources.clone(),
-                store: backend.store.clone(),
+                overlay_install_root: store.overlay_install_root(),
+                resources,
+                store,
                 resource_tree,
                 user_tree: Mutex::new(user_tree),
             }),
         })
     }
-    pub fn lock_writer(&self) -> io::Result<WriterLock> {
+    #[cfg(hosted_files)]
+    pub fn lock_writer(&self) -> io::Result<()> {
         Ok(())
     }
     pub fn validate_resource_tree(&self) -> io::Result<()> {
@@ -390,8 +434,12 @@ impl FilePolicy {
             .metadata_in(Root::User, &key)
             .or_else(|| self.hosted.metadata_in(Root::Resource, &key))
     }
+    pub(crate) fn user_path(&self, name: &str) -> String {
+        self.hosted.user_path(name)
+    }
+
     pub fn user_metadata(&self, name: &str) -> Option<PolicyMetadata> {
-        self.metadata(&user_data_alias(name))
+        self.metadata(&self.user_path(name))
     }
     pub fn enumerate_user(
         &self,
@@ -400,7 +448,7 @@ impl FilePolicy {
         max_count: usize,
         directories: bool,
     ) -> io::Result<Vec<String>> {
-        self.enumerate(&user_data_alias(pattern), recursive, max_count, directories)
+        self.enumerate(&self.user_path(pattern), recursive, max_count, directories)
     }
     pub fn read_loose(&self, name: &str) -> io::Result<Vec<u8>> {
         let normalized = name.replace('\\', "/");
@@ -476,7 +524,7 @@ impl FilePolicy {
         Ok(())
     }
     pub fn probe_writable(&self, name: &str) -> io::Result<()> {
-        let normalized = user_data_alias(name);
+        let normalized = self.hosted.user_path(name);
         if normalized.starts_with("bgi-resource/") {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
@@ -505,9 +553,13 @@ impl FilePolicy {
             .user_tree
             .lock()
             .map_err(|_| io::Error::other("user tree"))?;
-        let (_, bytes) = tree.files.remove(&from_key).ok_or_else(not_found)?;
-        self.hosted.store.persist(&from_actual, None);
-        self.hosted.store.persist(&to_actual, Some(&bytes));
+        let (_, bytes) = tree.files.get(&from_key).ok_or_else(not_found)?;
+        if from_key == to_key {
+            return Ok(());
+        }
+        self.hosted.store.try_persist(&to_actual, Some(bytes))?;
+        self.hosted.store.try_persist(&from_actual, None)?;
+        let (_, bytes) = tree.files.remove(&from_key).unwrap();
         tree.files.insert(to_key, (to_actual, bytes));
         Ok(())
     }
@@ -518,8 +570,11 @@ impl FilePolicy {
             .user_tree
             .lock()
             .map_err(|_| io::Error::other("user tree"))?;
-        tree.files.remove(&key).ok_or_else(not_found)?;
-        self.hosted.store.persist(&actual, None);
+        if !tree.files.contains_key(&key) {
+            return Err(not_found());
+        }
+        self.hosted.store.try_persist(&actual, None)?;
+        tree.files.remove(&key);
         Ok(())
     }
     pub fn read_user(&self, name: &str) -> io::Result<Vec<u8>> {
@@ -528,8 +583,7 @@ impl FilePolicy {
     }
     pub fn atomic_write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         self.write_user_file(name, bytes, |store, path| {
-            store.persist(path, Some(bytes));
-            Ok(())
+            store.try_persist(path, Some(bytes))
         })
     }
 
@@ -558,5 +612,58 @@ impl FilePolicy {
         persist(self.hosted.store.as_ref(), &actual)?;
         tree.files.insert(key, (actual, bytes.to_vec()));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Files(bool);
+    impl ResourceFiles for Files {
+        fn list(&self) -> Vec<(String, u64)> {
+            vec![("Custom/slot".to_owned(), 4)]
+        }
+
+        fn open(&self, _: &str) -> io::Result<Box<dyn ArchiveSource>> {
+            unreachable!("the save overlay must never open a game file")
+        }
+    }
+
+    impl UserStore for Files {
+        fn overlay_install_root(&self) -> bool {
+            self.0
+        }
+
+        fn persist(&self, path: &str, bytes: Option<&[u8]>) {
+            assert_eq!(path, "Custom/slot");
+            assert_eq!(bytes, Some(&b"private"[..]));
+        }
+    }
+
+    #[test]
+    fn embedded_optional_overlay_keeps_installed_resources_separate() {
+        let policy = |enabled| {
+            let files = Arc::new(Files(enabled));
+            VirtualPolicy::from_storage(
+                Path::new("game"),
+                Path::new("user"),
+                files.clone(),
+                files,
+                Vec::new(),
+            )
+            .unwrap()
+        };
+        let path = "bgi-resource/Custom/slot";
+        let overlay = policy(true);
+        let normal = policy(false);
+        overlay.atomic_write(path, b"private").unwrap();
+        assert_eq!(overlay.read_user(path).unwrap(), b"private");
+        assert_eq!(overlay.read_loose(&overlay.user_path(path)).unwrap(), b"private");
+        assert_eq!(overlay.metadata(path).unwrap().len, 4);
+        assert_eq!(overlay.user_metadata(path).unwrap().len, 7);
+        assert!(overlay.atomic_write("bgi-resource/../slot", b"x").is_err());
+        assert!(normal.atomic_write(path, b"private").is_err());
+        assert!(normal.read_user("Custom/slot").is_err());
     }
 }

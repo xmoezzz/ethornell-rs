@@ -47,8 +47,7 @@ mod script_api_profile;
 mod version_graph;
 mod frame_presenter;
 mod presentation;
-/// File roots for hosts without directory descriptors (web, consoles).
-#[cfg(hosted_files)]
+/// Resource and save providers for embedded sessions, web and consoles.
 pub use file_policy::hosted as hosted_files;
 mod dc_cache;
 mod dialog_protocol;
@@ -60,9 +59,9 @@ mod font_transform;
 mod game_font;
 mod graph_defaults;
 mod graph_effect;
-#[cfg(not(any(target_os = "vita", target_os = "horizon")))]
+#[cfg(all(feature = "flash", not(any(target_os = "vita", target_os = "horizon"))))]
 mod graph_flash;
-#[cfg(any(target_os = "vita", target_os = "horizon"))]
+#[cfg(any(not(feature = "flash"), target_os = "vita", target_os = "horizon"))]
 #[path = "graph_flash_console.rs"]
 mod graph_flash;
 mod graph_group;
@@ -76,7 +75,7 @@ mod host_dialog;
 mod host_installer;
 mod wave_master_installer;
 pub mod host_runtime;
-pub use host_runtime::{HostConfig, HostEvent, HostRuntime};
+pub use host_runtime::{HostConfig, HostEvent, HostFrame, HostRuntime};
 mod input_state;
 pub mod launcher_settings;
 #[cfg(all(target_os = "macos", feature = "desktop"))]
@@ -1277,6 +1276,8 @@ struct RuntimeTraceApi {
     display_mode_limit: usize,
     /// dword_506B88 / dword_518614: the Sys80:60 size index and pixel mode.
     display_size_index: i32,
+    /// Embedded sessions report the game canvas as the available display.
+    virtual_display: bool,
     /// GetAdapterDisplayMode width/height (dword_5177C0/C4); 0 when unknown.
     desktop_display_size: (u32, u32),
     /// The renderer adapter's description (Sys81:0B); empty headless.
@@ -1826,6 +1827,7 @@ impl RuntimeTraceApi {
             ].get(i).copied().flatten()),
             display_mode_limit: 8,
             display_size_index: 2,
+            virtual_display: false,
             desktop_display_size: (0, 0),
             display_adapter_description: String::new(),
             monitor_rects: Vec::new(),
@@ -4776,6 +4778,9 @@ impl RuntimeTraceApi {
     /// Returning zero makes scripts exhaust their resolution choices and can
     /// select an unrelated legacy mode. Do not constrain Sys80:60 mode changes.
     fn available_display_size(&self) -> (u32, u32) {
+        if self.virtual_display {
+            return (self.screen_width.max(1) as u32, self.screen_height.max(1) as u32);
+        }
         match self.desktop_display_size {
             (width, height) if width > 0 && height > 0 => (width, height),
             _ if self.window_surface_width > 0 && self.window_surface_height > 0 => (
@@ -11013,6 +11018,7 @@ impl RuntimeEngine {
         engine.api.window_surface_width = self.api.window_surface_width;
         engine.api.window_surface_height = self.api.window_surface_height;
         engine.api.desktop_display_size = self.api.desktop_display_size;
+        engine.api.virtual_display = self.api.virtual_display;
         engine.api.display_adapter_description = std::mem::take(&mut self.api.display_adapter_description);
         engine.api.next_graph_image_revision = self.api.next_graph_image_revision;
         #[cfg(all(target_os = "macos", feature = "desktop"))]
@@ -25899,7 +25905,7 @@ impl crate::SysApi for RuntimeTraceApi {
 
     fn read_disk_file(&mut self, path: &str) -> Option<Vec<u8>> {
         if let Some(policy) = file_policy::active() {
-            return policy.read_loose(&file_policy::user_data_alias(path)).ok();
+            return policy.read_loose(&policy.user_path(path)).ok();
         }
         let host = find_runtime_file_from_root(&self.manager, &self.native_root, "", path)?;
         host.is_file().then(|| std::fs::read(&host).ok()).flatten()

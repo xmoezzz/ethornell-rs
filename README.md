@@ -4,7 +4,8 @@ A Rust implementation of the Ethornell / BURIKO General Interpreter (BGI)
 for playing visual novels.
 
 [Download a release](https://github.com/xmoezzz/ethornell-rs/releases) ·
-[Platform setup and build instructions](platform/README.md)
+[Platform setup and build instructions](platform/README.md) ·
+[Embed the engine](crates/ethornell-vm/EMBEDDING.md)
 
 | Desktop · Title screen | Desktop · Dialogue | Web · Chrome |
 |:---:|:---:|:---:|

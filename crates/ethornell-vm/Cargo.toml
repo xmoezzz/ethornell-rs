@@ -10,21 +10,24 @@ erasing_op = "allow"
 
 [features]
 default = []
-runtime = [
+runtime = ["embedded", "device-audio", "flash"]
+device-audio = ["embedded", "dep:cpal", "kira/cpal"]
+flash = ["embedded", "dep:ruffle_core", "dep:ruffle_render_wgpu"]
+embedded = [
     "dep:serde_json", "dep:toml_edit", "dep:pelite", "dep:libc", "dep:getrandom",
     "dep:na_mpeg2_decoder", "dep:rusty_vp9", "dep:rusty_av1d", "dep:rust_h264",
     "dep:rff-core", "dep:rff-format", "dep:rff-format-mp4",
     "dep:ab_glyph", "dep:ttf-parser", "dep:bytemuck", "dep:pollster",
-    "dep:wgpu", "dep:raw-window-handle", "dep:ruffle_core", "dep:ruffle_render_wgpu",
-    "dep:kira", "dep:symphonia", "dep:cpal", "dep:core-foundation",
+    "dep:wgpu", "dep:raw-window-handle",
+    "dep:kira", "dep:symphonia", "dep:core-foundation",
     "dep:objc2-core-graphics", "dep:objc2-quartz-core", "dep:web-sys", "dep:vitasdk-sys",
 ]
 desktop = ["runtime", "dep:winit", "dep:arboard", "image/ico", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
 mobile = ["runtime", "dep:jni", "dep:ndk-context"]
-web = ["runtime", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys"]
-console = ["runtime"]
-nfs = ["runtime", "dep:game-network", "game-network/nfs"]
-smb = ["runtime", "dep:game-network", "game-network/smb"]
+web = ["embedded", "flash", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys"]
+console = ["embedded"]
+nfs = ["embedded", "dep:game-network", "game-network/nfs"]
+smb = ["embedded", "dep:game-network", "game-network/smb"]
 
 [dependencies]
 byteorder = "1"
@@ -58,7 +61,7 @@ symphonia = { version = "0.5.5", default-features = false, features = ["mp2", "a
 winit = { version = "0.31.0-beta.3", optional = true }
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"], optional = true }
 raw-window-handle = { version = "0.6", optional = true }
-kira = { version = "0.8", optional = true }
+kira = { version = "0.8", optional = true, default-features = false, features = ["mp3", "ogg", "flac", "wav"] }
 getrandom = { version = "0.3", optional = true }
 ruffle_core = { git = "https://github.com/ruffle-rs/ruffle.git", rev = "f64085ef12bd3c01995105c5ca20fee310fc6d87", features = ["default_font", "lzma", "mp3", "aac", "nellymoser"], optional = true }
 ruffle_render_wgpu = { git = "https://github.com/ruffle-rs/ruffle.git", rev = "f64085ef12bd3c01995105c5ca20fee310fc6d87", optional = true }
@@ -102,3 +105,7 @@ objc2-foundation = { version = "0.3", optional = true, default-features = false,
 
 [dev-dependencies]
 serde_json = "1"
+
+[[example]]
+name = "embedded"
+required-features = ["embedded"]

@@ -202,7 +202,15 @@ impl CpuPresenter {
         &mut self,
         api: &mut RuntimeTraceApi,
     ) -> &snapshot::RuntimeFrameComposition {
+        self.frame_with_change(api).0
+    }
+
+    pub(super) fn frame_with_change(
+        &mut self,
+        api: &mut RuntimeTraceApi,
+    ) -> (&snapshot::RuntimeFrameComposition, bool) {
         let plan = self.schedule.plan(api);
+        let changed = plan.present;
         if plan.present {
             api.performance_profile.begin();
         }
@@ -222,7 +230,7 @@ impl CpuPresenter {
             self.schedule.commit(plan);
             api.performance_profile.end(true);
         }
-        self.output().expect("initial presentation")
+        (self.output().expect("initial presentation"), changed)
     }
 
     pub(super) fn output(&self) -> Option<&snapshot::RuntimeFrameComposition> {

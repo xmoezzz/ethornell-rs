@@ -121,7 +121,7 @@ impl Fingerprint {
 }
 
 enum ProfileCache {
-    Hosted(file_policy::FilePolicy),
+    Hosted(file_policy::SessionPolicy),
     Desktop(PathBuf),
 }
 
@@ -169,10 +169,7 @@ impl ProfileCache {
         let contents = format!("api-set = \"{api_set}\"\n");
         let root = match self {
             Self::Hosted(policy) => {
-                #[cfg(hosted_files)]
                 return policy.write_profile_cache(name, contents.as_bytes());
-                #[cfg(not(hosted_files))]
-                return policy.atomic_write(name, contents.as_bytes());
             }
             Self::Desktop(root) => root,
         };
