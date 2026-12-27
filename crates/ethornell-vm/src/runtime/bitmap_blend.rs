@@ -373,6 +373,93 @@ pub(crate) fn blit_copy(
     }
 }
 
+/// WaveMaster 402A80's blend modes for the format-2 window bitmap.
+pub(crate) fn blit_wave_master_window(
+    destination: &mut DecodedImage,
+    source: &DecodedImage,
+    x: i32,
+    y: i32,
+    alpha_destination: bool,
+    mode: i32,
+    level: u32,
+) {
+    let mode = match (mode, level) {
+        (1, 0) => 0,
+        (0xf0, 0) => 0x80,
+        _ => mode,
+    };
+    // The fade kernels accept only source formats 0 and 1. Interpolation
+    // from a format-2 source is supported only into a format-1 destination.
+    if matches!(mode, 0xc0 | 0xc1)
+        || (mode == 0xf0 && alpha_destination)
+        || (mode == 1 && level == 256)
+    {
+        return;
+    }
+    if mode == 0x80 && alpha_destination {
+        copy(destination, source, x, y);
+        return;
+    }
+    for_each_pixel(destination, source, x, y, |source, destination| {
+        let alpha = u32::from(source[3]);
+        match mode {
+            0 | 1 if alpha == 0 => {}
+            0 if alpha == 255 => {
+                let channels = if alpha_destination { 4 } else { 3 };
+                destination[..channels].copy_from_slice(&source[..channels]);
+            }
+            0 | 1 => {
+                let mut source_weight = alpha * if mode == 0 { 256 } else { 256 - level };
+                let mut dest_weight = 65_536 - source_weight;
+                if alpha_destination {
+                    let dest_alpha = u32::from(destination[3]);
+                    let dest_coverage = (dest_weight * dest_alpha) >> 8;
+                    let coverage = source_weight + dest_coverage;
+                    if coverage == 0 {
+                        return;
+                    }
+                    source_weight = (source_weight << 16) / coverage;
+                    dest_weight = (dest_coverage << 16) / coverage;
+                    destination[3] = (coverage >> 8) as u8;
+                }
+                for lane in 0..3 {
+                    destination[lane] = ((u32::from(source[lane]) * source_weight
+                        + u32::from(destination[lane]) * dest_weight) >> 16) as u8;
+                }
+            }
+            2 => {
+                let contribution = alpha * level;
+                for lane in 0..3 {
+                    destination[lane] = destination[lane]
+                        .saturating_add(((u32::from(source[lane]) * contribution) >> 16) as u8);
+                }
+                if alpha_destination {
+                    destination[3] = destination[3].saturating_add((contribution >> 8) as u8);
+                }
+            }
+            0x40 if alpha == 255 || (level != 0 && alpha != 0) => {
+                if alpha_destination {
+                    destination[3] = 0;
+                } else {
+                    destination[..3].fill(0);
+                }
+            }
+            0x80 => {
+                for lane in 0..3 {
+                    destination[lane] = ((u32::from(source[lane]) * alpha) >> 8) as u8;
+                }
+            }
+            0xf0 => {
+                for lane in 0..3 {
+                    destination[lane] = ((u32::from(source[lane]) * (256 - level)
+                        + u32::from(destination[lane]) * level) >> 8) as u8;
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
 /// Mode 0xF0 with parameter `1..=255` (`sub_40BC10` -> `sub_40B4B0`).
 pub(crate) fn blit_interpolate(
     destination: &mut DecodedImage,

@@ -3,6 +3,32 @@
 use super::*;
 use crate::GraphApi;
 impl RuntimeTraceApi {
+    /// Build 265.5 401BC0 creates a format-3 bitmap at the source size.
+    pub(super) fn wave_master_grayscale_bitmap(
+        &mut self,
+        destination: i32,
+        source: i32,
+    ) -> crate::VmResult<()> {
+        target_checks::bitmap(destination)?;
+        let mut image = self.graph_bitmap_image(source).ok_or_else(|| {
+            crate::VmError::Runtime(format!("Missing WaveMaster bitmap {source}"))
+        })?;
+        let format = self.bitmap_formats.get(&source).copied();
+        for pixel in image.rgba.chunks_exact_mut(4) {
+            let luma = 77 * u32::from(pixel[0])
+                + 151 * u32::from(pixel[1])
+                + 28 * u32::from(pixel[2]);
+            let gray = match format {
+                Some(1) => (luma >> 8) as u8,
+                Some(2) => ((luma * u32::from(pixel[3])) >> 16) as u8,
+                _ => 0,
+            };
+            pixel.copy_from_slice(&[gray, gray, gray, 255]);
+        }
+        self.store_runtime_bitmap(destination, image, 3);
+        Ok(())
+    }
+
     pub(super) fn execute_bitmap_transform(
         &mut self,
         group: u8,

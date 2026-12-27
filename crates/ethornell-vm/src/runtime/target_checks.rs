@@ -1,7 +1,7 @@
 //! The BGI 1.622 argument validators (sub_4984C0..sub_4989C0): each one
 //! raises the script error sub_464C50 with the target's message.
 
-use crate::{VmError, VmResult};
+use crate::{NativeAbiProfile, VmError, VmResult};
 
 fn fail(message: String) -> VmResult<()> {
     Err(VmError::Runtime(message))
@@ -61,6 +61,15 @@ pub(crate) fn priority(value: i32) -> VmResult<()> {
         return fail(format!("無効なプライオリティ [ {value} ] が指定されました"));
     }
     Ok(())
+}
+
+pub(crate) fn graph_effect_mode(profile: NativeAbiProfile, value: i32) -> VmResult<()> {
+    if profile == NativeAbiProfile::WaveMaster
+        && !matches!(value, 0 | 1 | 2 | 0x40 | 0x80 | 0xC0 | 0xC1 | 0xF0)
+    {
+        return fail(format!("Invalid WaveMaster effect mode {value}"));
+    }
+    effect_mode(value)
 }
 
 /// sub_4987B0: the blend/effect modes 0..=9, 0x20..=0x27, 0x40, 0x41,

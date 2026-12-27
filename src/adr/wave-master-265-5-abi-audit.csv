@@ -1,0 +1,206 @@
+selector,handler_va,current_diagnostic_label,native_normal_inputs,native_immediate_outputs,rust_inputs,rust_immediate_outputs,stack_comparison,native_procedure,rust_abi_procedure_flag,syntactic_bp_call_sites,behavior_review,evidence_and_follow_up
+80:00,0x41AF80,Srand,1,0,1,0,matches,,false,1,wrapper reviewed with delegated behavior open,Seeds the CRT RNG with one cell.
+80:01,0x41AFA0,Rand,0,1,0,1,matches,,false,0,wrapper reviewed with delegated behavior open,One CRT rand call and one immediate result.
+80:02,0x41AFC0,RandMax,1,1,1,1,matches,,false,7,incompatible,One rand draw modulo limit masked to 15 bits. Rust uses three draws and a positive unmasked limit.
+80:04,0x41AFF0,GetTickCount,0,1,0,1,matches,,false,16,wrapper reviewed with delegated behavior open,Returns Win32 GetTickCount's DWORD. Exact origin and rollover depend on the port clock.
+80:08,0x41B010,ReadCursorPoint,0,2,0,2,matches,,false,0,wrapper reviewed with delegated behavior open,Writes cursor coordinates to a local POINT and pushes x then y.
+80:0C,0x41B050,GetLocalTime,1,0,1,0,matches,,false,0,wrapper reviewed with delegated behavior open,Resolves one guest pointer and calls GetLocalTime. Win32 SYSTEMTIME layout.
+80:10,0x41B070,ResetInputConfiguration,1,0,1,0,matches,,false,0,wrapper reviewed with delegated behavior open,Stores the input configuration value and clears input records.
+80:11,0x41B090,ReadKeyState,1,0,1,1,differs,,false,8,incompatible,"Stores input configuration at 4440F4 through 4142A0. No result, unlike the Rust key-state query."
+80:12,0x41B0B0,ReadInputState,1,0,1,1,differs,,false,0,incompatible,"Stores input configuration at 4440F8 through 414290. No result, unlike the Rust descriptor sum."
+80:13,0x41B0D0,GetInputMessageSerial,0,0,0,1,differs,,false,0,incompatible,Clears two fields in every input record through 414320. Does not push a serial number.
+80:14,0x41B0E0,SetInputMasterGate,1,1,1,0,differs,,false,24,incompatible,"Reads a zero-terminated DWORD descriptor list, sums the 414540 counters and pushes the sum."
+80:16,0x41B120,SampleConfiguredInput,0,0,0,0,matches,,false,1,wrapper reviewed with delegated behavior open,Samples configured input through 4142B0. No stack result.
+80:17,0x41B130,QueryConfiguredInputGate,0,1,0,1,matches,,false,9,wrapper reviewed with delegated behavior open,Pushes the state returned by 4148E0.
+80:18,0x41B150,RegisterInputScope,1,0,1,0,matches,,false,12,wrapper reviewed with delegated behavior open,"Forms a scope key with the input in the high byte, registers it and activates it."
+80:19,0x41B1A0,QueryAndUnregisterInputScope,1,0,1,0,matches,,false,12,wrapper reviewed with delegated behavior open,"Forms the same scope key, queries it and unregisters it."
+80:1A,0x41B1D0,QueryInputEventBits,2,1,2,1,matches,,false,0,profile path present without a parity claim,Consumes scope and descriptor and uses two different lookup predicates before consuming input state. Current profile routes both through the portable scoped query.
+80:1B,0x41B230,RegisterInputClassDescriptors,1,1,1,1,matches,,false,9,profile path present without a parity claim,Takes one scope and pushes the result of 414980. Current profile routes it to the event-bits query.
+80:1C,0x41B260,QueryInputClassLevel,1,1,1,1,matches,,false,1,profile path present without a parity claim,"Takes one key selector, invokes the Win32 key query and pushes its translated result."
+80:20,0x41B290,Alloc,1,1,1,1,matches,,false,2,wrapper reviewed with delegated behavior open,"Checks the requested size, allocates and pushes a guest pointer. Allocator details are below the wrapper."
+80:21,0x41B2D0,Free,1,1,1,1,matches,,false,2,wrapper reviewed with delegated behavior open,"Frees one guest allocation, errors on invalid release and pushes status."
+80:30,0x41B330,ReadFileBytes,3,1,3,1,matches,,false,1,wrapper reviewed with delegated behavior open,"Resolves destination, archive and filename and pushes the result of 4126D0."
+80:31,0x41B370,ReadFileRange,3,1,5,1,differs,,false,0,incompatible,Writes the supplied guest buffer to a named file through 4128D0. Pushes whether all requested bytes were written. Rust reads a file range.
+80:32,0x41B3B0,WriteFileBytes,2,1,3,1,differs,,false,1,incompatible,"Resolves archive/path and filename, calls DeleteFileA and pushes its Boolean result. Rust writes guest bytes to a file."
+80:34,0x41B420,FileExists,2,1,2,1,matches,,false,6,wrapper reviewed with delegated behavior open,Resolves archive and filename and pushes the result of 412FB0.
+80:35,0x41B450,GetFileSize,2,1,2,1,matches,,false,1,wrapper reviewed with delegated behavior open,Resolves archive and filename and pushes the result of 412D60.
+80:38,0x41B480,RegisterCompositeArchive,0,1,2,1,differs,,false,0,incompatible,Reads 256 bytes of Bgi.dat into the settings block and pushes success. Rust registers a composite archive.
+80:39,0x41B4D0,SetValidatedFileRoot,0,1,1,1,differs,,false,0,incompatible,Writes 256 bytes of the settings block to Bgi.dat and pushes success. Rust sets a validated root.
+80:3C,0x41B500,RequireResourceFile,3,1,3,1,matches,,false,1,wrapper reviewed with delegated behavior open,Three resolved strings reach the resource-file requirement service.
+80:3E,0x41B540,SetPrimaryRoot,1,1,1,1,matches,,false,0,wrapper reviewed with delegated behavior open,"Requires a directory via GetFileAttributesA, appends a backslash and pushes success."
+80:3F,0x41B5A0,ConfigureRemovableArchive,3,1,4,1,differs,,false,1,incompatible,Three resolved strings reach the removable-resource service. Rust consumes four cells.
+80:40,0x41B5E0,LoadProgramModule,2,1,2,1,matches,,false,69,wrapper reviewed with delegated behavior open,"Reads a module and appends it to the current thread's module chain, returning the module position."
+80:41,0x41B640,FreeLastProgramModule,0,1,0,1,matches,,false,69,wrapper reviewed with delegated behavior open,Removes the last module and pushes the remaining count. Deleting the main module is fatal.
+80:44,0x41B670,LoadProgramThread,5,1,5,1,matches,,false,13,wrapper reviewed with delegated behavior open,Resolves two names and consumes three thread region sizes before creating a child thread.
+80:45,0x41B6D0,RtcNoop,0,0,0,0,matches,,false,0,incompatible,Returns scheduler status 1. 41CE86 calls 40FC60 to unlink and free the current thread. Rust treats the selector as a no-op.
+80:48,0x41B6E0,ProgramPostMessage,2,0,2,0,matches,,false,0,wrapper reviewed with delegated behavior open,Validates the destination thread before appending a single message.
+80:49,0x41B730,ProgramReceiveMessage,1,1,1,1,matches,,false,0,wrapper reviewed with delegated behavior open,Resolves the output cell for a dequeued message and pushes a presence flag.
+80:4C,0x41B760,CurrentThreadId,0,1,0,1,matches,,false,2,targeted regression coverage,Returns the current thread ID from CThread+4. WaveMaster override is implemented and tested.
+80:4D,0x41B780,ProgramInvokeCallback,4,1,4,1,matches,,false,7,targeted regression coverage,"Validates the target thread, passes three cells to its active procedure and pushes presence. Tested in the port."
+80:50,0x41B7F0,SetSystemWaitState,1,0,1,0,matches,,false,6,wrapper reviewed with delegated behavior open,Writes the wait state and returns its scheduler status.
+80:54,0x41B810,WaitWndMsg,1,0,1,0,normal path matches; allocation failure differs,window-message wait,true,0,wrapper reviewed with delegated behavior open,Installs a window-message procedure. The allocation-failure branch skips the operand pop.
+80:58,0x41B880,SetThreadTimer,1,0,1,0,matches,,false,14,wrapper reviewed with delegated behavior open,Sets the thread deadline relative to GetTickCount.
+80:59,0x41B8A0,SetAndQueryThreadTimer,1,0,1,1,differs,,false,1,incompatible,Adds one cell to the thread deadline. Does not push the active flag returned by Rust.
+80:5A,0x41B8C0,WaitTiming,0,1,0,1,matches,conditional thread timer wait,true,14,wrapper reviewed with delegated behavior open,Pushes whether a deadline is pending and installs a wait procedure when the remaining time is positive.
+80:5C,0x41B950,WaitTimingOrInput,3,0,3,0,matches,time/input wait,true,8,wrapper reviewed with delegated behavior open,Three operands configure the timing/input procedure. Native status 2.
+80:5F,0x41B9E0,Sys80_5F_Yield,0,0,0,0,matches,,false,35,wrapper reviewed with delegated behavior open,Returns status 2 without touching the operand stack.
+80:60,0x41B9F0,ConfigureDisplayMode,3,0,3,0,matches,,false,1,wrapper reviewed with delegated behavior open,Three operands. The native wrapper restricts the first mode index to 0..3 and the second to 0..1.
+80:61,0x41BA50,QueryFullscreen,0,1,0,1,matches,,false,1,wrapper reviewed with delegated behavior open,Pushes the fullscreen state.
+80:62,0x41BA70,ConfigureFullscreenHotkeys,1,0,1,0,matches,,false,1,profile path present without a parity claim,Validates a cursor selector in 0..4 and stores it. Covered by the WaveMaster alias.
+80:64,0x41BAC0,SetWindowVisible,1,0,1,0,matches,,false,2,profile path present without a parity claim,Resolves one string and sets the window caption. Covered by the WaveMaster alias.
+80:68,0x41BAE0,SetNativeCloseMode,1,0,1,0,matches,,false,2,wrapper reviewed with delegated behavior open,Changes the native close mode through 41FF70.
+80:69,0x41BB00,RequestWindowClose,0,0,0,0,matches,,false,1,wrapper reviewed with delegated behavior open,Requests window close through the platform window API.
+80:6A,0x41BB20,TerminateInterpreter,0,0,0,0,matches,,false,13,wrapper reviewed with delegated behavior open,Returns status 4 with no operand-stack result.
+80:6B,0x41BB30,SelectBootstrap,2,0,2,0,matches,,false,0,wrapper reviewed with delegated behavior open,"Resolves two names, configures bootstrap and returns scheduler status 3."
+80:6C,0x41BB60,SetFileDropEnabled,1,0,1,0,matches,,false,1,wrapper reviewed with delegated behavior open,Forwards the file-drop switch to 4105E0.
+80:70,0x41BB80,AllocateGlobalConfig,0,0,0,0,matches,,false,1,profile path present without a parity claim,Clears exactly 64 KiB of fixed settings storage.
+80:74,0x41BBA0,SetSaveDataIntegrity,1,0,1,0,matches,,false,1,wrapper inventory only,Dispatch and stack shape recorded only. Integrity-control behavior is outside this audit.
+80:78,0x41BBC0,SaveConfigSlot,2,0,2,0,matches,,false,2,wrapper reviewed with delegated behavior open,Saves a numbered configuration slot. Checks that the supplied title is shorter than 40 bytes.
+80:79,0x41BC30,LoadConfigSlot,1,1,1,1,matches,,false,3,wrapper reviewed with delegated behavior open,Loads a numbered slot and restores the first 256 settings bytes saved before the call.
+80:7A,0x41BC90,ReadConfigSlotHeader,2,1,2,1,matches,,false,2,wrapper reviewed with delegated behavior open,Writes the slot header to a resolved guest pointer and pushes status.
+80:7B,0x41BCC0,ValidateConfigSlot,1,1,1,1,matches,,false,6,wrapper inventory only,Pushes the slot validation status. Integrity verification is outside this audit.
+80:80,0x41BCF0,LoadGlobalUserData,0,1,0,3,differs,,false,1,incompatible,"Pushes one global-data load status from the wrapper. Rust pushes window x, window y and status."
+80:81,0x41BD50,SaveGlobalUserData,0,1,0,1,matches,,false,7,wrapper reviewed with delegated behavior open,Saves global user data and pushes one status cell.
+80:82,0x41BD70,WriteGlobalDataBlock,3,0,3,0,matches,,false,2,wrapper reviewed with delegated behavior open,Copies guest data into the global block with a 64 KiB range check.
+80:83,0x41BE20,ReadGlobalDataBlock,3,0,3,0,matches,,false,1,wrapper reviewed with delegated behavior open,Copies from the global block into guest data with the same range check.
+80:84,0x41BED0,InternResourceName,1,1,1,1,matches,,false,2,wrapper reviewed with delegated behavior open,Interns the resolved resource name through 413270 and pushes the result.
+80:85,0x41BEF0,ResourceNameExists,1,1,1,1,matches,,false,4,wrapper reviewed with delegated behavior open,Checks a resolved name through 413300 and pushes the result.
+80:88,0x41BF10,CreateOrResizeReadFlagTable,2,1,2,1,matches,,false,1,wrapper reviewed with delegated behavior open,Two operands reach the read-flag allocation helper and one result is pushed.
+80:89,0x41BF40,SetReadFlagBit,3,1,3,1,matches,,false,0,wrapper reviewed with delegated behavior open,Three operands reach the read-flag write helper. Explicit error translation.
+80:8A,0x41C000,SetReadFlagRange,4,1,4,1,matches,,false,1,wrapper reviewed with delegated behavior open,Four operands reach the read-flag range helper. Explicit status validation.
+80:8B,0x41C100,QueryReadFlagBit,3,1,3,1,matches,,false,3,wrapper reviewed with delegated behavior open,Three operands reach the read-flag query helper and a status is pushed.
+80:90,0x41C1B0,ResetStructuredHistory,1,0,1,0,matches,,false,1,wrapper reviewed with delegated behavior open,Resets the structured text-history buffer with one sizing operand.
+80:91,0x41C1D0,StructuredHistoryCount,0,1,0,1,matches,,false,2,wrapper reviewed with delegated behavior open,Pushes the number of structured history entries.
+80:94,0x41C1F0,AppendStructuredHistoryFields,12,0,13,0,differs,,false,2,incompatible,Eight numeric cells and four resolved pointers. Rust uses thirteen cells.
+80:95,0x41C360,ReadStructuredHistory,2,1,2,1,matches,,false,2,wrapper reviewed with delegated behavior open,"Resolves a destination record and an index, writes through 413960 and pushes status. 41C360 starts immediately after a jump table."
+80:98,0x41C3D0,IndexedRecordOpen,0,0,3,1,differs,,false,0,incompatible,Calls 41E980 with no arguments and pushes no result. Rust opens a record store by consuming three cells and pushes a result.
+80:99,0x41C3E0,IndexedRecordClose,1,1,1,1,matches,,false,0,wrapper reviewed with delegated behavior open,"Consumes one handle, calls the indexed-record close helper and pushes status."
+80:9C,0x41C410,IndexedRecordPush,2,0,2,1,differs,,false,0,incompatible,Consumes a handle and record pointer. Native wrapper pushes no result.
+80:9D,0x41C440,IndexedRecordLoad,3,1,3,1,matches,,false,0,wrapper reviewed with delegated behavior open,Three cells reach the indexed-record load helper and one status is pushed.
+80:A0,0x41C480,PollQueuedEvent,1,1,1,1,matches,,false,1,wrapper reviewed with delegated behavior open,Resolves an event-record output pointer and pushes the poll result.
+80:A1,0x41C4A0,PostQueuedEvent,2,0,2,0,matches,,false,0,wrapper reviewed with delegated behavior open,Forwards two operands to the event queue with a fixed first host argument of zero.
+80:B0,0x41C4D0,CreateExclusionSection,2,1,2,1,matches,,false,0,wrapper reviewed with delegated behavior open,Creates an exclusion section with two operands and pushes its result.
+80:B1,0x41C510,DeleteExclusionSection,1,1,1,1,matches,,false,0,wrapper reviewed with delegated behavior open,Deletes an exclusion section and pushes its status.
+80:B4,0x41C540,WaitExclusionSection,2,0,2,0,matches,exclusion wait,true,0,wrapper reviewed with delegated behavior open,Consumes two cells and installs an exclusion wait procedure. Native status 2.
+80:B5,0x41C5D0,LeaveExclusionSection,1,1,1,1,matches,,false,0,wrapper reviewed with delegated behavior open,Passes the supplied section handle and current thread ID to the leave helper.
+80:B6,0x41C610,QueryExclusionSection,2,1,2,1,matches,,false,0,wrapper reviewed with delegated behavior open,Calls the exclusion query helper with two operands and pushes the result.
+80:E0,0x41C650,LaunchProcess,4,1,4,1,matches,,false,4,wrapper reviewed with delegated behavior open,Four operands reach the native process launcher and one result is pushed.
+80:E1,0x41C6A0,RestartWithCommand,3,0,3,0,matches,,false,1,wrapper reviewed with delegated behavior open,"Stores restart directory, command line and text. Destroys the window and exits the wrapper through its restart path."
+80:F0,0x41C7E0,ShowInputDialog,7,1,8,1,differs,,false,1,incompatible,Seven guest operands reach the input dialog. It copies text and two values to guest outputs on acceptance.
+80:F1,0x41C860,NativeSystemCall,5,1,6,1,differs,,false,2,incompatible,Five guest operands reach the native dialog helper. Rust expects six.
+80:F2,0x41C8C0,ShowInstallerDialog,11,1,14,1,differs,,false,2,incompatible,Eleven guest operands. The wrapper builds host pointer arrays from the supplied records. Rust expects fourteen.
+80:F3,0x41CA20,NativeSystemCall,8,1,8,1,matches,,false,1,wrapper reviewed with delegated behavior open,Eight guest operands reach the native dialog helper and one result is pushed.
+80:F4,0x41CAB0,NativeSystemCall,2,1,2,1,matches,,false,1,wrapper reviewed with delegated behavior open,"Two guest operands, including a terminated record list translated into a host pointer array."
+80:F7,0x41CB30,CreateShortcut,0,1,3,1,differs,,false,2,incompatible,No guest operands. Calls a COM class-availability helper and pushes status. Rust treats it as a three-operand shortcut creation.
+80:F8,0x41CB50,ReadInstalledFolder,2,1,3,1,differs,,false,4,incompatible,Two resolved guest pointers reach the installed-folder helper. Rust expects three.
+80:F9,0x41CB80,NativeSystemCall,1,0,2,1,differs,,false,2,incompatible,One resolved string and fixed host mode zero reach 4149F0. No result is pushed.
+80:FC,0x41CBA0,NativeSystemCall,0,1,0,1,matches,,false,1,wrapper inventory only,Records the no-operand wrapper and one pushed cell. Nested implementation is outside this audit.
+80:FF,0x41CBC0,ShowNotice,1,0,1,0,matches,,false,5,targeted regression coverage,Resolves one string and opens an informational notification. Tested via the WaveMaster port.
+90:00,0x418100,GraphRequestRedraw,1,0,1,0,matches,,false,17,wrapper reviewed with delegated behavior open,Selects between the two redraw operations using one cell.
+90:01,0x418120,GraphSetSchedulerGate,1,0,1,0,matches,,false,2,wrapper reviewed with delegated behavior open,Stores the scheduler gate through 410D70.
+90:02,0x418140,GraphSetFrameRate,1,0,1,0,matches,,false,1,wrapper reviewed with delegated behavior open,"Checks fps is positive, then records integer 1000 / fps."
+90:04,0x4181A0,GraphCreateWorkBitmap,1,0,1,0,matches,,false,0,wrapper reviewed with delegated behavior open,Validates the bitmap slot and creates a work bitmap.
+90:08,0x418200,GraphSetDisplayEnabled,1,0,1,0,matches,,false,2,wrapper reviewed with delegated behavior open,Forwards one display-enable flag through 410DA0.
+90:09,0x418220,GraphSetDefaultPriority,1,0,1,0,matches,,false,2,incompatible,Stores the default display priority. The original 41F090 allows 0..255 while the port accepts 0..65535.
+90:0A,0x418250,GraphSetObjectUpdateRedrawPolicy,2,0,2,0,matches,,false,0,wrapper reviewed with delegated behavior open,Passes object and update-redraw policy to 40A840.
+90:0C,0x418280,GraphSetDisplayOptions,2,0,2,0,matches,,false,2,wrapper reviewed with delegated behavior open,Two operands reach the display configuration helper after validating the effect level.
+90:0D,0x4182B0,GraphSetRasterFormatMode,1,0,1,0,matches,,false,2,wrapper reviewed with delegated behavior open,"Applies the raster format mode through 409840, rejecting unsupported modes."
+90:10,0x418300,GraphLoadBitmap,3,0,3,0,matches,,true,118,procedure metadata differs,"Validates bitmap, archive and filename and loads synchronously. Current metadata declares a procedure."
+90:11,0x418390,GraphCreateBitmap,4,0,4,0,matches,,false,14,incompatible,Creates a bitmap from four operands. The original accepts formats 0..3 while the port also accepts 4..7.
+90:12,0x418440,GraphReleaseBitmap,1,1,1,1,matches,,false,137,wrapper reviewed with delegated behavior open,Releases one bitmap and pushes status.
+90:13,0x418470,GraphFillBitmap,2,0,2,0,matches,,false,18,wrapper reviewed with delegated behavior open,Validates the bitmap and fill argument and issues a bitmap fill.
+90:17,0x4184B0,GraphValidateBitmapFormat,2,1,2,1,matches,,false,1,wrapper reviewed with delegated behavior open,Checks a bitmap and a guest output pointer. Writes zero to that pointer and pushes the validation result.
+90:18,0x418500,GraphBlitBitmap,6,0,6,0,matches,,false,50,incompatible,"Original mode validation at 41F110 allows 0, 1, 2, 40h, 80h, C0h, C1h and F0h. The port also accepts later modes such as 3."
+90:19,0x418640,GraphSynthesizeBitmap,10,1,10,1,matches,,false,6,profile path present without a parity claim,Ten cells including the resolved text pointer. Pushes the computed text width. WaveMaster alias exists.
+90:1C,0x4187C0,GraphScaleBitmapRegion,2,0,10,0,differs,,false,0,incompatible,Takes destination and source and creates a format-3 bitmap at the source dimensions through 401BC0. Rust scales a ten-operand region.
+90:1F,0x418850,GraphCreateBitmapRegion,1,0,6,0,differs,,false,0,incompatible,One cell updates the bitmap conversion color at 43AA4C. Rust creates a six-operand bitmap region.
+90:20,0x418870,GraphStartAlphaControl,6,0,6,0,matches,alpha control,false,53,incompatible,Starts the alpha control procedure through 41DE10 and returns scheduler status 2. Original input scope is 0..255 while the port accepts 0..65535.
+90:21,0x418960,GraphStartMoveControl,9,0,9,0,matches,move control,false,2,incompatible,Starts the move control procedure through 41DE10 and returns scheduler status 2. Original input scope is 0..255 while the port accepts 0..65535.
+90:30,0x418A80,GraphSetObjectDrawEnabled,2,0,2,0,matches,,false,4,wrapper reviewed with delegated behavior open,Passes object and draw-enable flag to 410E00.
+90:31,0x418AC0,GraphSetObjectEnabled,2,0,2,0,matches,,false,8,wrapper reviewed with delegated behavior open,Passes object and enable flag to 410E20.
+90:32,0x418B00,Graph90_32_SetObjectAlpha,2,0,2,0,matches,,false,2,wrapper reviewed with delegated behavior open,Checks effect level before applying object alpha.
+90:40,0x418B50,GraphSetCurrentObjectBitmap,1,0,1,0,matches,,false,5,wrapper reviewed with delegated behavior open,Binds the primary bitmap to the active background object.
+90:41,0x418BA0,GraphConfigureCurrentObjectDualBitmap,3,0,3,0,matches,,false,18,profile path present without a parity claim,Configures BackB. The WaveMaster sentinel mapping is already profile-specific.
+90:42,0x418C10,GraphConfigureCurrentObjectQuadBitmap,6,0,6,0,matches,,false,0,wrapper reviewed with delegated behavior open,Six operands configure the four-way background and the seam. Validates invalid coordinates and bitmap sets.
+90:43,0x418CE0,GraphConfigureCurrentObjectSpriteMask,8,0,8,0,matches,,false,4,profile path present without a parity claim,Eight operands configure BackF in this build. WaveMaster omits the later ninth alpha operand.
+90:44,0x418E40,GraphConfigureCurrentObjectFrameTable,2,0,2,0,matches,,false,15,profile path present without a parity claim,Two operands switch background drawing. The WaveMaster remap covers the original selector.
+90:50,0x418E70,GraphCreateSpriteObject,0,1,0,1,matches,,false,20,wrapper reviewed with delegated behavior open,Allocates a sprite and pushes its handle.
+90:51,0x418EA0,GraphReleaseSpriteObject,1,0,1,0,matches,,false,29,wrapper reviewed with delegated behavior open,Validates and releases a sprite handle.
+90:54,0x418EE0,GraphSetSpriteDrawEnabled,2,0,2,0,matches,,false,27,wrapper reviewed with delegated behavior open,Toggles the sprite draw gate.
+90:55,0x418F20,GraphSetSpriteAuxBitmap,7,0,7,0,matches,,false,24,incompatible,Configures a sprite from seven operands. The mapped Rust 90:56 handler accepts priorities 256..65535 and blend modes that the original rejects.
+90:56,0x418FD0,GraphConfigureSpriteSingleBitmap,2,0,2,0,matches,,false,4,profile path present without a parity claim,Two operands replace the sprite bitmap. WaveMaster uses the later 90:57 equivalent.
+90:60,0x419020,GraphCreateFilterObject,0,1,0,1,matches,,false,6,wrapper reviewed with delegated behavior open,Allocates a display filter and pushes its handle.
+90:61,0x419050,GraphReleaseFilterObject,1,0,1,0,matches,,false,7,wrapper reviewed with delegated behavior open,Releases a display filter.
+90:64,0x419080,GraphSetFilterEnabled,2,0,2,0,matches,,false,4,wrapper reviewed with delegated behavior open,Changes the filter's enabled state.
+90:65,0x4190C0,GraphConfigureFilter,4,0,4,0,matches,,false,8,incompatible,Configures a filter from four operands. The original priority limit is 0..255 while the port accepts 0..65535.
+90:70,0x419130,GraphCreateMapObject,3,1,3,1,matches,,false,0,targeted regression coverage,"Allocates a map view with columns, rows and square tile size. Covered by a WaveMaster test."
+90:71,0x419190,GraphReleaseMapObject,1,0,1,0,matches,,false,0,wrapper reviewed with delegated behavior open,Releases a map view. An invalid handle is fatal in the wrapper.
+90:74,0x4191C0,GraphSetMapEnabled,2,0,2,0,matches,,false,0,wrapper reviewed with delegated behavior open,Passes map handle and enable value to 411180.
+90:75,0x419200,GraphConfigureMapObject,7,0,7,0,matches,,false,0,incompatible,Configures a map bitmap and its display state. The port accepts priorities 256..65535 and blend modes that the original rejects.
+90:76,0x4192F0,GraphLoadMapData,2,0,2,0,matches,,false,0,targeted regression coverage,Resolves a BM header and tile array for a map view. Tested in the port.
+90:77,0x419360,GraphSetMapViewport,5,0,5,0,matches,,false,0,targeted regression coverage,Sets source cell and drawing offsets without a wrap operand. Tested in the port.
+90:80,0x419410,GraphCreateWindowObject,2,1,2,1,matches,,false,13,profile path present without a parity claim,"Takes width and height in 32-pixel tiles, allocates a window and pushes the handle."
+90:81,0x419490,GraphReleaseWindowObject,1,0,1,0,matches,,false,24,wrapper reviewed with delegated behavior open,Releases one window handle.
+90:84,0x4194C0,GraphSetWindowDrawEnabled,2,0,2,0,matches,,false,8,wrapper reviewed with delegated behavior open,Applies the draw-enable flag to a window.
+90:85,0x419500,GraphConfigureWindowObject,7,0,7,0,matches,,false,13,incompatible,Configures a window display object. The port accepts priorities 256..65535 and blend modes that the original rejects.
+90:86,0x4195B0,GraphSetWindowBackgroundBitmap,4,0,4,0,matches,,false,14,wrapper reviewed with delegated behavior open,Four operands set up the window bitmap backing.
+90:87,0x419680,GraphSetWindowIsolatedComposition,7,0,7,0,matches,,false,17,profile path present without a parity claim,Seven operands select window font and drawing settings. WaveMaster uses the later 91:88 equivalent.
+90:88,0x4197A0,GraphSetWindowValidRegion,5,0,5,0,matches,,false,16,wrapper reviewed with delegated behavior open,Five operands configure a window's valid rectangle.
+90:8A,0x419850,,2,0,2,0,matches,,false,6,profile path present without a parity claim,Two operands set the window's line spacing. WaveMaster uses the later 91:89 equivalent.
+90:8C,0x4198D0,,1,0,1,0,matches,,false,3,profile path present without a parity claim,One operand resets the window text state. WaveMaster uses the later 92:8E equivalent.
+90:8D,0x419900,GraphBlitWindowToBitmap,6,0,6,0,matches,,false,1,targeted regression coverage,"Blits a window bitmap into a destination bitmap with six operands, native mode checks and a WaveMaster raster path."
+90:8E,0x419A20,GraphQueryWindowTextCursor,1,3,1,3,matches,,false,1,targeted regression coverage,"Pushes success, x and y from the window text cursor. The alias preserves all three outputs and is tested."
+90:90,0x419A80,GraphStartWindowMessageProcedure,6,0,6,0,matches,window message,false,6,wrapper reviewed with delegated behavior open,Starts a window message procedure with six guest operands and defers its completion outputs.
+90:94,0x419B10,GraphSetGlyphRevealDelay,1,0,1,0,matches,,false,1,wrapper reviewed with delegated behavior open,One operand sets the glyph reveal delay through 40B1B0.
+90:95,0x419B30,GraphSetTextRevealAnimation,2,0,2,0,matches,,false,1,wrapper reviewed with delegated behavior open,Two operands configure text reveal animation after validation.
+90:96,0x419B60,GraphSetTextSettleAnimation,2,0,2,0,matches,,false,1,wrapper reviewed with delegated behavior open,Two operands configure text settle animation after validation.
+90:98,0x419B90,GraphConfigureMessageCaretFrames,2,0,2,0,matches,,false,1,wrapper reviewed with delegated behavior open,Resolves a parameter buffer for the caret-frame configuration and forwards two operands.
+90:99,0x419C00,GraphSetMessageCaretFrameDelay,1,0,1,0,matches,,false,1,wrapper reviewed with delegated behavior open,Stores a single caret parameter at 4340C0.
+90:9A,0x419C20,GraphSetMessageCaretPosition,1,0,3,0,differs,,false,0,incompatible,Stores one caret parameter at 4340C4. Rust consumes a three-cell window/caret position.
+90:9C,0x419C40,GraphSetTextShadowEnabled,1,0,1,0,matches,,false,3,wrapper reviewed with delegated behavior open,Writes the text shadow enable state.
+90:9D,0x419C60,GraphSetTextShadowParameters,3,0,3,0,matches,,false,3,wrapper reviewed with delegated behavior open,Three operands configure shadow parameters.
+90:A0,0x419D00,GraphStartItemSelection,8,0,8,0,matches,item selection,false,0,wrapper reviewed with delegated behavior open,Starts ordinary item selection through 41D830 using eight guest operands.
+90:A1,0x419E40,GraphDrawItemSelectionGrid,6,0,6,0,matches,,false,1,wrapper reviewed with delegated behavior open,Draws the selection grid through 41D960 using six guest operands.
+90:A2,0x41A150,GraphStartItemSelectionEx,14,0,14,0,matches,extended item selection,false,1,wrapper reviewed with delegated behavior open,Passes fixed flag 1 to 419F10. The helper consumes fourteen cells and starts selection.
+90:A3,0x41A160,GraphStartItemSelectionExBlink,14,0,14,0,matches,extended item selection,false,1,wrapper reviewed with delegated behavior open,Passes fixed flag 0 to 419F10. The helper consumes fourteen cells and starts selection.
+90:A4,0x41A170,GraphSetItemSelectionHighlightStyles,2,0,2,0,matches,,false,1,wrapper reviewed with delegated behavior open,Two operands update the item-highlight style.
+90:A5,0x41A1A0,GraphSetItemSelectionInputMask,1,0,1,0,matches,,false,1,wrapper reviewed with delegated behavior open,One operand updates the item selection input mask.
+90:B0,0x41A1C0,GraphStartIconSelection,7,0,7,0,matches,icon selection,false,9,profile path present without a parity claim,"Seven operands start icon selection. The WaveMaster completion order is index, x, y."
+90:B1,0x41A2D0,GraphStartIconSelectionEx,3,0,3,0,matches,,false,10,profile path present without a parity claim,Three operands draw 16-byte icon records. WaveMaster uses the noninteractive icon-list bridge.
+90:D0,0x41A350,GraphCreateKnobObject,1,1,1,1,matches,,false,2,wrapper reviewed with delegated behavior open,One operand allocates a knob and the handler pushes its handle.
+90:D1,0x41A3C0,GraphReleaseKnobObject,1,0,1,0,matches,,false,2,wrapper reviewed with delegated behavior open,Removes the knob and its watcher state.
+90:D4,0x41A400,GraphSetKnobEnabled,2,0,2,0,matches,,false,0,wrapper reviewed with delegated behavior open,Changes the knob enable state.
+90:D5,0x41A440,GraphSetKnobBasePosition,3,0,3,0,matches,,false,0,wrapper reviewed with delegated behavior open,Three cells set the knob's base position.
+90:D6,0x41A490,GraphSetKnobPosition,3,0,3,0,matches,,false,5,wrapper reviewed with delegated behavior open,Three cells set the knob's position.
+90:D7,0x41A4E0,GraphGetKnobPosition,1,2,1,2,matches,,false,3,wrapper reviewed with delegated behavior open,One knob handle produces two coordinate cells.
+90:D8,0x41A530,GraphSetKnobMovementPrecision,3,0,3,0,matches,,false,2,wrapper reviewed with delegated behavior open,Three cells configure the knob's movement precision.
+90:D9,0x41A5B0,GraphSetKnobMovementRange,3,0,3,0,matches,,false,2,wrapper reviewed with delegated behavior open,Five cells configure the knob's movement range.
+90:DB,0x41A630,GraphTakeChangedKnobHandle,0,1,0,1,matches,,false,1,wrapper reviewed with delegated behavior open,Pushes the changed knob handle through 411C50.
+90:DC,0x41A650,GraphSetKnobRelativeMode,2,0,2,0,matches,,false,0,wrapper reviewed with delegated behavior open,Two operands configure relative knob movement.
+90:DE,0x41A690,GraphWatchKnobObject,1,0,1,0,matches,,false,2,wrapper reviewed with delegated behavior open,Registers one knob watcher through 411BD0.
+90:DF,0x41A6C0,GraphUnwatchKnobObject,1,0,1,0,matches,,false,0,wrapper reviewed with delegated behavior open,Removes one knob watcher through 411B80.
+90:E0,0x41A6F0,GraphCreateGroupObject,0,1,0,1,matches,,false,5,wrapper reviewed with delegated behavior open,Allocates a display group and pushes its handle.
+90:E1,0x41A720,GraphReleaseGroupObject,1,0,1,0,matches,,false,5,wrapper reviewed with delegated behavior open,Releases one display group.
+90:E4,0x41A750,GraphSetGroupEnabled,2,0,2,0,matches,,false,2,wrapper reviewed with delegated behavior open,Updates a display group's enabled state.
+90:E5,0x41A790,GraphConfigureGroupObject,4,0,4,0,matches,,false,5,wrapper reviewed with delegated behavior open,Four operands configure display-group state after level validation.
+90:E8,0x41A7F0,GraphAddObjectToGroup,4,0,4,0,matches,,false,17,wrapper reviewed with delegated behavior open,Three cells add an object to a display group through 4118A0.
+90:E9,0x41A870,GraphRemoveObjectFromGroup,2,0,2,0,matches,,false,9,wrapper reviewed with delegated behavior open,Three cells remove an object from a group through 4118F0.
+90:F0,0x41A8D0,GraphOpenDirectShowMovie,5,1,5,1,matches,,false,2,wrapper reviewed with delegated behavior open,Five operands resolve and open a DirectShow movie. Pushes the open status.
+90:F1,0x41A9B0,GraphCloseDirectShowMovie,0,0,0,0,matches,,false,2,wrapper reviewed with delegated behavior open,Closes the single DirectShow movie session without a stack result.
+90:F2,0x41A9C0,GraphIsDirectShowMoviePlaying,0,1,0,1,matches,,false,2,wrapper reviewed with delegated behavior open,Pushes the current DirectShow playback state.
+90:F8,0x41A9E0,GraphClearSpriteTargets,0,0,0,0,matches,,false,2,wrapper reviewed with delegated behavior open,Clears the engine's sprite target list.
+90:FA,0x41A9F0,GraphRegisterSpriteTarget,1,0,1,0,matches,,false,3,wrapper reviewed with delegated behavior open,Registers one sprite target.
+90:FB,0x41AA20,GraphUnregisterSpriteTarget,1,0,1,0,matches,,false,1,wrapper reviewed with delegated behavior open,Unregisters one sprite target.
+90:FC,0x41AA50,GraphHitTestSpriteTargets,0,1,0,1,matches,,false,2,wrapper reviewed with delegated behavior open,Queries the sprite targets and pushes the hit result.
+90:FD,0x41AA70,GraphGetSpriteTargetState,1,1,1,1,matches,,false,2,wrapper reviewed with delegated behavior open,Takes one sprite handle and pushes its target state.
+A0:00,0x41AB10,SoundQueryChannelCount,0,1,0,1,matches,,false,2,wrapper reviewed with delegated behavior open,Pushes the literal 20. This is distinct from the WaveMaster bank capacities.
+A0:08,0x41AB20,SoundSetBgmPrimaryVolume,2,0,2,0,matches,,false,8,incompatible,Configures primary BGM volume. The original validator at 41EEF0 accepts channels 0..7 and the Rust handler accepts 0..15.
+A0:09,0x41AB60,SoundSetSePrimaryVolume,2,0,2,0,matches,,false,3,wrapper reviewed with delegated behavior open,Two operands configure primary SE volume. The original SE validator accepts sixteen channels.
+A0:10,0x41ABA0,SoundLoadBgmFile,3,0,3,0,matches,,false,8,profile path present without a parity claim,Three operands load a WaveMaster music file into a BGM slot. The port has a WaveMaster decode path.
+A0:11,0x41AC70,SoundLoadBgmArchive,2,0,2,0,matches,,false,16,targeted regression coverage,Two integer operands control a resident BGM slot. Tested in the port.
+A0:14,0x41ACB0,SoundControlBgm,3,0,2,0,differs,,false,1,incompatible,"Takes channel, volume and duration, then calls 420960 to start a volume ramp. Rust dispatches a two-operand playback toggle."
+A0:18,0x41AD00,SoundFadeBgmToFull,2,0,2,0,matches,,false,2,incompatible,Starts the BGM fade-in through 4208D0. The original validator at 41EEF0 accepts channels 0..7 and the Rust handler accepts 0..15.
+A0:19,0x41AD30,SoundFadeBgmToSilence,2,0,2,0,matches,,false,10,incompatible,Starts the BGM fade-out through 420870. The original validator at 41EEF0 accepts channels 0..7 and the Rust handler accepts 0..15.
+A0:20,0x41AD60,SoundLoadSe,3,0,3,0,matches,,true,6,procedure metadata differs,Validates and loads SE synchronously in the native wrapper. Current metadata declares a procedure.
+A0:24,0x41AE30,SoundPlaySe,3,1,3,1,matches,,false,12,wrapper reviewed with delegated behavior open,"Validates channel, volume and pan, starts SE and pushes the slot's playback status."
+A0:25,0x41AEF0,SoundStopSe,1,0,1,0,matches,,false,3,wrapper reviewed with delegated behavior open,Validates and stops one SE channel.

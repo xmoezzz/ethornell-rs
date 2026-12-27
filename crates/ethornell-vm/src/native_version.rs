@@ -2,6 +2,26 @@
 //! Their buffers belong to checked BP memory; no host pointer escapes.
 use crate::*;
 
+pub(super) fn wave_master_trig(angle: i32, cosine: bool) -> i32 {
+    const FIXED_ONE: i32 = 65_536;
+    // 417890/4178D0 multiply the 16.16 angle by a constant slightly below
+    // the exact radians conversion. Preserve that bias at half-height
+    // crossings where f64 rounds away the x87 difference before truncation.
+    if angle % FIXED_ONE == 0 {
+        let phase = (angle / FIXED_ONE + if cosine { 90 } else { 0 }).rem_euclid(360);
+        match phase {
+            30 => return 32_768 - i32::from(angle > 0),
+            150 => return 32_768 - i32::from(angle < 0),
+            210 => return -32_768 + i32::from(angle > 0),
+            330 => return -32_768 + i32::from(angle < 0),
+            _ => {}
+        }
+    }
+    let radians = f64::from(angle) * 2.663161090079238e-7;
+    let value = if cosine { radians.cos() } else { radians.sin() };
+    (value * f64::from(FIXED_ONE)) as i32
+}
+
 impl Vm {
     /// FE1B0/BCA40 recognize self-describing compressed inputs before
     /// consulting the caller's byte count. In particular count=0 is valid
@@ -149,9 +169,6 @@ impl Vm {
                 (0x90, 0x87) => Some((0x91, 0x88)),
                 (0x90, 0x8a) => Some((0x91, 0x89)),
                 (0x90, 0x8c) => Some((0x92, 0x8e)),
-                // 419900 -> 408120 composites a bitmap into the window.
-                (0x90, 0x8d) => Some((0x92, 0x8d)),
-                // 419A20 -> 408660 pushes success, cursor X and cursor Y.
                 (0x90, 0x8e) => Some((0x91, 0x8d)),
                 _ => None,
             }

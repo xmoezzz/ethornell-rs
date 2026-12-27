@@ -19,6 +19,7 @@ transcripts or re-running IDA.
 | [0010](0010-bp-api-set-detection-cache.md) | Cache BP API set detection by script fingerprint | Accepted |
 | [0011](0011-ps-vita-image-and-text-performance.md) | Scope image and text performance trade-offs to PS Vita | Accepted |
 | [0012](0012-shared-api-capacities.md) | Use the largest verified capacity for equivalent BGI calls | Accepted |
+| [0013](0013-wave-master-local-media-installation.md) | Install WaveMaster games from local directories | Accepted |
 
 Template: `# NNNN. Title`, then **Status**, **Context**, **Decision**,
 **Consequences**, and (while open) **Progress / next step**.

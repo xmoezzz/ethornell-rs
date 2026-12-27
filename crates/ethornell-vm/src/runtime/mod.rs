@@ -74,6 +74,7 @@ mod graph_sprite_targets;
 mod headless;
 mod host_dialog;
 mod host_installer;
+mod wave_master_installer;
 pub mod host_runtime;
 pub use host_runtime::{HostConfig, HostEvent, HostRuntime};
 mod input_state;
@@ -1557,6 +1558,7 @@ struct RuntimeTraceApi {
     native_message_surface_target: Option<i32>,
     /// The end-of-text caret of the message waiting at its end (`sub_433F40`).
     message_caret: Option<text::MessageCaret>,
+    wave_master_caret_at_text_end: bool,
     pending_scenario_bootstrap: Option<(String, String, Vec<u8>)>,
     scenario_playback: Option<ScenarioPlayback>,
     scenario_input_latched: bool,
@@ -1622,6 +1624,7 @@ struct RuntimeTraceApi {
     input_configuration_enabled: i32,
     input_master_gate: i32,
     input_latched_state: i32,
+    wave_master_left_button_polling: bool,
     input_poll_active: bool,
     /// Target global dword_507690 set by Sys81:1F and consumed by
     /// CProcDspMsg/CProcedure input filtering.
@@ -1728,6 +1731,7 @@ struct RuntimeTraceApi {
     /// Portable backend for Windows-only registry/installer metadata. Native
     /// selectors remain unbound until their target parameter contracts close.
     platform_store: platform::PortablePlatformStore,
+    wave_master_media: Option<ResourceManager>,
     call_coverage_enabled: bool,
     call_coverage: BTreeMap<(u8, u16), usize>,
     total_native_calls: u64,
@@ -1756,6 +1760,7 @@ impl RuntimeTraceApi {
         Self {
             host: host_runtime::HostServices::default(),
             manager,
+            wave_master_media: None,
             native_root,
             game_id,
             text_state: TextState::default(),
@@ -1996,6 +2001,7 @@ impl RuntimeTraceApi {
             native_message_active: false,
             native_message_surface_target: None,
             message_caret: None,
+            wave_master_caret_at_text_end: true,
             pending_scenario_bootstrap: None,
             scenario_playback: None,
             scenario_input_latched: false,
@@ -2040,6 +2046,7 @@ impl RuntimeTraceApi {
             input_configuration_enabled: 1,
             input_master_gate: 1,
             input_latched_state: 0,
+            wave_master_left_button_polling: false,
             input_poll_active: false,
             // dword_507690
             message_auxiliary_input_mask: 0x2000,
@@ -8694,20 +8701,32 @@ impl RuntimeTraceApi {
         // kernel does not implement leaves the destination unchanged.
         // Bitmaps whose format is unknown keep the portable compositor.
         let native = match (source_format, destination_format) {
-            (Some(sf), Some(df)) => Some(bitmap_blend::blit_mode_with_options(
-                &mut destination_image,
-                df,
-                &source_image,
-                sf,
-                x,
-                y,
-                mode,
-                alpha_parameter,
-                self.native_additive_coverage,
-            )),
-            _ => None,
+            (Some(2), Some(df @ (1 | 2)))
+                if self.native_abi.graph90 == crate::NativeAbiProfile::WaveMaster
+                    && (0..=256).contains(&alpha_parameter) =>
+            {
+                bitmap_blend::blit_wave_master_window(
+                    &mut destination_image, &source_image, x, y, df == 2, mode, alpha_parameter as u32,
+                );
+                true
+            }
+            (Some(sf), Some(df)) => {
+                bitmap_blend::blit_mode_with_options(
+                    &mut destination_image,
+                    df,
+                    &source_image,
+                    sf,
+                    x,
+                    y,
+                    mode,
+                    alpha_parameter,
+                    self.native_additive_coverage,
+                );
+                true
+            }
+            _ => false,
         };
-        if native.is_none() {
+        if !native {
             tracing::debug!(
                 destination,
                 source,
@@ -14355,6 +14374,165 @@ mod input_tests {
         let mut configure = [0, 0, 128, 0, 0, 32767, -1, 160].map(Value::Int).to_vec();
         call_graph(&mut api, 0x90, 0x43, &mut configure).unwrap();
         assert_eq!(api.graph_object_properties[&0].transparency_parameter(), 160);
+    }
+
+    #[test]
+    fn wave_master_map_loads_bm_tiles_and_positions_the_viewport() {
+        use crate::{NativeAbiProfile, Vm};
+
+        let manager = crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.native_abi = NativeAbiProfile::WaveMaster.into();
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::WaveMaster);
+        let program = crate::script::parse_bp_program_profile(
+            None, &[0x90, 0x70, 0x90, 0x76, 0x90, 0x77], NativeAbiProfile::WaveMaster,
+        );
+        vm.stack = [1, 1, 4].map(Value::Int).to_vec();
+        vm.dispatch(&program.instructions[0], &mut api).unwrap();
+        let map = vm.stack.pop().unwrap().as_i32();
+        let header = [2u16, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0].map(u16::to_le_bytes);
+        vm.memory[0x3000..0x3018].copy_from_slice(header.as_flattened());
+        vm.stack = vec![Value::Int(map), Value::Ptr(0x3000)];
+        vm.dispatch(&program.instructions[1], &mut api).unwrap();
+        assert!(vm.stack.is_empty());
+
+        api.store_runtime_bitmap(8, DecodedImage {
+            width: 4, height: 4, rgba: [5, 10, 15, 255].repeat(16),
+        }, 1);
+        call_graph(&mut api, 0x90, 0x75, &mut [map, 10, 20, 8, 0x80, 0, 0].map(Value::Int).to_vec()).unwrap();
+        vm.stack = [map, 0, 0, 4, 4].map(Value::Int).to_vec();
+        vm.dispatch(&program.instructions[2], &mut api).unwrap();
+        let image = &api.graph_images[&format!("runtime:map:{map}")];
+        assert_eq!((image.width, image.height), (4, 4));
+        assert_eq!(image.rgba, [5, 10, 15, 255].repeat(16));
+
+        vm.stack = [map, 1, 0, 0, 0].map(Value::Int).to_vec();
+        assert!(vm.dispatch(&program.instructions[2], &mut api).is_err());
+    }
+
+    #[test]
+    fn wave_master_265_5_uses_its_graph_formats_and_shared_priority_range() {
+        use crate::{NativeAbiProfile, Vm};
+
+        let manager = crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.native_abi = NativeAbiProfile::WaveMaster.into();
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::WaveMaster);
+        let program = crate::script::parse_bp_program_profile(
+            None, &[0x90, 0x09, 0x90, 0x11, 0x90, 0x1c, 0x90, 0x18], NativeAbiProfile::WaveMaster,
+        );
+        vm.stack = vec![Value::Int(256)];
+        vm.dispatch(&program.instructions[0], &mut api).unwrap();
+        assert_eq!(api.graph_default_priority, 256);
+        vm.stack = vec![Value::Int(65536)];
+        assert!(vm.dispatch(&program.instructions[0], &mut api).is_err());
+        vm.stack = [2, 1, 1, 7].map(Value::Int).to_vec();
+        assert!(vm.dispatch(&program.instructions[1], &mut api).is_err());
+        store_test_bitmap(&mut api, 8, "test:wave-master-grayscale-source", [210, 120, 30, 128]);
+        api.bitmap_formats.insert(8, 2);
+
+        vm.stack = [9, 8].map(Value::Int).to_vec();
+        vm.dispatch(&program.instructions[2], &mut api).unwrap();
+        assert_eq!(api.bitmap_formats[&9], 3);
+        assert_eq!(api.graph_bitmap_image(9).unwrap().rgba[0..4], [68, 68, 68, 255]);
+
+        store_test_bitmap(&mut api, 9, "test:wave-master-copy-target", [1, 2, 3, 17]);
+        vm.stack = [9, 0, 0, 8, 0x80, 0].map(Value::Int).to_vec();
+        vm.dispatch(&program.instructions[3], &mut api).unwrap();
+        assert_eq!(api.graph_bitmap_image(9).unwrap().rgba[0..4], [105, 60, 15, 17]);
+    }
+
+    #[test]
+    fn wave_master_input_polling_and_reset_preserve_physical_state() {
+        use crate::{NativeAbiProfile, Vm};
+        let manager = crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.native_abi = NativeAbiProfile::WaveMaster.into();
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::WaveMaster);
+        let program = crate::script::parse_bp_program_profile(
+            None, &[0x80, 0x12, 0x80, 0x13], NativeAbiProfile::WaveMaster,
+        );
+        let left = super::INPUT_DESCRIPTOR_MOUSE_LEFT;
+        api.window_focused = true;
+        api.input_physically_held.insert(left);
+        api.input_down_descriptors.insert(left);
+        api.input_down_reported.insert(left);
+        api.input_event_counts.insert(left, 2);
+        vm.stack = vec![Value::Int(77), Value::Int(1)];
+        vm.dispatch(&program.instructions[0], &mut api).unwrap();
+        assert_eq!(super::drain_native_input_descriptor(&mut api, left), i32::MIN);
+        assert!(!api.input_event_counts.contains_key(&left));
+        api.input_event_counts.insert(left, 3);
+        vm.dispatch(&program.instructions[1], &mut api).unwrap();
+        assert!(api.input_event_counts.is_empty());
+        assert!(api.input_down_descriptors.is_empty());
+        assert!(api.input_down_reported.contains(&left));
+        assert_eq!(super::drain_native_input_descriptor(&mut api, left), i32::MIN);
+        api.window_focused = false;
+        assert_eq!(super::drain_native_input_descriptor(&mut api, left), 0);
+        assert_eq!(vm.stack, [Value::Int(77)]);
+    }
+
+    #[test]
+    fn wave_master_265_5_bgm_ramp_preserves_the_channel_contract() {
+        use crate::{NativeAbiProfile, Vm};
+
+        let manager = crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.native_abi = NativeAbiProfile::WaveMaster.into();
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::WaveMaster);
+        let program = crate::script::parse_bp_program_profile(
+            None, &[0xa0, 0x14], NativeAbiProfile::WaveMaster,
+        );
+        for (channel, volume, success) in [(7, 128, true), (8, 128, false), (7, 129, false)] {
+            vm.stack = [77, channel, volume, 20].map(Value::Int).to_vec();
+            let result = vm.dispatch(&program.instructions[0], &mut api);
+            assert_eq!(result.is_ok(), success);
+            assert_eq!(vm.stack, [Value::Int(77)]);
+        }
+    }
+
+    #[test]
+    fn wave_master_window_blit_cursor_query_and_notice_use_the_native_stack() {
+        use crate::{NativeAbiProfile, Vm};
+
+        let manager = crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.native_abi = NativeAbiProfile::WaveMaster.into();
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::WaveMaster);
+        let program = crate::script::parse_bp_program_profile(
+            None, &[0x90, 0x8d, 0x90, 0x8e, 0x80, 0xff], NativeAbiProfile::WaveMaster,
+        );
+        let window = api.alloc_window_surface(4, 3).unwrap();
+        let state = api.surface_text_states.entry(window).or_default();
+        state.cursor_x = 7;
+        state.cursor_y = 11;
+        store_test_bitmap(&mut api, 8, "test:wave-master-window", [70, 80, 90, 255]);
+        store_test_bitmap(&mut api, 9, "test:wave-master-output", [1, 2, 3, 255]);
+        assert!(api.retain_surface_backing(window, 8));
+        vm.stack = [9, 1, 1, window, 0x80, 0].map(Value::Int).to_vec();
+        vm.dispatch(&program.instructions[0], &mut api).unwrap();
+        assert!(vm.stack.is_empty());
+        assert_eq!(api.read_bitmap_pixel(9, 0, 0), Some([1, 2, 3, 255]));
+        assert_eq!(api.read_bitmap_pixel(9, 1, 1), Some([69, 79, 89, 255]));
+        store_test_bitmap(&mut api, 9, "test:wave-master-output", [10, 20, 30, 255]);
+        vm.stack = [9, 1, 1, window, 0xf0, 128].map(Value::Int).to_vec();
+        vm.dispatch(&program.instructions[0], &mut api).unwrap();
+        assert_eq!(api.read_bitmap_pixel(9, 1, 1), Some([40, 50, 60, 255]));
+
+        vm.stack = vec![Value::Int(window)];
+        vm.dispatch(&program.instructions[1], &mut api).unwrap();
+        assert_eq!(vm.stack, [1, 7, 11].map(Value::Int));
+
+        vm.stack = vec![Value::Str("Test notice".into())];
+        vm.dispatch(&program.instructions[2], &mut api).unwrap();
+        assert!(api.native_user.has_blocking_message());
+        assert!(vm.stack.is_empty());
     }
 
     #[test]
@@ -23385,6 +23563,14 @@ fn drain_native_input_descriptor(api: &mut RuntimeTraceApi, descriptor: i32) -> 
         195 => vec![38, 14],
         196 => vec![40, 15],
         197..=215 => Vec::new(),
+        INPUT_DESCRIPTOR_MOUSE_LEFT if api.wave_master_left_button_polling => {
+            api.input_event_counts.remove(&descriptor);
+            return if api.window_focused && api.input_physically_held.contains(&descriptor) {
+                i32::MIN
+            } else {
+                0
+            };
+        }
         _ => {
             // sub_46E0A0 first drops a down record whose key is no longer
             // physically held (sub_46E060).
@@ -26350,6 +26536,34 @@ impl crate::SysApi for RuntimeTraceApi {
         })
     }
 
+    fn choose_wave_master_install_type(
+        &mut self,
+        prompt: &str,
+        options: &[Option<String>; 3],
+        selected: i32,
+    ) -> i32 {
+        if file_policy::restricted() {
+            self.host.unsupported("installation type");
+            return -1;
+        }
+        let mut choices: Vec<_> = options.iter().enumerate()
+            .filter_map(|(index, option)| option.as_ref().map(|text| (index, text)))
+            .collect();
+        if let Some(index) = choices.iter().position(|(index, _)| *index as i32 == selected) {
+            choices.swap(0, index);
+        }
+        if choices.is_empty() {
+            return 3;
+        }
+        let labels: Vec<_> = choices.iter().map(|(_, label)| (*label).clone()).collect();
+        if let Some(selection) = host_dialog::choose_item("Installer", prompt, &labels)
+            && let Some((index, _)) = choices.into_iter().find(|(_, label)| **label == selection)
+        {
+            return index as i32;
+        }
+        -1
+    }
+
     fn show_installer_dialog(&mut self, request: &crate::InstallerDialogRequest) -> bool {
         if file_policy::restricted() {
             self.host.unsupported("installer dialog");
@@ -26462,6 +26676,69 @@ impl crate::SysApi for RuntimeTraceApi {
             "portable installer workflow completed"
         );
         true
+    }
+
+    fn run_wave_master_installer(&mut self, request: &crate::WaveMasterInstallRequest) -> bool {
+        let Some(destination) =
+            runtime_file_path_from_root(&self.manager, &self.native_root, &request.destination)
+        else {
+            return false;
+        };
+        let result = wave_master_installer::install(&self.native_root, &destination, request);
+        self.file_exists_cache.clear();
+        self.file_size_cache.clear();
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(product = %request.product, %error, "WaveMaster installation failed");
+                false
+            }
+        }
+    }
+
+    fn wave_master_install_state_dir(&mut self) -> Option<String> {
+        (!file_policy::restricted()).then(|| {
+            let root = user_files::script_game_root(&self.native_root);
+            format!(
+                "{}\\{}\\{}",
+                root.trim_end_matches(['/', '\\']),
+                wave_master_installer::STATE_DIRECTORY,
+                wave_master_installer::MARKER_DIRECTORY,
+            )
+        })
+    }
+
+    fn read_wave_master_install_marker(&mut self, name: &str) -> Option<Vec<u8>> {
+        if file_policy::restricted() {
+            return None;
+        }
+        wave_master_installer::read_marker(&self.native_root, name)
+    }
+
+    fn wave_master_local_media_root(&mut self, marker: &str) -> Option<String> {
+        self.wave_master_media = None;
+        if file_policy::restricted() {
+            return None;
+        }
+        let root = wave_master_installer::find_media(&self.native_root, marker)?;
+        match ResourceManager::open_game_with_limits(&root, self.manager.limits()) {
+            Ok(manager) => self.wave_master_media = Some(manager),
+            Err(error) => {
+                tracing::warn!(path = %root.display(), %error, "Could not index WaveMaster media archives");
+            }
+        }
+        Some(format!(
+            "{}{}",
+            root.display(),
+            std::path::MAIN_SEPARATOR
+        ))
+    }
+
+    fn read_wave_master_media_archive_entry(&mut self, archive: &str, file: &str) -> Option<Vec<u8>> {
+        let media = self.wave_master_media.as_ref()?;
+        media
+            .read_by_entry_raw(&find_runtime_resource(media, archive, file)?)
+            .ok()
     }
 
     fn run_installation_procedure(
@@ -26581,6 +26858,12 @@ impl crate::SysApi for RuntimeTraceApi {
             }
         }
         success
+    }
+
+    fn shortcut_creation_available(&mut self) -> bool {
+        cfg!(any(target_os = "windows", unix))
+            && !file_policy::restricted()
+            && self.special_folder_path(1).is_some()
     }
 
     fn create_shortcut(
@@ -26903,7 +27186,11 @@ impl crate::SysApi for RuntimeTraceApi {
 
     fn reset_input_configuration(&mut self, value: i32) {
         self.input_configuration_enabled = value;
-        self.clear_native_input_records();
+        if self.native_abi.system == crate::NativeAbiProfile::WaveMaster {
+            self.clear_wave_master_input_records();
+        } else {
+            self.clear_native_input_records();
+        }
         // sub_46DA20 clears record fields 0/1/2/4 only: the +0x0C accumulator,
         // the Sys81:10 values and the Sys80:16 poll flag are untouched.
         tracing::debug!(
@@ -26977,7 +27264,8 @@ impl crate::SysApi for RuntimeTraceApi {
     /// (dword_5069F8). "Down" is the physical key state (sub_46DAC0); a hit
     /// counts only while the window is not minimized (dword_566700).
     fn query_configured_input_gate(&mut self) -> i32 {
-        let mut latched = self.input_latched_state != 0;
+        let wave_master = self.native_abi.system == crate::NativeAbiProfile::WaveMaster;
+        let mut latched = self.input_latched_state;
         let mut any_down = false;
         if self.window_focused && self.input_configuration_enabled != 0 {
             let descriptors = self
@@ -26989,12 +27277,13 @@ impl crate::SysApi for RuntimeTraceApi {
                 let down = self.query_key_held(descriptor);
                 any_down |= down;
                 if self.input_poll_active {
-                    if drain_native_input_descriptor(self, descriptor) != 0 && self.window_restored
+                    if drain_native_input_descriptor(self, descriptor) != 0
+                        && (wave_master || self.window_restored)
                     {
-                        latched = true;
+                        latched = 1;
                     }
-                } else if down && self.window_restored {
-                    latched = true;
+                } else if down && (wave_master || self.window_restored) {
+                    latched = 1;
                     break;
                 }
             }
@@ -27002,7 +27291,11 @@ impl crate::SysApi for RuntimeTraceApi {
         if self.input_poll_active && !any_down {
             self.input_poll_active = false;
         }
-        i32::from(latched && self.input_master_gate != 0)
+        if wave_master {
+            latched
+        } else {
+            i32::from(latched != 0 && self.input_master_gate != 0)
+        }
     }
 
     fn set_input_master_gate(&mut self, value: i32) {
@@ -27013,6 +27306,17 @@ impl crate::SysApi for RuntimeTraceApi {
     fn set_input_latched_state(&mut self, value: i32) {
         self.input_latched_state = value;
         tracing::debug!(value, "native input latched state changed");
+    }
+
+    fn set_wave_master_left_button_polling(&mut self, enabled: bool) {
+        self.wave_master_left_button_polling = enabled;
+    }
+
+    fn clear_wave_master_input_records(&mut self) {
+        // 414320 clears the down flag and the consumable count. The
+        // first-held latch and the separate accumulator are preserved.
+        self.input_down_descriptors.clear();
+        self.input_event_counts.clear();
     }
 
     fn register_input_class_descriptors(&mut self, class_mask: i32, descriptors: &[i32]) {
@@ -29472,7 +29776,7 @@ impl crate::GraphApi for RuntimeTraceApi {
                     target_checks::priority(priority)?;
                     target_checks::effect_level(reserved)?;
                     target_checks::effect_level(transparency)?;
-                    target_checks::effect_mode(blend_mode)?;
+                    target_checks::graph_effect_mode(self.native_abi.graph90, blend_mode)?;
                     let valid = Self::is_window_surface_handle(window)
                         && self.graph_surfaces.contains_key(&window);
                     if !valid {
@@ -29714,8 +30018,9 @@ impl crate::GraphApi for RuntimeTraceApi {
                             .is_some()
                     }),
                 };
-                let synchronous =
-                    preloaded || (!resource_name.contains('/') && self.graph_sync_load_active());
+                let synchronous = self.native_abi.graph90 == crate::NativeAbiProfile::WaveMaster
+                    || preloaded
+                    || (!resource_name.contains('/') && self.graph_sync_load_active());
                 if synchronous
                     && !preloaded
                     && self.graph_dc_cache.is_some()
@@ -29771,6 +30076,13 @@ impl crate::GraphApi for RuntimeTraceApi {
                 // of width * bpp * height bytes; any failure is a script
                 // error. Handle 0 is an ordinary slot.
                 target_checks::bitmap(bitmap_id)?;
+                if self.native_abi.graph90 == crate::NativeAbiProfile::WaveMaster
+                    && !(0..=3).contains(&format_id)
+                {
+                    return Err(crate::VmError::Runtime(format!(
+                        "Invalid WaveMaster bitmap format {format_id}"
+                    )));
+                }
                 let format_id = if format_id == 7 { 1 } else { format_id };
                 // sub_407D90 fails for a format above 7 or when the pixel
                 // buffer cannot be allocated (negative sizes); sub_47A4B0
@@ -29941,7 +30253,7 @@ impl crate::GraphApi for RuntimeTraceApi {
                     for handle in [destination, source] {
                         target_checks::bitmap(handle)?;
                     }
-                    target_checks::effect_mode(mode)?;
+                    target_checks::graph_effect_mode(self.native_abi.graph90, mode)?;
                     target_checks::effect_level(parameter)?;
                     let status = self.validate_native_bitmap_blit(destination, source);
                     // sub_40A520 clips first: without overlap nothing is
@@ -31682,11 +31994,6 @@ impl crate::GraphApi for RuntimeTraceApi {
                 let delay_ms = pop_int_value(stack).unwrap_or_default();
                 self.graph_defaults.caret_frame_delay_ms = delay_ms;
                 tracing::info!(delay_ms, "GraphSetCaretFrameDelay");
-            }
-            (0x90, 0x9a) if self.native_abi.arg_count(0x90, 0x9a) == Some(1) => {
-                // 40B1A0 changes only the follow-text flag, without X/Y.
-                self.graph_defaults.caret_mode = i32::from(pop_int_value(stack).unwrap_or(0) == 0);
-                return Ok(crate::Value::None);
             }
             (0x90, 0x9a) => {
                 let y = pop_int_value(stack).unwrap_or_default();

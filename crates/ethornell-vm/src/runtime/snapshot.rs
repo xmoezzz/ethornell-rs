@@ -150,7 +150,7 @@ pub(crate) fn with_font_fallback<T>(font: &FontArc, fallback: &FontFallback, f: 
 const MAX_RASTER_BYTES: usize = 128 * 1024 * 1024;
 const MAX_TEXT_GLYPHS: usize = 65_536;
 
-fn raster_byte_len(width: u32, height: u32) -> Result<usize> {
+pub(crate) fn raster_byte_len(width: u32, height: u32) -> Result<usize> {
     let bytes = (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(4));
@@ -687,6 +687,32 @@ pub(crate) fn compose_runtime_region(
     }
 
     out
+}
+
+pub(crate) fn compose_window_bitmap(api: &RuntimeTraceApi, window: i32) -> Option<DecodedImage> {
+    // The window's local bitmap includes its text. Child sprites are separate
+    // drawables, and presentation opacity and viewport offsets apply later.
+    let surface = api.graph_surfaces.get(&window)?;
+    let mut image = api.graph_bitmap_image(surface.resource_id.unwrap_or(window))?;
+    for node in api
+        .text_nodes
+        .iter()
+        .filter(|(_, node)| node.target_surface == Some(window))
+        .flat_map(|(&id, node)| api.presentation_text_nodes(id, node))
+        .filter(|node| node.enabled && !node.text.is_empty())
+    {
+        let mut positioned = (*node).clone();
+        positioned.style_spans = api.text_node_style_spans(&node);
+        draw_transformed_text_node(
+            &mut image,
+            &positioned,
+            api.formatted_text_layout(&positioned),
+            api.text_node_shadow(&positioned),
+            None,
+            api.named_font_transform(Some(window)),
+        );
+    }
+    Some(image)
 }
 
 pub(crate) fn compose_graph_object(

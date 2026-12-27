@@ -23,7 +23,7 @@ pub struct NativeCallAbi {
 pub enum NativeAbiProfile {
     #[default]
     Tayutama,
-    /// Early BGI 1.00 runtime with the WaveMaster sound engine.
+    /// BGI 1.00 build 265.5 with the WaveMaster sound engine.
     WaveMaster,
     /// BGI 1.08 build 297.25, with WaveMaster II and the later BP math opcodes.
     WaveMaster2,
@@ -314,9 +314,11 @@ impl NativeAbi {
     }
 
     pub fn arg_count(self, group: u8, id: u16) -> Option<usize> {
-        self.lookup(group, id)
-            .map(|call| call.argc)
-            .or_else(|| crate::script::calls::known_call_arg_count(group, id))
+        match self.lookup(group, id) {
+            Some(call) => Some(call.argc),
+            None if self.for_group(group) == NativeAbiProfile::WaveMaster => None,
+            None => crate::script::calls::known_call_arg_count(group, id),
+        }
     }
 }
 
@@ -344,6 +346,9 @@ impl NativeAbiProfile {
 
     /// Names for selectors whose reference-table labels would be misleading.
     pub fn call_name_override(self, group: u8, id: u16) -> Option<&'static str> {
+        if self == Self::WaveMaster {
+            return wave_master_call_name(group, id);
+        }
         if self == Self::WaveMaster2 {
             return Some(match (group, id) {
                 (0x80, 0x1b) => "QueryInputScopeEvents",
@@ -517,43 +522,8 @@ pub fn extension_contract(profile: NativeAbiProfile, group: u8, id: u16) -> Opti
         };
         return Some(NativeCallAbi::direct(contract.0, contract.1));
     }
-    if profile == WaveMaster {
-        let early = match (group, id) {
-            (0x80, 0x11 | 0x12 | 0x59 | 0xf9) => Some((1, 0)),
-            (0x80, 0x13 | 0x98) => Some((0, 0)),
-            (0x80, 0x14) => Some((1, 1)),
-            (0x80, 0x31 | 0x3f) => Some((3, 1)),
-            (0x80, 0x32 | 0xf8) => Some((2, 1)),
-            (0x80, 0x38 | 0x39 | 0x4c | 0xf7) => Some((0, 1)),
-            (0x80, 0x94) => Some((12, 0)),
-            (0x80, 0x9c) => Some((2, 0)),
-            (0x80, 0xf0) => Some((7, 1)),
-            (0x80, 0xf1) => Some((5, 1)),
-            (0x80, 0xf2) => Some((11, 1)),
-            (0x80, 0x1a) => Some((2, 1)),
-            (0x80, 0x1b | 0x1c) => Some((1, 1)),
-            (0x80, 0x4d) => Some((4, 1)),
-            (0x80, 0x62 | 0x64 | 0xff) => Some((1, 0)),
-            (0x80, 0x70) => Some((0, 0)),
-            (0x80, 0xfc) => Some((0, 1)),
-            (0x90, 0x19) => Some((10, 1)),
-            (0x90, 0x1c | 0x76) => Some((2, 0)),
-            (0x90, 0x1f | 0x9a) => Some((1, 0)),
-            (0x90, 0x70) => Some((3, 1)),
-            (0x90, 0x77) => Some((5, 0)),
-            (0xa0, 0x14) => Some((3, 0)),
-            (0x90, 0x43) => Some((8, 0)),
-            (0x90, 0x44 | 0x56 | 0x8a) | (0xa0, 0x11) => Some((2, 0)),
-            (0x90, 0x55 | 0x87) => Some((7, 0)),
-            (0x90, 0x8c) => Some((1, 0)),
-            (0x90, 0x8d) => Some((6, 0)),
-            (0x90, 0x8e) => Some((1, 3)),
-            (0x90, 0xb1) => Some((3, 0)),
-            _ => None,
-        };
-        if let Some((argc, outputs)) = early {
-            return Some(NativeCallAbi::direct(argc, outputs));
-        }
+    if profile == WaveMaster && let Some(call) = lookup_wave_master_265_5(group, id) {
+        return Some(call);
     }
     let (argc, outputs) = match (group, id) {
         (0x7f, _) if profile == ModernFused => return buffer_contract(id),
@@ -617,7 +587,11 @@ pub fn extension_contract(profile: NativeAbiProfile, group: u8, id: u16) -> Opti
 }
 
 pub fn lookup_profile(profile: NativeAbiProfile, group: u8, id: u16) -> Option<NativeCallAbi> {
-    extension_contract(profile, group, id).or_else(|| lookup(group, id))
+    // Explicitly shared extensions remain available in mixed scripts. Never
+    // infer a missing 265.5 entry from the 1.622 reference table.
+    extension_contract(profile, group, id).or_else(|| {
+        if profile == NativeAbiProfile::WaveMaster { None } else { lookup(group, id) }
+    })
 }
 
 fn logic_contract(id: u16) -> Option<NativeCallAbi> {
@@ -667,6 +641,136 @@ fn logic_contract(id: u16) -> Option<NativeCallAbi> {
         _ => return None,
     };
     Some(NativeCallAbi::direct(argc, usize::from(result)))
+}
+
+// The dispatch tables at 436968, 434F94 and 43634C in BGI 1.00 build 265.5.
+// These are the normal immediate stack effects. A native procedure can
+// write additional results after its handler returns.
+fn lookup_wave_master_265_5(group: u8, id: u16) -> Option<NativeCallAbi> {
+    let (argc, stack_outputs, installs_procedure) = match group {
+        0x80 => match id {
+            0x00 | 0x0c | 0x10 | 0x11 | 0x12 | 0x18 | 0x19 | 0x50 | 0x58 | 0x59
+            | 0x62 | 0x64 | 0x68 | 0x6c | 0x74 | 0x90 | 0xf9 | 0xff => (1, 0, false),
+            0x01 | 0x04 | 0x17 | 0x38 | 0x39 | 0x41 | 0x4c | 0x61 | 0x80 | 0x81
+            | 0x91 | 0xf7 | 0xfc => (0, 1, false),
+            0x02 | 0x14 | 0x1b | 0x1c | 0x20 | 0x21 | 0x3e | 0x49 | 0x79 | 0x7b
+            | 0x84 | 0x85 | 0x99 | 0xa0 | 0xb1 | 0xb5 => (1, 1, false),
+            0x08 => (0, 2, false),
+            0x13 | 0x16 | 0x45 | 0x5f | 0x69 | 0x6a | 0x70 | 0x98 => (0, 0, false),
+            0x1a | 0x32 | 0x34 | 0x35 | 0x40 | 0x7a | 0x88 | 0x95 | 0xb0 | 0xb6
+            | 0xf4 | 0xf8 => (2, 1, false),
+            0x30 | 0x31 | 0x3c | 0x3f | 0x89 | 0x8b | 0x9d => (3, 1, false),
+            0x44 | 0xf1 => (5, 1, false),
+            0x48 | 0x6b | 0x78 | 0x9c | 0xa1 => (2, 0, false),
+            0x4d | 0x8a | 0xe0 => (4, 1, false),
+            0x54 => (1, 0, true),
+            0x5a => (0, 1, true),
+            0x5c => (3, 0, true),
+            0x60 | 0x82 | 0x83 | 0xe1 => (3, 0, false),
+            0x94 => (12, 0, false),
+            0xb4 => (2, 0, true),
+            0xf0 => (7, 1, false),
+            0xf2 => (11, 1, false),
+            0xf3 => (8, 1, false),
+            _ => return None,
+        },
+        0x90 => match id {
+            0x00 | 0x01 | 0x02 | 0x04 | 0x08 | 0x09 | 0x0d | 0x1f | 0x40 | 0x51
+            | 0x61 | 0x71 | 0x81 | 0x8c | 0x94 | 0x99 | 0x9a | 0x9c | 0xa5 | 0xd1
+            | 0xde | 0xdf | 0xe1 | 0xfa | 0xfb => (1, 0, false),
+            0x0a | 0x0c | 0x13 | 0x1c | 0x30 | 0x31 | 0x32 | 0x44 | 0x54 | 0x56
+            | 0x64 | 0x74 | 0x76 | 0x84 | 0x8a | 0x95 | 0x96 | 0x98 | 0xa4 | 0xd4
+            | 0xdc | 0xe4 | 0xe9 => (2, 0, false),
+            0x10 | 0x41 | 0x9d | 0xb1 | 0xd5 | 0xd6 | 0xd8 | 0xd9 => (3, 0, false),
+            0x11 | 0x65 | 0x86 | 0xe5 | 0xe8 => (4, 0, false),
+            0x12 | 0xd0 | 0xfd => (1, 1, false),
+            0x17 | 0x80 => (2, 1, false),
+            0x18 | 0x42 | 0x8d | 0xa1 => (6, 0, false),
+            0x19 => (10, 1, false),
+            0x20 | 0x90 => (6, 0, true),
+            0x21 => (9, 0, true),
+            0x43 => (8, 0, false),
+            0x50 | 0x60 | 0xdb | 0xe0 | 0xf2 | 0xfc => (0, 1, false),
+            0x55 | 0x75 | 0x85 | 0x87 => (7, 0, false),
+            0x70 => (3, 1, false),
+            0x77 | 0x88 => (5, 0, false),
+            0x8e => (1, 3, false),
+            0xa0 => (8, 0, true),
+            0xa2 | 0xa3 => (14, 0, true),
+            0xb0 => (7, 0, true),
+            0xd7 => (1, 2, false),
+            0xf0 => (5, 1, false),
+            0xf1 | 0xf8 => (0, 0, false),
+            _ => return None,
+        },
+        0xa0 => match id {
+            0x00 => (0, 1, false),
+            0x08 | 0x09 | 0x11 | 0x18 | 0x19 => (2, 0, false),
+            0x10 | 0x14 | 0x20 => (3, 0, false),
+            0x24 => (3, 1, false),
+            0x25 => (1, 0, false),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(NativeCallAbi {
+        argc,
+        stack_outputs,
+        installs_procedure,
+        raw_descriptor_bit8: stack_outputs != 0 || installs_procedure,
+    })
+}
+
+pub(crate) fn wave_master_call_name(group: u8, id: u16) -> Option<&'static str> {
+    match (group, id) {
+        (0x80, 0x11) => Some("SetInputLatchedState"),
+        (0x80, 0x12) => Some("SetLeftButtonPolling"),
+        (0x80, 0x13) => Some("ClearInputRecords"),
+        (0x80, 0x14) => Some("SumInputDescriptorCounts"),
+        (0x80, 0x1a) => Some("QueryScopedInputEvent"),
+        (0x80, 0x1b) => Some("QueryInputScopeEvents"),
+        (0x80, 0x1c) => Some("QueryKeyHeld"),
+        (0x80, 0x31) => Some("WriteFileBytes"),
+        (0x80, 0x32) => Some("DeleteFile"),
+        (0x80, 0x38) => Some("ReadSettingsBlock"),
+        (0x80, 0x39) => Some("WriteSettingsBlock"),
+        (0x80, 0x3f) => Some("FindGameMedia"),
+        (0x80, 0x45) => Some("EndCurrentThread"),
+        (0x80, 0x4c) => Some("CurrentThreadId"),
+        (0x80, 0x4d) => Some("ProgramInvokeCallback"),
+        (0x80, 0x59) => Some("SetThreadTimer"),
+        (0x80, 0x62) => Some("SetCursorIndex"),
+        (0x80, 0x64) => Some("SetWindowTitle"),
+        (0x80, 0x98) => Some("ClearKeyedStringLists"),
+        (0x80, 0x99) => Some("CountKeyedStrings"),
+        (0x80, 0x9c) => Some("AppendKeyedString"),
+        (0x80, 0x9d) => Some("ReadKeyedString"),
+        (0x80, 0xf1) => Some("ChooseInstallType"),
+        (0x80, 0xf2) => Some("InstallLocalVolumes"),
+        (0x80, 0xf7) => Some("CanCreateShortcut"),
+        (0x80, 0xf8) => Some("ReadInstallPathFile"),
+        (0x80, 0xf9) => Some("GetInstallMarkerDirectory"),
+        (0x80, 0xfc) => Some("QueryLauncherMode"),
+        (0x80, 0xff) => Some("ShowNotice"),
+        (0x90, 0x19) => Some("GraphDrawBitmapText"),
+        (0x90, 0x1c) => Some("GraphCreateGrayscaleBitmap"),
+        (0x90, 0x1f) => Some("GraphSetUnblendColor"),
+        (0x90, 0x44) => Some("GraphSetRendererOptions"),
+        (0x90, 0x55) => Some("GraphConfigureSpriteSingleBitmap"),
+        (0x90, 0x56) => Some("GraphReplaceSpriteBitmap"),
+        (0x90, 0x70) => Some("GraphCreateMap"),
+        (0x90, 0x76) => Some("GraphLoadMapData"),
+        (0x90, 0x77) => Some("GraphSetMapViewport"),
+        (0x90, 0x87) => Some("GraphSetWindowFont"),
+        (0x90, 0x8a) => Some("GraphSetWindowLineSpacing"),
+        (0x90, 0x8c) => Some("GraphClearWindowText"),
+        (0x90, 0x8d) => Some("GraphBlitWindowToBitmap"),
+        (0x90, 0x8e) => Some("GraphQueryWindowTextCursor"),
+        (0x90, 0x9a) => Some("GraphSetCaretAtTextEnd"),
+        (0xa0, 0x11) => Some("SoundControlLoadedBgm"),
+        (0xa0, 0x14) => Some("SoundRampBgmVolume"),
+        _ => None,
+    }
 }
 
 impl NativeCallAbi {
@@ -962,6 +1066,45 @@ pub fn installs_procedure(group: u8, id: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave_master_265_5_matches_the_audited_tables() {
+        use std::collections::BTreeSet;
+        let ledger = include_str!("../../../../src/adr/wave-master-265-5-abi-audit.csv");
+        let mut registered = BTreeSet::new();
+        for row in ledger.lines().skip(1) {
+            // The free-form notes after the descriptor fields may contain commas.
+            let fields: Vec<_> = row.splitn(10, ',').collect();
+            let (g, id) = fields[0].split_once(':').unwrap();
+            let group = u8::from_str_radix(g, 16).unwrap();
+            let id = u16::from_str_radix(id, 16).unwrap();
+            assert!(registered.insert((group, id)));
+            let call = lookup_wave_master_265_5(group, id).unwrap();
+            let expected = (fields[3].parse().unwrap(), fields[4].parse().unwrap(), !fields[8].is_empty());
+            assert_eq!((call.argc, call.stack_outputs, call.installs_procedure), expected, "{}", fields[0]);
+            assert_eq!(lookup_profile(NativeAbiProfile::WaveMaster, group, id), Some(call));
+        }
+        assert_eq!(registered.len(), 205);
+        for group in [0x80, 0x90, 0xa0] {
+            for id in 0..=255 {
+                assert_eq!(lookup_wave_master_265_5(group, id).is_some(), registered.contains(&(group, id)));
+            }
+        }
+    }
+
+    #[test]
+    fn wave_master_keeps_individual_overrides_and_shared_extensions() {
+        let mut abi = NativeAbi::from(NativeAbiProfile::WaveMaster);
+        assert_eq!(abi.call_name_override(0x80, 0x14), Some("SumInputDescriptorCounts"));
+        assert_eq!(abi.lookup(0x90, 0x1c), Some(NativeCallAbi::direct(2, 0)));
+        assert_eq!(abi.lookup(0x91, 0xfa), Some(NativeCallAbi::direct(0, 1)));
+        assert!(lookup(0x80, 0x05).is_some());
+        assert!(abi.lookup(0x80, 0x05).is_none());
+        assert_eq!(abi.arg_count(0x80, 0x05), None);
+        abi.variants.scale_bitmap_1c = true;
+        assert_eq!(abi.lookup(0x90, 0x1c), Some(NativeCallAbi::direct(5, 0)));
+        assert_eq!(abi.call_name_override(0x90, 0x1c), Some("GraphScaleBitmap"));
+    }
 
     #[test]
     fn wave_master_ii_preserves_the_297_25_operand_stack() {

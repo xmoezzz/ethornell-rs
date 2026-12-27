@@ -31,6 +31,7 @@ impl RuntimeTraceApi {
             return None;
         }
         // 41AC70 -> 420930 controls the already loaded WaveMaster BGM.
+        let wave_master = self.native_abi.sound == crate::NativeAbiProfile::WaveMaster;
         let wave_master_bgm_control =
             self.native_abi.sound.uses_wave_master() && id == 0x11;
         let wave_master_ramp =
@@ -83,7 +84,7 @@ impl RuntimeTraceApi {
             }
             if channel as u32 as usize >= limit {
                 // sub_4985B0 (BGM, 16) / sub_4984C0 (SE, 64).
-                let message = if wave_master_bgm_control || limit == 16 {
+                let message = if matches!(limit, 8 | 16) {
                     format!("無効な音楽チャンネル番号 [ {channel} ] が指定されました")
                 } else {
                     format!("無効な効果音番号 [ {channel} ] が指定されました")
@@ -358,7 +359,7 @@ impl RuntimeTraceApi {
                         0,
                     ));
                 }
-                if self.is_music_room_bgm_channel(channel) {
+                if !wave_master && self.is_music_room_bgm_channel(channel) {
                     for room_channel in self.music_room_bgm_channels() {
                         if room_channel == channel {
                             continue;
@@ -397,11 +398,20 @@ impl RuntimeTraceApi {
                 }
                 let loaded =
                     self.load_native_sound_slot_from_archive(channel, &archive, &file, 1.0, 1.0, 0);
-                call.complete_procedure(
-                    crate::native_call::NativeProcedureClass::LoadSound,
-                    i32::from(!loaded),
-                );
-                self.sound_load_process_handle(channel, loaded)
+                if wave_master {
+                    if !loaded {
+                        return Some(Err(crate::VmError::Runtime(format!(
+                            "Could not load WaveMaster sound {archive} : {file}"
+                        ))));
+                    }
+                    crate::Value::None
+                } else {
+                    call.complete_procedure(
+                        crate::native_call::NativeProcedureClass::LoadSound,
+                        i32::from(!loaded),
+                    );
+                    self.sound_load_process_handle(channel, loaded)
+                }
             }
             0x21 => {
                 let decode_gain = native_audio_fixed(pop_int_value(stack).unwrap_or(65_536));
@@ -887,23 +897,28 @@ impl RuntimeTraceApi {
         true
     }
 
+    fn find_native_audio_entry(
+        &self,
+        archive: &str,
+        file: &str,
+    ) -> Option<(&ResourceManager, crate::archive::ResourceEntry)> {
+        std::iter::once(&self.manager)
+            .chain(self.wave_master_media.as_ref())
+            .find_map(|manager| find_runtime_resource(manager, archive, file).map(|entry| (manager, entry)))
+    }
+
     /// Read only enough header bytes from `archive:file` to classify the audio
     /// container without reading the entire sound file twice from storage.
     fn probe_native_audio_asset(&self, archive: &str, file: &str) -> Option<(crate::audio::AudioInfo, usize)> {
-        let entry = if archive.is_empty() {
-            self.manager.find(file)
-        } else {
-            find_runtime_resource(&self.manager, archive, file)
-        }?;
-        let (prefix, total_len) = self.manager.read_by_entry_decoded_prefix(&entry, 256).ok()?;
+        let (manager, entry) = self.find_native_audio_entry(archive, file)?;
+        let (prefix, total_len) = manager.read_by_entry_decoded_prefix(&entry, 256).ok()?;
         let info = crate::audio::probe_audio(&prefix);
         if info.kind == crate::audio::AudioKind::BurikoWaveBoxUnknown
             && let Some(payload_offset) = info.payload_offset
             && payload_offset.saturating_add(4) > prefix.len()
             && payload_offset.saturating_add(4) <= total_len
         {
-            if let Ok((wider, wider_len)) = self
-                .manager
+            if let Ok((wider, wider_len)) = manager
                 .read_by_entry_decoded_prefix(&entry, payload_offset.saturating_add(4))
             {
                 return Some((crate::audio::probe_audio(&wider), wider_len));
@@ -958,12 +973,8 @@ impl RuntimeTraceApi {
     }
 
     fn load_native_audio_asset(&self, archive: &str, file: &str) -> Option<AudioAsset> {
-        let entry = if archive.is_empty() {
-            self.manager.find(file)
-        } else {
-            find_runtime_resource(&self.manager, archive, file)
-        }?;
-        let bytes = self.manager.read_by_entry_decoded(&entry).ok()?;
+        let (manager, entry) = self.find_native_audio_entry(archive, file)?;
+        let bytes = manager.read_by_entry_decoded(&entry).ok()?;
         let resolved_archive = entry
             .archive_path
             .file_name()
@@ -1202,10 +1213,10 @@ impl RuntimeTraceApi {
         playback_rate: f64,
         native_start_parameter: i32,
     ) -> bool {
-        let Some(entry) = find_runtime_resource(&self.manager, archive, file) else {
+        let Some((manager, entry)) = self.find_native_audio_entry(archive, file) else {
             return false;
         };
-        let Ok(bytes) = self.manager.read_by_entry_decoded(&entry) else {
+        let Ok(bytes) = manager.read_by_entry_decoded(&entry) else {
             return false;
         };
         self.sound_slots.insert(

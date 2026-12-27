@@ -289,18 +289,14 @@ impl Vm {
         api.call_user(&mut call)?.ok_or(VmError::UnknownDispatch { group: 0x80, id })
     }
 
-    fn wave_master_install<A: SysApi>(&mut self, api: &mut A) -> VmResult<Value> {
+    fn wave_master_ii_install<A: SysApi>(&mut self, api: &mut A) -> VmResult<Value> {
         // 4216A0 adds a mode and a per-disc data filename to 41C8C0.
-        let second = self.native_abi.system == NativeAbiProfile::WaveMaster2;
-        let mode = if second { self.pop_int()? } else { 0 };
+        let mode = self.pop_int()?;
         let prompt = self.pop_string_lossy()?;
         let info_file = self.pop_string_lossy()?;
         let uninstall_source = self.pop_string_lossy()?;
         let product = self.pop_string_lossy()?;
-        let mut metadata = vec![info_file];
-        if second {
-            metadata.push(self.pop_string_lossy()?);
-        }
+        let metadata = vec![info_file, self.pop_string_lossy()?];
         let flags = self.pop_int()?;
         let messages = self.pop_ptr()?;
         let markers = self.pop_ptr()?;
@@ -343,6 +339,55 @@ impl Vm {
         Ok(Value::Int(i32::from(installed)))
     }
 
+    fn wave_master_install<A: SysApi>(&mut self, api: &mut A) -> VmResult<Value> {
+        // 41C8C0 -> 416380: one ordered file list and three parallel arrays
+        // describing how many files, which marker and which prompt belong to
+        // each volume. The final strings include Windows shell information.
+        let _initial_prompt = self.pop_nullable_string()?;
+        let path_file = self.pop_string_lossy()?;
+        let _windows_uninstaller = self.pop_nullable_string()?;
+        let product = self.pop_string_lossy()?;
+        let save_slots = self.pop_int()?.max(0) as u32;
+        let prompts = self.pop_ptr()?;
+        let markers = self.pop_ptr()?;
+        let counts = self.pop_ptr()?;
+        let volume_count = self.pop_int()?;
+        let files = self.pop_ptr()?;
+        let destination = self.pop_string_lossy()?;
+
+        if volume_count <= 0 || [files, counts, markers, prompts].contains(&0) {
+            return Ok(Value::Int(0));
+        }
+        let volume_count = volume_count as usize;
+        let Some(array_size) = volume_count.checked_mul(4) else {
+            return Ok(Value::Int(0));
+        };
+        for pointer in [counts, markers, prompts] {
+            self.resolve_range(pointer, array_size)?;
+        }
+        let allowed = (0..volume_count)
+            .map(|index| self.read_int(counts + index as u32 * 4, 2))
+            .collect::<VmResult<Vec<_>>>()?;
+        let Some(file_slots) = allowed.iter().try_fold(1usize, |sum, &count| {
+            sum.checked_add(usize::try_from(count as i32).ok()?)
+        }) else {
+            return Ok(Value::Int(0));
+        };
+        let files = self.read_zero_terminated_string_pointer_list(files, file_slots)?;
+        let markers = self.read_counted_string_pointer_list(markers, volume_count)?;
+        let prompts = self.read_counted_string_pointer_list(prompts, volume_count)?;
+        let mut files = files.into_iter();
+        let volumes = markers.into_iter().zip(prompts).zip(allowed)
+            .map(|((marker, prompt), count)| WaveMasterInstallVolume {
+                marker,
+                prompt,
+                files: files.by_ref().take(count as usize).collect(),
+            })
+            .collect();
+        let request = WaveMasterInstallRequest { destination, volumes, save_slots, product, path_file };
+        Ok(Value::Int(i32::from(api.run_wave_master_installer(&request))))
+    }
+
     pub(super) fn try_version_system<A: SysApi>(
         &mut self,
         api: &mut A,
@@ -377,23 +422,35 @@ impl Vm {
             || (variants.cursor_index_62 && id == 0x62))
         {
             let result = match id {
-                // 41B480/41B4D0 transfer the first 256 bytes of global data.
+                // 41AFC0 uses one CRT draw and a 15-bit divisor.
+                0x02 => {
+                    let divisor = self.pop_int()? & 0x7fff;
+                    let random = self.rand_msvc_with_api(api);
+                    if divisor == 0 {
+                        return Err(VmError::Runtime("WaveMaster random divisor is zero".into()));
+                    }
+                    Some(Value::Int(random % divisor))
+                }
+                // 41B480 and 41B4D0 use the first 256 bytes of the
+                // engine's global script-data region.
                 0x38 | 0x39 => {
                     let path = format!("{}Bgi.dat", self.resource_primary_root(api));
-                    let ok = if id == 0x38 {
-                        if let Some(bytes) = api.read_user_file_bytes(&path).filter(|b| b.len() == 256) {
-                            let range = self.resolve_write_range(0, bytes.len())?;
-                            self.memory[range].copy_from_slice(&bytes);
-                            self.clear_shadow_values(0, bytes.len());
+                    let status = if id == 0x38 {
+                        if let Some(bytes) = api.read_user_file_bytes(&path)
+                            && let Some(settings) = bytes.get(..0x100)
+                        {
+                            let range = self.resolve_write_range(0, settings.len())?;
+                            self.memory[range].copy_from_slice(settings);
+                            self.clear_shadow_values(0, settings.len());
                             true
                         } else {
                             false
                         }
                     } else {
-                        let range = self.resolve_range(0, 256)?;
+                        let range = self.resolve_range(0, 0x100)?;
                         api.write_file_bytes(&path, &self.memory[range])
                     };
-                    Some(Value::Int(i32::from(ok)))
+                    Some(Value::Int(i32::from(status)))
                 }
                 // 41E980..41EB26 store an ordered string list for each key.
                 0x98 => {
@@ -431,13 +488,20 @@ impl Vm {
                     };
                     Some(Value::Int(status))
                 }
-                // 41C8C0 takes a file list and per-disc marker/prompt arrays.
-                0xf2 => Some(self.wave_master_install(api)?),
+                0xf2 if self.native_abi.system == NativeAbiProfile::WaveMaster => {
+                    Some(self.wave_master_install(api)?)
+                }
+                0xf7 if self.native_abi.system == NativeAbiProfile::WaveMaster => {
+                    Some(Value::Int(i32::from(api.shortcut_creation_available())))
+                }
+                0xf2 => Some(self.wave_master_ii_install(api)?),
                 // 416700 tests for the DirectX component replaced by our host.
                 0xf7 => Some(Value::Int(1)),
                 // 415F90 and 4149F0 use the folder-file and special-folder
                 // contracts later moved to FA and FB.
-                0xf8 | 0xf9 => return self.try_builtin_sys_with_api(api, group, id + 2),
+                0xf8 | 0xf9 if self.native_abi.system == NativeAbiProfile::WaveMaster2 => {
+                    return self.try_builtin_sys_with_api(api, group, id + 2)
+                }
                 // 41BA70 accepts the five cursors supplied by the engine.
                 0x62 => {
                     let cursor = self.pop_int()?;

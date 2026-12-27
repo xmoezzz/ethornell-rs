@@ -50,6 +50,20 @@ pub(super) fn blank(w: u32, h: u32) -> DecodedImage {
 }
 
 impl RuntimeTraceApi {
+    pub(super) fn initialize_native_map(&mut self, object: i32, grid: [u32; 4]) {
+        let [cols, rows, _, _] = grid;
+        let len = (cols as usize + 1) * (rows as usize + 1);
+        let map = self.native_maps.entry(object).or_default();
+        map.grid = Some(grid);
+        map.atlas = None;
+        map.viewport = None;
+        map.current = vec![u16::MAX; len];
+        map.desired = vec![0; len];
+        map.cache = None;
+        map.dirty = false;
+        self.graph_layers.remove(&object);
+    }
+
     pub(super) fn configure_native_map(
         &mut self,
         id: u16,
@@ -62,7 +76,7 @@ impl RuntimeTraceApi {
         if id == 0x75 {
             target_checks::priority(a[6])?;
             target_checks::effect_level(a[5])?;
-            target_checks::effect_mode(a[4])?;
+            target_checks::graph_effect_mode(self.native_abi.graph90, a[4])?;
             target_checks::bitmap(a[3])?;
         }
         if self.display_tree.kind(object) != Some(NativeDisplayKind::Map) {
@@ -106,15 +120,7 @@ impl RuntimeTraceApi {
                 if cols == 0 || rows == 0 || cols > 1024 / cw || rows > 768 / ch {
                     return Err(err(format!("無効なビューサイズ [ {} , {} ] が指定されました", a[1], a[2])));
                 }
-                let map = self.native_maps.entry(object).or_default();
-                map.grid = Some([cols, rows, cw, ch]);
-                map.atlas = None;
-                map.viewport = None;
-                map.current = vec![u16::MAX; ((cols + 1) * (rows + 1)) as usize];
-                map.desired = vec![0; map.current.len()];
-                map.cache = None;
-                map.dirty = false;
-                self.graph_layers.remove(&object);
+                self.initialize_native_map(object, [cols, rows, cw, ch]);
             }
             0x77 | 0x79 => {
                 let map = self.native_maps.entry(object).or_default();
@@ -212,6 +218,11 @@ impl RuntimeTraceApi {
             return false;
         }
         let map = self.native_maps.entry(object).or_default();
+        if self.native_abi.graph90 == crate::NativeAbiProfile::WaveMaster
+            && map.grid.is_none_or(|[cols, rows, _, _]| width <= cols || height <= rows)
+        {
+            return false;
+        }
         map.source = Some(([width, height], tiles.to_vec()));
         map.viewport = None;
         for (current, desired) in map.current.iter_mut().zip(&map.desired) {

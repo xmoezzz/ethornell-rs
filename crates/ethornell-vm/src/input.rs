@@ -26,22 +26,23 @@ impl Vm {
             return Ok(Some(Value::Int(api.query_input_event_bits(self.pop_int()?))));
         }
         if self.native_abi.system == NativeAbiProfile::WaveMaster && opcode.group == 0x80 {
-            // Build 265.5 at 41B1D0, 41B230 and 41B260 respectively.
             let result = match opcode.id {
                 0x11 => {
-                    api.set_input_master_gate(self.pop_int()?);
+                    let value = self.pop_int()?;
+                    api.set_input_latched_state(value);
                     return Ok(Some(Value::None));
                 }
                 0x12 => {
-                    api.set_input_latched_state(self.pop_int()?);
+                    let value = self.pop_int()?;
+                    api.set_wave_master_left_button_polling(value != 0);
                     return Ok(Some(Value::None));
                 }
                 0x13 => {
-                    api.clear_input_records();
+                    api.clear_wave_master_input_records();
                     return Ok(Some(Value::None));
                 }
-                // 41B0E0 sums the +0x0C accumulators of a descriptor list.
-                0x14 => return self.try_builtin_sys_with_api(api, 0x80, 0x12),
+                0x14 => Some(self.sum_input_descriptor_counts(api)?),
+                // Build 265.5 at 41B1D0, 41B230 and 41B260 respectively.
                 0x1a => {
                     let descriptor = self.pop_int()?;
                     let scope = self.pop_int()?;
@@ -158,6 +159,38 @@ impl Vm {
             }
             _ => Ok(None),
         }
+    }
+
+    pub(super) fn sum_input_descriptor_counts<A: SysApi>(&mut self, api: &mut A) -> VmResult<i32> {
+        let descriptors = self.pop_ptr()?;
+        let mut total = 0i32;
+        if descriptors != 0 {
+            let start = self.memory_addr(descriptors) as usize;
+            if start >= self.memory.len() {
+                return Err(VmError::MemoryOutOfBounds {
+                    addr: self.memory_addr(descriptors),
+                    size: 4,
+                });
+            }
+            let max_entries = (self.memory.len() - start) / 4;
+            let mut terminated = false;
+            for index in 0..max_entries {
+                let descriptor = self
+                    .read_int(descriptors.wrapping_add((index as u32).wrapping_mul(4)), 2)?
+                    as i32;
+                if descriptor == 0 {
+                    terminated = true;
+                    break;
+                }
+                total = total.wrapping_add(api.peek_input_state(descriptor));
+            }
+            if !terminated {
+                return Err(VmError::Runtime(
+                    "Input descriptor array is not zero terminated".into(),
+                ));
+            }
+        }
+        Ok(total)
     }
 
     fn read_zero_terminated_input_descriptors(&self, ptr: u32) -> VmResult<Vec<i32>> {

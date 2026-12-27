@@ -44,6 +44,48 @@ pub(crate) struct BackfPrimaryCache {
 }
 
 impl RuntimeTraceApi {
+    fn wave_master_blit_window(
+        &mut self,
+        [bitmap, x, y, window, mode, level]: [i32; 6],
+    ) -> crate::VmResult<()> {
+        let fail = |message: String| crate::VmError::Runtime(message);
+        // 419900 validates the bitmap slot, effect mode and level first.
+        if !(0..1024).contains(&bitmap) {
+            return Err(fail(format!("Invalid bitmap handle {bitmap}")));
+        }
+        if !matches!(mode, 0..=2 | 0x40 | 0x80 | 0xc0 | 0xc1 | 0xf0) {
+            return Err(fail(format!("Invalid WaveMaster effect mode {mode}")));
+        }
+        target_checks::effect_level(level)?;
+        self.graph92_require_window(window)?;
+        let info = self
+            .query_bitmap_info(bitmap)
+            .ok_or_else(|| fail(format!("Output bitmap {bitmap} does not exist")))?;
+        let surface = &self.graph_surfaces[&window];
+        if x >= info.width as i32
+            || y >= info.height as i32
+            || x.saturating_add(surface.width as i32) <= 0
+            || y.saturating_add(surface.height as i32) <= 0
+        {
+            return Err(fail(format!("Output position ({x}, {y}) is outside bitmap {bitmap}")));
+        }
+        if !matches!(info.format, 1 | 2) {
+            return Err(fail(format!("Output bitmap {bitmap} has an incompatible pixel format")));
+        }
+        let source = snapshot::compose_window_bitmap(self, window)
+            .ok_or_else(|| fail(format!("Window {window} has no bitmap")))?;
+        let mut destination = self
+            .graph_bitmap_image(bitmap)
+            .ok_or_else(|| fail(format!("Output bitmap {bitmap} does not exist")))?;
+        bitmap_blend::blit_wave_master_window(
+            &mut destination, &source, x, y, info.format == 2, mode, level as u32,
+        );
+        if !self.replace_graph_bitmap_pixels(bitmap, destination) {
+            return Err(fail(format!("Could not draw window {window} into bitmap {bitmap}")));
+        }
+        Ok(())
+    }
+
     fn graph90_source_args(stack: &mut Vec<crate::Value>, count: usize) -> Vec<i32> {
         let mut values = pop_args(stack, count)
             .iter()
@@ -2644,18 +2686,21 @@ impl RuntimeTraceApi {
                 self.trace_graph(format!("primary bitmap=#{bitmap} (90:0B)"));
                 crate::Value::None
             }
+            (0x90, 0x9A) if self.native_abi.arg_count(0x90, 0x9a) == Some(1) => {
+                self.wave_master_caret_at_text_end = pop_int_value(stack).unwrap_or_default() != 0;
+                crate::Value::None
+            }
+            (0x90, 0x1C) if self.native_abi.graph90 == crate::NativeAbiProfile::WaveMaster => {
+                let source = pop_int_value(stack).unwrap_or_default();
+                let destination = pop_int_value(stack).unwrap_or_default();
+                if let Err(error) = self.wave_master_grayscale_bitmap(destination, source) {
+                    return Some(Err(error));
+                }
+                crate::Value::None
+            }
             (0x90, 0x0F) => {
                 let color = pop_int_value(stack).unwrap_or_default();
                 self.graph_bitmap_unblend_color = color;
-                crate::Value::None
-            }
-            (0x90, 0x1c) if self.native_abi.graph90 == crate::NativeAbiProfile::WaveMaster => {
-                // 4187C0 -> 401BC0 creates a destination with the source size.
-                let source = pop_int_value(stack).unwrap_or_default();
-                let destination = pop_int_value(stack).unwrap_or_default();
-                if !self.clone_graph_bitmap(source, destination) {
-                    return Some(Err(crate::VmError::Runtime("90:1C: missing bitmap".into())));
-                }
                 crate::Value::None
             }
             (0x90, 0x19..=0x1D) => {
@@ -3440,6 +3485,7 @@ impl RuntimeTraceApi {
                 crate::Value::None
             }
             (0x90, 0x56) => {
+                // The VM maps build 265.5 sprite setup (90:55) here.
                 // sub_47C2D0 pops priority, alpha, blend mode, bitmap, y, x,
                 // sprite; sub_43E690 refuses a missing sprite or bitmap.
                 let args = Self::graph90_source_args(stack, 7);
@@ -3448,13 +3494,11 @@ impl RuntimeTraceApi {
                         "Graph90:56 expected seven arguments".into(),
                     )));
                 }
-                if let Err(error) = Self::graph90_validate_sprite_arguments(
-                    id,
-                    args[6],
-                    args[5],
-                    args[4],
-                    &[args[3]],
-                ) {
+                if let Err(error) = target_checks::priority(args[6])
+                    .and_then(|()| target_checks::effect_level(args[5]))
+                    .and_then(|()| target_checks::graph_effect_mode(self.native_abi.graph90, args[4]))
+                    .and_then(|()| target_checks::bitmap(args[3]))
+                {
                     return Some(Err(error));
                 }
                 if !self.graph90_object_matches(
@@ -4397,7 +4441,21 @@ impl RuntimeTraceApi {
             }
             (0x90, 0x70) => {
                 let grid = if self.native_abi.graph90 == crate::NativeAbiProfile::WaveMaster {
-                    Some(Self::graph90_source_args(stack, 3))
+                    // 419130 initializes the view and its square tile size at creation.
+                    let args = Self::graph90_source_args(stack, 3);
+                    let [cols, rows, tile] = args.as_slice() else {
+                        return Some(Err(crate::VmError::Runtime("Missing WaveMaster map dimensions".into())));
+                    };
+                    let [cols, rows, tile] = [*cols as u32, *rows as u32, *tile as u32];
+                    let raster_extent = |cells: u32| cells.checked_add(1)?.checked_mul(tile);
+                    let valid = cols != 0 && rows != 0 && tile != 0 && tile % 4 == 0
+                        && raster_extent(cols)
+                            .zip(raster_extent(rows))
+                            .is_some_and(|(w, h)| snapshot::raster_byte_len(w, h).is_ok());
+                    if !valid {
+                        return Some(Err(crate::VmError::Runtime("Invalid WaveMaster map dimensions".into())));
+                    }
+                    Some([cols, rows, tile, tile])
                 } else {
                     None
                 };
@@ -4413,12 +4471,8 @@ impl RuntimeTraceApi {
                         "これ以上、マップオブジェクトを生成する事は出来ません".into(),
                     )));
                 }
-                if let Some(a) = grid {
-                    // 419130 -> 406DF0 creates a map with square cells.
-                    if let Err(error) = self.configure_native_map(0x76, &[handle, a[0], a[1], a[2], a[2]]) {
-                        self.graph90_release_object(handle, GRAPH90_MAP_TAG, 8, GRAPH90_CLASS_MAP);
-                        return Some(Err(error));
-                    }
+                if let Some(grid) = grid {
+                    self.initialize_native_map(handle, grid);
                 }
                 crate::Value::Int(handle)
             }
@@ -4465,7 +4519,12 @@ impl RuntimeTraceApi {
                 self.graph90_record_call(args[0],id,&args);
                 crate::Value::None
             }
-            (0x90, 0x78) => unreachable!("90:78 uses the VM u16 tile-table bridge"),
+            (0x90, 0x8d) if self.native_abi.graph90 == crate::NativeAbiProfile::WaveMaster => {
+                let Ok(args) = Self::graph90_source_args(stack, 6).try_into() else {
+                    return Some(Err(crate::VmError::Runtime("Missing WaveMaster window blit arguments".into())));
+                };
+                return Some(self.wave_master_blit_window(args).map(|()| crate::Value::None));
+            }
             (0x90, 0x91) => {
                 let scope_value = pop_int_value(stack).unwrap_or_default();
                 let mode = pop_int_value(stack).unwrap_or_default();
