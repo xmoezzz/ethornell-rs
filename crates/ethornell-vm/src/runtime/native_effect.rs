@@ -803,7 +803,7 @@ impl RuntimeTraceApi {
                 .or_default()
                 .insert(layer);
         }
-        self.graph_redraw_requested = Some(false);
+        self.graph_redraw_requested.get_or_insert(false);
     }
 
     pub(super) fn dispatch_native_effect(

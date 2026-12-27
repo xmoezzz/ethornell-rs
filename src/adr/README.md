@@ -20,6 +20,7 @@ transcripts or re-running IDA.
 | [0011](0011-ps-vita-image-and-text-performance.md) | Scope image and text performance trade-offs to PS Vita | Accepted |
 | [0012](0012-shared-api-capacities.md) | Use the largest verified capacity for equivalent BGI calls | Accepted |
 | [0013](0013-wave-master-local-media-installation.md) | Install WaveMaster games from local directories | Accepted |
+| [0014](0014-bp-deadlines-and-presentation.md) | Schedule BP waits independently of scene redraws | Accepted |
 
 Template: `# NNNN. Title`, then **Status**, **Context**, **Decision**,
 **Consequences**, and (while open) **Progress / next step**.

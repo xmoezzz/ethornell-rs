@@ -572,7 +572,9 @@ impl Vm {
                 Value::Int(i32::from(registered))
             }
             (0x80, 0xee) if self.native_abi.variants.system_ee_result => return Ok(None),
-            (0x80, 0xec..=0xee) if extended => self.execute_native_extension(api,id)?,
+            (0x80, 0xec..=0xee) if self.native_abi.uses_extension_modules() => {
+                self.execute_native_extension(api, id)?
+            }
             (0x81, 0xb8|0xb9) => Value::Int(self.search_native_records(id == 0xb9)?),
             (0x81, 0x34) => {
                 // EC050 -> DCProcExamineHealthOfFile. The null archive is 9;

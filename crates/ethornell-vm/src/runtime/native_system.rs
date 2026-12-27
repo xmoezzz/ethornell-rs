@@ -8,6 +8,8 @@ pub(super) struct NativeSystemState {
     #[cfg(any(target_os="vita",target_os="horizon"))]
     pub(super) mutex_names: BTreeMap<String,u64>,
     pub(super) main_loop_wait_override: i32,
+    pub(super) idle_elapsed_ms: u64,
+    pub(super) sample_elapsed_ms: u64,
     pub(super) drag_drop_enabled: bool,
     pub(super) fullscreen_hotkeys_enabled: bool,
     pub(super) fullscreen_hotkeys: Vec<i32>,
@@ -25,6 +27,14 @@ pub(super) struct NativeSystemState {
 }
 
 impl NativeSystemState {
+    pub(super) fn new() -> Self {
+        Self {
+            raster_wait_enabled: 1,
+            main_loop_wait_override: 1,
+            ..Self::default()
+        }
+    }
+
     /// Sys80:1E mouse-button mapping mode (dword_56691C, sub_48EE70).
     pub(super) fn mouse_button_mapping_mode(&self) -> i32 {
         self.cursor_button_mode

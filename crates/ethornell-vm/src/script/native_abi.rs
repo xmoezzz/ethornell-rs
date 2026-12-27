@@ -48,6 +48,7 @@ pub struct InstructionVariants {
     pub getchar_three_results: bool,
     pub caret_without_status: bool,
     pub system_ee_result: bool,
+    pub extension_modules: bool,
     pub system_ef_result: bool,
     pub bp_7f_no_operands: bool,
     pub bp_7f_sort: bool,
@@ -114,6 +115,7 @@ impl InstructionVariants {
         self.getchar_three_results |= other.getchar_three_results;
         self.caret_without_status |= other.caret_without_status;
         self.system_ee_result |= other.system_ee_result;
+        self.extension_modules |= other.extension_modules;
         self.system_ef_result |= other.system_ef_result;
         self.bp_7f_no_operands |= other.bp_7f_no_operands;
         self.bp_7f_sort |= other.bp_7f_sort;
@@ -199,6 +201,7 @@ impl InstructionVariants {
             (0xa0, 0x14) if self.bgm_ramp_14 => Some(NativeCallAbi::direct(3, 0)),
             (0xb0, 0x03) if self.unconditional_window_move => Some(NativeCallAbi::direct(2, 0)),
             (0x80, 0xee) if self.system_ee_result => Some(NativeCallAbi::direct(0, 1)),
+            (0x80, 0xec..=0xee) if self.extension_modules => module_contract(id),
             (0x80, 0xef) if self.system_ef_result => Some(NativeCallAbi::direct(1, 1)),
             (0x90, 0x9a) if self.caret_without_status => Some(NativeCallAbi::direct(3, 0)),
             _ => None,
@@ -241,6 +244,11 @@ impl From<NativeAbiProfile> for NativeAbi {
 }
 
 impl NativeAbi {
+    pub fn uses_extension_modules(self) -> bool {
+        self.variants.extension_modules
+            || matches!(self.system, NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused)
+    }
+
     pub fn has_7f_selector(self) -> bool {
         self.has_7f_buffers() || self.variants.bp_7f_sort
     }
@@ -266,6 +274,9 @@ impl NativeAbi {
     pub fn call_name_override(self, group: u8, id: u16) -> Option<&'static str> {
         let v = self.variants;
         Some(match (group, id) {
+            (0x80, 0xec) if self.uses_extension_modules() => "OpenNativeExtension",
+            (0x80, 0xed) if self.uses_extension_modules() => "ReleaseNativeExtension",
+            (0x80, 0xee) if self.uses_extension_modules() && !v.system_ee_result => "CallNativeExtension",
             (0x7f, 0) if self.has_7f_selector() => "SortRecords",
             (0x80, 0x1c) if v.cursor_motion_1c => "ConfigureCursorMotion",
             (0x90, 0x1c) if v.scale_bitmap_1c => "GraphScaleBitmap",
@@ -346,6 +357,13 @@ impl NativeAbiProfile {
 
     /// Names for selectors whose reference-table labels would be misleading.
     pub fn call_name_override(self, group: u8, id: u16) -> Option<&'static str> {
+        if self == Self::ModernFused && group == 0xe0 {
+            return match id {
+                0x90 => Some("DebugClearCallCounts"),
+                0x92 => Some("DebugWriteCallCounts"),
+                _ => None,
+            };
+        }
         if self == Self::WaveMaster {
             return wave_master_call_name(group, id);
         }
@@ -466,6 +484,16 @@ impl NativeCallAbi {
     }
 }
 
+fn module_contract(id: u16) -> Option<NativeCallAbi> {
+    let argc = match id {
+        0xec => 2,
+        0xed => 1,
+        0xee => 6,
+        _ => return None,
+    };
+    Some(NativeCallAbi::direct(argc, 1))
+}
+
 /// Runtime extensions and overrides, separate from the original 695-slot table.
 /// A missing registration on an older build does not by itself change a call's
 /// semantics. Resolve genuine selector collisions before shared extensions.
@@ -529,9 +557,7 @@ pub fn extension_contract(profile: NativeAbiProfile, group: u8, id: u16) -> Opti
         (0x7f, _) if profile == ModernFused => return buffer_contract(id),
         (0x80, 0x03 | 0x9f) => (2, 1),
         // ED/EE also name the legacy extension-state query and reset.
-        (0x80, 0xec..=0xee) if matches!(profile, Anipani | ModernFused) => {
-            (match id { 0xec => 2, 0xed => 1, _ => 6 }, 1)
-        }
+        (0x80, 0xec..=0xee) if matches!(profile, Anipani | ModernFused) => return module_contract(id),
         (0x80, 0xed) => (1, 1),
         (0x80, 0xee) => (0, 0),
         (0x80, 0xef) => (1, 0),
@@ -546,6 +572,8 @@ pub fn extension_contract(profile: NativeAbiProfile, group: u8, id: u16) -> Opti
         (0x81, 0x80) => (5, 1),
         (0x81, 0xb8) => (6, 1),
         (0x81, 0xb9) => (7, 1),
+        // 1.689.1 adds both queries. Neither collides with an earlier ABI.
+        (0x90, 0x3e) | (0xb0, 0xc9) => (2, 1),
         // 1.687 pushes a status at 1400D8F90. 1.653.3 at 488420 does not.
         (0x90, 0x9a) if profile == ModernFused => (3, 1),
         (0x90, 0xc1) => (3, 1),
@@ -560,6 +588,7 @@ pub fn extension_contract(profile: NativeAbiProfile, group: u8, id: u16) -> Opti
         (0x91, 0xf9 | 0xfa) => (0, 1),
         (0x92, 0x0e) => (3, 0),
         (0x92, 0x0f) => (2, 0),
+        (0x92, 0x1b) => (3, 0),
         (0x92, 0x31 | 0x3d | 0x95) => (1, 1),
         (0x92, 0x94) => (2, 1),
         (0x92, 0x99) => (7, 1),
@@ -1154,6 +1183,8 @@ mod tests {
     fn profile_free_stack_analysis_uses_shared_call_contracts() {
         use crate::script::calls::{known_call_arg_count, known_call_returns_value, known_call_stack_output_count};
         for (group, id, args, outputs) in [
+            (0x90, 0x3e, 2, 1),
+            (0xb0, 0xc9, 2, 1),
             (0x91, 0xf8, 3, 0),
             (0x91, 0xfa, 0, 1),
             (0x92, 0x94, 2, 1),

@@ -277,6 +277,7 @@ impl ApplicationHandler for WindowApp {
             pending_input_events,
             pending_drop,
             frame_pacing,
+            next_frame,
             host_clock_origin,
             last_engine_clock_ms,
             last_audio_clock_ms,
@@ -628,12 +629,17 @@ impl ApplicationHandler for WindowApp {
                 if !std::mem::take(scheduled_redraw) {
                     renderer.invalidate_presentation();
                 }
-                *frame_index = frame_index.saturating_add(1);
-                // Advance the pause-adjusted engine clock by the real elapsed
-                // milliseconds, but execute exactly one cooperative scheduler
-                // pass for this host main-loop iteration. Presentation remains
-                // paced at roughly 16 ms; it is not the VM time quantum.
+
+                // The shared scheduler resolves BP deadlines within the
+                // elapsed host interval before requesting a scene sample.
                 let frame_now = Instant::now();
+                frame_pacing.between_samples = frame_now < *next_frame;
+                if !frame_pacing.between_samples {
+                    *frame_index = frame_index.saturating_add(1);
+                    while *next_frame <= frame_now {
+                        *next_frame += Duration::from_millis(NATIVE_TICK_MS);
+                    }
+                }
                 let host_clock_ms = frame_now
                     .saturating_duration_since(*host_clock_origin)
                     .as_millis()
@@ -641,7 +647,7 @@ impl ApplicationHandler for WindowApp {
                 let raw_elapsed_ms = host_clock_ms.saturating_sub(*last_engine_clock_ms);
                 *last_engine_clock_ms = host_clock_ms;
                 // sub_499290 drops gaps above the Sys81:04 threshold in
-                // `begin_native_pass`.
+                // `run_frame`.
                 let elapsed_ms = raw_elapsed_ms;
                 let audio_elapsed_ms = host_clock_ms.saturating_sub(*last_audio_clock_ms);
                 *last_audio_clock_ms = host_clock_ms;
@@ -812,7 +818,7 @@ impl ApplicationHandler for WindowApp {
                         let report = last_report.as_ref();
                         tracing::info!(
                             steps = frame_report.total_steps,
-                            scheduler_passes_per_native_tick = 1,
+                            between_samples = frame_pacing.between_samples,
                             program = report.map(|report| report.program.as_str()),
                             pc = report.map(|report| report.pc),
                             offset = ?report.and_then(|report| report.offset),
@@ -955,7 +961,7 @@ impl ApplicationHandler for WindowApp {
                         renderer.invalidate_presentation();
                     }
                 }
-                if !cfg!(target_os = "macos") || (!*occluded && renderer.needs_present()) {
+                if !*occluded && renderer.needs_present() {
                     window.pre_present_notify();
                     match renderer.render_frame(self.hidpi_text) {
                         Ok(presented) => {
@@ -989,17 +995,32 @@ impl ApplicationHandler for WindowApp {
     fn about_to_wait(&mut self, target: &dyn ActiveEventLoop) {
         let now = Instant::now();
         if let Some(graphics) = self.graphics.as_mut() {
-            if now >= self.next_frame {
-                if !graphics.scheduled_redraw {
-                    graphics.scheduled_redraw = true;
-                    graphics.window.request_redraw();
-                }
-                // Keep the native 16 ms phase instead of accumulating render-time drift.
-                while self.next_frame <= now {
-                    self.next_frame += Duration::from_millis(NATIVE_TICK_MS);
+            // Request an earlier host update for real BP deadlines or
+            // queued input. The OS can coalesce requests, so run_frame
+            // also handles every deadline crossed by a late callback.
+            let mut wake = self.next_frame;
+            if let Some(runtime) = self.runtime.as_ref() {
+                if !self.pending_input_events.is_empty() {
+                    wake = now;
+                } else if !runtime.vm.halted
+                    && !runtime.api.engine_clock_frozen
+                    && !runtime.api.native_user.has_blocking_message()
+                    && runtime.api.host.pending.is_empty()
+                    && let Some(delay) = runtime.vm.next_timer_ms()
+                {
+                    let due = self.last_engine_clock_ms.saturating_add(delay);
+                    wake = wake.min(self.host_clock_origin + Duration::from_millis(due));
                 }
             }
-            target.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
+            if now >= wake && !graphics.scheduled_redraw {
+                graphics.scheduled_redraw = true;
+                graphics.window.request_redraw();
+            }
+            target.set_control_flow(if graphics.scheduled_redraw {
+                ControlFlow::Wait
+            } else {
+                ControlFlow::WaitUntil(wake)
+            });
         } else {
             target.set_control_flow(ControlFlow::Wait);
         }

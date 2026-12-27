@@ -3,7 +3,9 @@ use crate::script::{BpInstruction, BpOperand, BpProgram, candidate_call_name};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const DISPATCH_GROUPS: [u8; 9] = [0x7f, 0x80, 0x81, 0x90, 0x91, 0x92, 0xa0, 0xb0, 0xc0];
+pub const DISPATCH_GROUPS: [u8; 11] = [
+    0x7f, 0x80, 0x81, 0x90, 0x91, 0x92, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum CallDomain {
@@ -11,6 +13,8 @@ pub enum CallDomain {
     Graph,
     Sound,
     User,
+    Logic,
+    Diagnostics,
 }
 
 impl CallDomain {
@@ -20,6 +24,8 @@ impl CallDomain {
             0x90..=0x92 => Some(Self::Graph),
             0xa0 => Some(Self::Sound),
             0xb0 | 0xc0 => Some(Self::User),
+            0xd0 => Some(Self::Logic),
+            0xe0 => Some(Self::Diagnostics),
             _ => None,
         }
     }
@@ -30,6 +36,8 @@ impl CallDomain {
             Self::Graph => "graph",
             Self::Sound => "sound",
             Self::User => "user",
+            Self::Logic => "logic",
+            Self::Diagnostics => "diagnostics",
         }
     }
 }
@@ -142,7 +150,7 @@ pub fn summarize_call_sites(sites: impl IntoIterator<Item = CallSite>) -> Vec<Ca
                 inferred_arg_counts: Vec::new(),
                 scripts: scripts.into_iter().take(12).collect(),
                 known: name.is_some(),
-                registered: crate::script::native_abi::lookup(key.group, key.id).is_some(),
+                registered: NativeAbi::default().lookup(key.group, key.id).is_some(),
                 generic: is_generic_native_name(key),
                 used: true,
             }
@@ -151,8 +159,7 @@ pub fn summarize_call_sites(sites: impl IntoIterator<Item = CallSite>) -> Vec<Ca
 }
 
 pub fn registered_call_summary(key: CallKey) -> Option<CallSummary> {
-    crate::script::native_abi::lookup(key.group, key.id)?;
-    Some(empty_summary(key))
+    registered_call_summary_for(key, NativeAbi::default())
 }
 
 pub fn registered_call_summary_for(key: CallKey, abi: crate::script::native_abi::NativeAbi) -> Option<CallSummary> {
@@ -729,10 +736,6 @@ pub fn known_call_arg_count(group: u8, id: u16) -> Option<usize> {
         (0x92, 0xf1) => 6,
         (0x92, 0xf2) => 13,
         (0x92, 0x19) | (0x92, 0x8e) => 1,
-        // Not in the reference build's table: Wonderful Everyday's
-        // logwnd._bp passes (destination, source, width) and pushes nothing
-        // back before its next call.
-        (0x92, 0x1b) => 3,
         // Tayutama2_trial_TG.exe: funcs_486FEE[0x9c] -> sub_4867D0.
         // The native handler pops 21 BP values before calling sub_403B10.
         (0x92, 0x9c) => 21,
@@ -898,6 +901,26 @@ mod tests {
     fn graph_control_selectors_follow_target_abi_descriptor() {
         assert_eq!(known_call_arg_count(0x90, 0x21), Some(9));
         assert_eq!(known_call_arg_count(0x90, 0x22), Some(7));
+    }
+
+    #[test]
+    fn extended_selectors_are_visible_in_scans_and_catalogs() {
+        use super::*;
+        let bytes = [0x90, 0x3e, 0xb0, 0xc9, 0x92, 0x1b, 0xd0, 0xc8, 0xe0, 0x90];
+        let program = crate::script::parse_bp_program(None, &bytes);
+        let sites = scan_program_calls(&program);
+        assert_eq!(sites.len(), 5);
+        let abi = NativeAbi::from(crate::NativeAbiProfile::ModernFused);
+        for (site, argc) in sites.iter().zip([2, 2, 3, 6, 0]) {
+            let summary = registered_call_summary_for(site.key, abi).unwrap();
+            assert!(summary.known && !summary.generic && !summary.used);
+            assert_eq!(summary.arg_count, Some(argc));
+        }
+        let debug = sites.last().unwrap().key;
+        assert_eq!(debug.domain(), Some(CallDomain::Diagnostics));
+        assert_eq!(registered_call_summary(debug).unwrap().arg_count, Some(1));
+        assert_eq!(registered_call_summary_for(debug, abi).unwrap().name, Some("DebugClearCallCounts"));
+        assert!(summarize_call_sites(sites).iter().all(|item| item.registered && item.used));
     }
 
     #[test]

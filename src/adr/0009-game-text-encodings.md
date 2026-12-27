@@ -48,6 +48,13 @@ that explicitly produces UTF-8 records its result as UTF-8, including when
 native UTF-8 mode is disabled. Fragment records preserve the message's
 encoding and count bytes without splitting characters.
 
+A block copy that omits the terminating zero carries neither the decoded
+BCS string nor its encoding tag. The destination keeps the copied bytes.
+In One Night After (BGI 1.689.1), the script appends the zero separately
+and calls BP `strlen` before copying each byte into a display buffer.
+[92:9C](../api/92.md#929c) probes this untagged message for UTF-8 before
+falling back to CP932.
+
 In Amairo Chocolate 2 (BGI 1.667.3), `Sys81:21` converts CP932 sentence keys
 to UTF-8 before the translation lookup. It reads those keys as CP932 even
 when `nls` is `gbk`. Ordinary BCS string reads in the same session use GBK.

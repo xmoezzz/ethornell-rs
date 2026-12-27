@@ -213,6 +213,12 @@ struct Executable<'a> {
 }
 
 fn x86_dispatch_address(code: &[u8]) -> Option<u32> {
+    // 1.656.2 loads table[selector] into EAX and calls the checked register.
+    if code.get(30..36) == Some(&[0x0f, 0xb6, 0xc8, 0x8b, 0x04, 0x8d])
+        && code.get(40..47) == Some(&[0x85, 0xc0, 0x74, 0x15, 0x56, 0xff, 0xd0])
+    {
+        return Some(u32::from_le_bytes(code[36..40].try_into().ok()?));
+    }
     let load = code.get(29..36)?;
     let call = code.get(71..78)?;
     if !load.starts_with(&[0x8b, 0x04, 0xb5])
@@ -392,6 +398,26 @@ impl<'a> Executable<'a> {
             .checked_add_signed(i64::from(i32::from_le_bytes([*a, *b, *c, *d])))
     }
 
+    // 1.656.2 4957E0 / 495810 / 495830. The opening and closing wrappers
+    // identify the pointer pop, integer pop and result push used by EE.
+    fn x86_extension_modules(&self, dispatcher: u64) -> Option<bool> {
+        let open = self.selector_address(dispatcher, 0xec)?;
+        let close = self.selector_address(dispatcher, 0xed)?;
+        let invoke = self.selector_address(dispatcher, 0xee)?;
+        let pointer = self.x86_call_target(open, 10)?;
+        let integer = self.x86_call_target(close, 6)?;
+        let push = self.x86_call_target(open, 36)?;
+        let body = self.code(invoke)?;
+        Some(pointer != integer
+            && self.x86_call_target(open, 19)? == pointer
+            && self.x86_call_target(close, 22)? == push
+            && self.x86_call_target(invoke, 131)? == push
+            && body.get(20..28) == Some(&[0xf7, 0xc6, 0, 0, 0xff, 0xff, 0x74, 7])
+            && body.get(45..50) == Some(&[0x66, 0x85, 0xf6, 0x74, 7])
+            && [28, 50, 82].iter().all(|&i| self.x86_call_target(invoke, i) == Some(pointer))
+            && [13, 35, 57, 68, 75].iter().all(|&i| self.x86_call_target(invoke, i) == Some(integer)))
+    }
+
     fn graph_control_enables_draw(&self, dispatcher: u64) -> Option<bool> {
         // 90:20 and 90:21 share a factory. Its alpha-only path forwards
         // to the same initializer as the position/alpha path.
@@ -424,6 +450,7 @@ impl<'a> Executable<'a> {
             handler(0x80, 0xef),
             handler(0x90, 0x9a),
         );
+        variants.extension_modules = self.x86_extension_modules(table[0x80]) == Some(true);
         variants.control_enables_draw = self.graph_control_enables_draw(table[0x90]) == Some(true);
         // The 1.29 background controller pops two flags and forwards them
         // without pushing a result. Later builds place this call at 90:4C.
@@ -1482,6 +1509,12 @@ mod tests {
         code[74] ^= 4;
         assert_eq!(x86_dispatch_address(&code), None);
         assert_eq!(x86_dispatch_address(&code[..40]), None);
+        code[30..36].copy_from_slice(&[0x0f, 0xb6, 0xc8, 0x8b, 0x04, 0x8d]);
+        code[36..40].copy_from_slice(&0x4fcf68_u32.to_le_bytes());
+        code[40..47].copy_from_slice(&[0x85, 0xc0, 0x74, 0x15, 0x56, 0xff, 0xd0]);
+        assert_eq!(x86_dispatch_address(&code), Some(0x4fcf68));
+        code[46] = 0xd1;
+        assert_eq!(x86_dispatch_address(&code), None);
         let ee = [
             0xe8, 1, 2, 3, 4, 0x8b, 0x4c, 0x24, 4, 0x50, 0xe8, 5, 6, 7, 8, 0x33, 0xc0, 0xc3,
         ];

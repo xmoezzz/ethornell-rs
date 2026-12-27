@@ -170,6 +170,7 @@ pub fn owns_before_host_dispatch(group: u8, id: u16) -> bool {
             0x14 | 0x15
                 | 0x16
                 | 0x29
+                | 0x3E
                 | 0xB4
                 | 0xB5
                 | 0xB6
@@ -201,7 +202,7 @@ pub fn owns_before_host_dispatch(group: u8, id: u16) -> bool {
                 | 0xF7
         ) | (0x92, 0x12 | 0x16 | 0x17 | 0x9B | 0x9E | 0xF1 | 0xF5)
             | (0xA0, 0x86)
-            | (0xB0, 0x27 | 0x80 | 0xA0 | 0xA3 | 0xC1 | 0xC4 | 0xC7)
+            | (0xB0, 0x27 | 0x80 | 0xA0 | 0xA3 | 0xC1 | 0xC4 | 0xC7 | 0xC9)
             | (0xC0, 0x06 | 0xC2 | 0xC3 | 0xF0)
     )
 }
@@ -216,7 +217,7 @@ mod tests {
             for id in 0..=u8::MAX {
                 if owns_before_host_dispatch(group, u16::from(id)) {
                     assert!(
-                        crate::script::native_abi::lookup(group, u16::from(id)).is_some(),
+                        crate::NativeAbi::default().lookup(group, u16::from(id)).is_some(),
                         "VM owns unregistered call 0x{group:02X}:0x{id:02X}"
                     );
                 }

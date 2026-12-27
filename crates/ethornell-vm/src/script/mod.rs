@@ -245,6 +245,8 @@ pub const NATIVE_REGISTERED_OPCODES: &[u8] = &[
 /// implementation classifications before treating a label as target semantics.
 pub fn candidate_call_name(group: u8, id: u16) -> Option<&'static str> {
     match (group, id) {
+        (0x90, 0x3e) => Some("GraphGetPointerObjectAndButtons"),
+        (0xb0, 0xc9) => Some("UserB0_C9_GetStoredFontName"),
         (0x90,0xc1) => Some("GraphValidateImageResources"),
         (0x90,0xcf) => Some("GraphProjectPoint"),
         (0x91,0x00) => Some("GraphSetForcedPresentation"),
@@ -891,6 +893,77 @@ pub fn candidate_call_name(group: u8, id: u16) -> Option<&'static str> {
         (0xc0, 0xc2) => Some("UserC0_C2_ConfigureSpline"),
         (0xc0, 0xc3) => Some("UserC0_C3_SampleSpline"),
         (0xc0, 0xf0) => Some("UserC0_F0_LoadBwefTable"),
+        (0xd0, 0x00) => Some("LogicCreateGridField"),
+        (0xd0, 0x01) => Some("LogicReleaseGridField"),
+        (0xd0, 0x04) => Some("LogicLoadTileMap"),
+        (0xd0, 0x05) => Some("LogicAddTerrainCostTable"),
+        (0xd0, 0x10) => Some("LogicAddUnit"),
+        (0xd0, 0x11) => Some("LogicRemoveUnit"),
+        (0xd0, 0x12) => Some("LogicClearMovementSearch"),
+        (0xd0, 0x14) => Some("LogicPlaceUnit"),
+        (0xd0, 0x15) => Some("LogicSetUnitBounds"),
+        (0xd0, 0x16) => Some("LogicSetUnitMovementFlags"),
+        (0xd0, 0x17) => Some("LogicSetUnitCostTable"),
+        (0xd0, 0x18) => Some("LogicSetUnitDirection"),
+        (0xd0, 0x20) => Some("LogicSearchMovement"),
+        (0xd0, 0x21) => Some("LogicGetUnitPath"),
+        (0xd0, 0x22) => Some("LogicCopySearchCells"),
+        (0xd0, 0x23) => Some("LogicListReachableTiles"),
+        (0xd0, 0x28) => Some("LogicListShotTiles"),
+        (0xd0, 0x2c) => Some("LogicGetFacingOffset"),
+        (0xd0, 0x2d) => Some("LogicGetTileDirection"),
+        (0xd0, 0x40) => Some("LogicCreateSpace"),
+        (0xd0, 0x41) => Some("LogicReleaseSpace"),
+        (0xd0, 0x60) => Some("LogicSetBody"),
+        (0xd0, 0x61) => Some("LogicRemoveBody"),
+        (0xd0, 0x62) => Some("LogicSetBodyProperty"),
+        (0xd0, 0x63) => Some("LogicGetBodyProperty"),
+        (0xd0, 0x64) => Some("LogicSetBodyPosition"),
+        (0xd0, 0x65) => Some("LogicGetBodyPosition"),
+        (0xd0, 0x66) => Some("LogicSetBodyDirection"),
+        (0xd0, 0x67) => Some("LogicGetBodyDirection"),
+        (0xd0, 0x68) => Some("LogicLinkBody"),
+        (0xd0, 0x69) => Some("LogicGetBodyParent"),
+        (0xd0, 0x6a) => Some("LogicListBodyChildren"),
+        (0xd0, 0x70) => Some("LogicTestBodyCollision"),
+        (0xd0, 0x71) => Some("LogicFindSweptBodies"),
+        (0xd0, 0x72) => Some("LogicFindContactPath"),
+        (0xd0, 0x74) => Some("LogicListStepContacts"),
+        (0xd0, 0x75) => Some("LogicQuerySphere"),
+        (0xd0, 0x78) => Some("LogicListNearbyBodies"),
+        (0xd0, 0x79) => Some("LogicGetBodyDistance"),
+        (0xd0, 0x7a) => Some("LogicGetPointDistance"),
+        (0xd0, 0x7b) => Some("LogicFindDensestPoint"),
+        (0xd0, 0x80) => Some("LogicCreateEvaluator"),
+        (0xd0, 0x81) => Some("LogicReleaseEvaluator"),
+        (0xd0, 0x84) => Some("LogicSetEvaluatorSides"),
+        (0xd0, 0x87) => Some("LogicPollEvaluator"),
+        (0xd0, 0x88) => Some("LogicLoadEvaluator"),
+        (0xd0, 0x8a) => Some("LogicEvaluateUnit"),
+        (0xd0, 0x8c) => Some("LogicRefreshEvaluatorGrid"),
+        (0xd0, 0x8d) => Some("LogicSetEvaluatorUnit"),
+        (0xd0, 0x8e) => Some("LogicGetEvaluatorUnit"),
+        (0xd0, 0xc0) => Some("LogicCreateRouteNetwork"),
+        (0xd0, 0xc1) => Some("LogicReleaseRouteNetwork"),
+        (0xd0, 0xc2) => Some("LogicClearRouteNetwork"),
+        (0xd0, 0xc4) => Some("LogicSetRouteNode"),
+        (0xd0, 0xc5) => Some("LogicRemoveRouteNode"),
+        (0xd0, 0xc6) => Some("LogicSetRouteEdge"),
+        (0xd0, 0xc7) => Some("LogicRemoveRouteEdge"),
+        (0xd0, 0xc8) => Some("LogicFindRoute"),
+        (0xe0, 0x00) => Some("DebugInspect00"),
+        (0xe0, 0x20) => Some("DebugAttachDisplayObject"),
+        (0xe0, 0x3f) => Some("DebugExportInputDescriptor"),
+        (0xe0, 0x40) => Some("DebugInspect40"),
+        (0xe0, 0x80) => Some("DebugInspect80"),
+        (0xe0, 0x90) => Some("DebugGetCallCounts"),
+        (0xe0, 0x91) => Some("DebugGetCallCounts"),
+        (0xe0, 0x92) => Some("DebugSetSelectorFlags"),
+        (0xe0, 0x93) => Some("DebugSetSelectorFlags"),
+        (0xe0, 0x94) => Some("DebugWriteCallCounts"),
+        (0xe0, 0x96) => Some("DebugClearCallCounts"),
+        (0xe0, 0xc0) => Some("DebugSetAllocationLogging"),
+        (0xe0, 0xc2) => Some("DebugWriteAllocationLog"),
         _ => native_abi::generic_name(group, id),
     }
 }
@@ -1207,10 +1280,8 @@ pub fn parse_bp_program_with_abi(
             0x80 | 0x81 | 0x90 | 0x91 | 0x92 | 0xa0 | 0xb0 | 0xc0 | 0xd0 | 0xe0 => {
                 if let Some(value) = read_u8_operand(&mut cursor, &mut raw_len, &mut warning) {
                     operands.push(BpOperand::U8(value));
-                    if !matches!(opcode_byte, 0xd0 | 0xe0) {
-                        known_call = abi.call_name_override(opcode_byte, value as u16)
-                            .or_else(|| candidate_call_name(opcode_byte, value as u16));
-                    }
+                    known_call = abi.call_name_override(opcode_byte, value as u16)
+                        .or_else(|| candidate_call_name(opcode_byte, value as u16));
                 }
             }
             0xff => {

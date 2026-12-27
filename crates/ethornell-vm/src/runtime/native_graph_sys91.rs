@@ -1900,7 +1900,7 @@ impl RuntimeTraceApi {
             .entry(object)
             .or_default()
             .suppressed = suppressed;
-        self.graph_redraw_requested = Some(false);
+        self.graph_redraw_requested.get_or_insert(false);
     }
 
     /// Raw CDspObj base fixed vector returned by vtable+0x40 / sub_41B490.

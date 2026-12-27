@@ -394,7 +394,7 @@ impl RuntimeTraceApi {
         if finished {
             if cancelled {
                 self.clear_selection_overlays(window);
-                self.graph_redraw_requested = Some(false);
+                self.graph_redraw_requested.get_or_insert(false);
             }
             if state.pointer_plain {
                 self.registered_pointer_input_scopes.unregister_one(scope);
@@ -624,7 +624,7 @@ impl RuntimeTraceApi {
         let window = state.request.window;
         if state.current < 0 {
             self.clear_selection_overlays(window);
-            self.graph_redraw_requested = Some(false);
+            self.graph_redraw_requested.get_or_insert(false);
             return;
         }
         let index = state.current as usize;
@@ -693,7 +693,7 @@ impl RuntimeTraceApi {
         } else {
             self.graph_item_selection_input_mask
         };
-        self.graph_redraw_requested = Some(false);
+        self.graph_redraw_requested.get_or_insert(false);
         state.deadline = self.engine_time_ms.wrapping_add(interval as u32 as u64);
     }
 
@@ -749,7 +749,7 @@ impl RuntimeTraceApi {
             }
         }
         state.current = selected;
-        self.graph_redraw_requested = Some(false);
+        self.graph_redraw_requested.get_or_insert(false);
     }
 
     fn selection_overlay_node(&mut self, window: i32, slot: usize) -> i32 {

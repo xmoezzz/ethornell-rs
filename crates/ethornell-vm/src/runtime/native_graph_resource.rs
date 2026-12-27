@@ -52,16 +52,17 @@ impl RuntimeTraceApi {
                 tracing::debug!(object, value, "GraphSetTextObjectAuxiliaryValue");
                 crate::Value::None
             }
-            // sub_487150 -> sub_433210: a glyph image for a character code
-            // in 0xFF01..=0xFFFF (sub_433200). Bitmap -1 clears it; otherwise
-            // the bitmap must exist and the size be nonzero. The image is the
-            // (x, y, width, height) crop of the bitmap.
+            // sub_487150 -> sub_433210 registers a bitmap glyph. The
+            // Unicode path in later builds uses private-use character codes.
             0x98 => {
                 let args = pop_args(stack, 6);
                 let values = args.iter().map(value_to_i32).collect::<Vec<_>>();
                 if let [height, width, y, x, source, code] = values.as_slice() {
                     let fail = |text: String| Some(Err(crate::VmError::Runtime(text)));
-                    if (*code as u32).wrapping_sub(0xFF01) > 0xFE {
+                    use crate::NativeAbiProfile::{HaremKingdom, Modern, ModernFused};
+                    let unicode_slot = matches!(self.native_abi.text, HaremKingdom | Modern | ModernFused)
+                        && (0xF001..=0xF7FF).contains(code);
+                    if !unicode_slot && !(0xFF01..=0xFFFF).contains(code) {
                         return fail(format!("無効な文字コード [ {code} ] が指定されました"));
                     }
                     if *source == -1 {

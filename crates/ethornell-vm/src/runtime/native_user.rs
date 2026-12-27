@@ -156,6 +156,7 @@ struct NativeModelessDialog {
 
 #[derive(Debug, Clone)]
 struct NativeFontRecord {
+    original_name: Box<[u8]>,
     id: i32,
     option: i32,
     metadata_charset: Option<i32>,
@@ -465,6 +466,8 @@ impl Default for NativeUserState {
                 (
                     STOCK_FONT_FACES[0].to_string(),
                     NativeFontRecord {
+                        original_name: encoding_rs::SHIFT_JIS.encode(STOCK_FONT_FACES[0]).0
+                            .into_owned().into_boxed_slice(),
                         id: 0,
                         option: -1,
                         metadata_charset: None,
@@ -473,6 +476,8 @@ impl Default for NativeUserState {
                 (
                     STOCK_FONT_FACES[1].to_string(),
                     NativeFontRecord {
+                        original_name: encoding_rs::SHIFT_JIS.encode(STOCK_FONT_FACES[1]).0
+                            .into_owned().into_boxed_slice(),
                         id: 1,
                         option: -1,
                         metadata_charset: None,
@@ -550,12 +555,17 @@ impl NativeUserState {
             .map(|(name, _)| self.font_aliases.get(name).map(String::as_str).unwrap_or(name.as_str()))
     }
 
+    pub(super) fn stored_font_name(&self, id: i32) -> Option<&[u8]> {
+        self.fonts.values().find(|record| record.id == id)
+            .map(|record| record.original_name.as_ref())
+    }
+
     /// sub_469110: whether a face id was interned.
     pub(super) fn font_name_known(&self, id: i32) -> bool {
         self.fonts.values().any(|record| record.id == id)
     }
 
-    fn intern_font(&mut self, name: String, option: i32) -> i32 {
+    fn intern_font(&mut self, name: String, option: i32, original: Option<Box<[u8]>>) -> i32 {
         // sub_468A70 registers metadata only for option 0 (charset 128)
         // or option 1 (charset/default value 0). Option -1 and all other
         // values still intern the stable font id without metadata.
@@ -573,9 +583,13 @@ impl NativeUserState {
         }
         let id = self.next_font_id;
         self.next_font_id = self.next_font_id.saturating_add(1).max(1);
+        let original_name = original.unwrap_or_else(|| {
+            encoding_rs::SHIFT_JIS.encode(&name).0.into_owned().into_boxed_slice()
+        });
         self.fonts.insert(
             name,
             NativeFontRecord {
+                original_name,
                 id,
                 option,
                 metadata_charset,
@@ -1139,6 +1153,7 @@ impl RuntimeTraceApi {
         call: &mut crate::NativeCallFrame,
     ) -> Option<crate::VmResult<crate::Value>> {
         let (group, id) = (call.group(), call.id());
+        let font_name_bytes = call.font_name_bytes.take();
         let stack = call.args_mut();
         if group != 0xB0 {
             return None;
@@ -1756,12 +1771,12 @@ impl RuntimeTraceApi {
             // Target font-name/resource registry.
             0xC0 => {
                 let name = pop_string_value(stack).unwrap_or_default();
-                crate::Value::Int(self.native_user.intern_font(name, -1))
+                crate::Value::Int(self.native_user.intern_font(name, -1, font_name_bytes))
             }
             0xC1 => {
                 let option = pop_int_value(stack).unwrap_or_default();
                 let name = pop_string_value(stack).unwrap_or_default();
-                crate::Value::Int(self.native_user.intern_font(name, option))
+                crate::Value::Int(self.native_user.intern_font(name, option, font_name_bytes))
             }
             0xC2 => {
                 let name = pop_string_value(stack).unwrap_or_default();
@@ -1907,18 +1922,18 @@ mod tests {
     #[test]
     fn font_interning_preserves_target_metadata_modes() {
         let mut state = NativeUserState::default();
-        let plain = state.intern_font("plain".to_string(), -1);
+        let plain = state.intern_font("plain".to_string(), -1, None);
         assert_eq!(state.fonts["plain"].metadata_charset, None);
-        let japanese = state.intern_font("jp".to_string(), 0);
+        let japanese = state.intern_font("jp".to_string(), 0, None);
         assert_eq!(state.fonts["jp"].metadata_charset, Some(128));
-        let default_charset = state.intern_font("default".to_string(), 1);
+        let default_charset = state.intern_font("default".to_string(), 1, None);
         assert_eq!(state.fonts["default"].metadata_charset, Some(0));
         assert_ne!(plain, japanese);
         assert_ne!(japanese, default_charset);
         assert_eq!(plain, 2);
         assert_eq!(state.font_face(0), Some("ＭＳ ゴシック"));
         assert_eq!(state.font_face(1), Some("ＭＳ 明朝"));
-        assert_eq!(state.intern_font("ＭＳ 明朝".to_string(), -1), 1);
+        assert_eq!(state.intern_font("ＭＳ 明朝".to_string(), -1, None), 1);
     }
 
     #[test]

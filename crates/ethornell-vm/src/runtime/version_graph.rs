@@ -530,31 +530,50 @@ mod tests {
         assert!(!api.close_mf_movie());
     }
 
+    fn select_display_mode(api: &mut RuntimeTraceApi, mode: i32) -> VmResult<Value> {
+        let mut call = NativeCallFrame::new(
+            crate::NativeOpcode { group: 0x80, id: 0x60 },
+            vec![Value::Int(mode), Value::Int(1), Value::Int(0)],
+        );
+        crate::SysApi::call_sys(api, &mut call)
+    }
+
     #[test]
     fn version_graph_display_mode_count_is_profile_scoped() {
+        let mut classic = api();
+        NativeRuntimeProfile::default().configure_api(&mut classic);
+        assert!(select_display_mode(&mut classic, 8).is_err());
+        select_display_mode(&mut classic, 7).unwrap();
+        assert_eq!(classic.display_mode_size(), (1920, 1080));
+
+        for profile in [NativeAbiProfile::Modern, NativeAbiProfile::ModernFused] {
+            let mut modern = api();
+            script_api_profile::runtime_profile(profile).configure_api(&mut modern);
+            // LipTrip's environ._bp selects mode 8 after requesting a smaller window.
+            crate::SysApi::configure_screen_size(&mut modern, 1280, 720);
+            assert_eq!(select_display_mode(&mut modern, 8).unwrap(), Value::None);
+            assert_eq!((modern.screen_width, modern.screen_height), (1920, 1080));
+            assert_eq!(modern.pending_window_size, Some((1280, 720)));
+            assert_eq!(crate::SysApi::display_mode_capacity(&modern), 16);
+            for (mode, size) in [(5, (1280, 960)), (7, (1920, 1440)), (15, (960, 540))] {
+                select_display_mode(&mut modern, mode).unwrap();
+                assert_eq!(modern.display_mode_size(), size);
+            }
+            assert!(select_display_mode(&mut modern, 16).is_err());
+        }
+    }
+
+    #[test]
+    fn display_mode_overrides_survive_the_modern_fallback() {
         let mut api = api();
-        let mut call = NativeCallFrame::new(
-            crate::NativeOpcode {
-                group: 0x80,
-                id: 0x60,
-            },
-            vec![Value::Int(8), Value::Int(1), Value::Int(0)],
-        );
-        assert!(crate::SysApi::call_sys(&mut api, &mut call).is_err());
-        api.display_mode_limit = 16;
-        api.display_mode_sizes[8] = Some((1920, 1080));
-        let mut call = NativeCallFrame::new(
-            crate::NativeOpcode {
-                group: 0x80,
-                id: 0x60,
-            },
-            vec![Value::Int(8), Value::Int(1), Value::Int(0)],
-        );
-        assert_eq!(
-            crate::SysApi::call_sys(&mut api, &mut call).unwrap(),
-            Value::None
-        );
-        assert_eq!((api.screen_width, api.screen_height), (1920, 1080));
+        let mut profile = script_api_profile::runtime_profile(NativeAbiProfile::ModernFused);
+        profile.display_modes = Some([(1600, 900); 16]);
+        profile.configure_api(&mut api);
+        select_display_mode(&mut api, 8).unwrap();
+        assert_eq!(api.display_mode_size(), (1600, 900));
+        crate::SysApi::register_display_mode(&mut api, 8, 1024, 576);
+        select_display_mode(&mut api, 8).unwrap();
+        assert_eq!(api.display_mode_size(), (1024, 576));
     }
 
     #[test]
@@ -598,10 +617,15 @@ mod tests {
         assert_eq!(api.graph_force_present, 1);
         api.graph_next_present_ms = u32::MAX - 1;
         let before = api.graph_next_present_ms;
-        assert!(api.take_present_due());
+        let mut schedule = super::super::presentation::FrameSchedule::default();
+        let first = schedule.plan(&mut api);
+        schedule.commit(first);
+        let forced = schedule.plan(&mut api);
+        assert!(forced.present);
+        assert!(!forced.refresh_scene);
         assert_eq!(api.graph_next_present_ms, before);
         api.graph_force_present = 0;
-        assert!(!api.take_present_due());
+        assert!(!schedule.plan(&mut api).present);
     }
 
     #[test]

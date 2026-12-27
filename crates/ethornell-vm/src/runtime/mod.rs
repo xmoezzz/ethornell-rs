@@ -330,6 +330,28 @@ impl Default for NativeRuntimeProfile {
     }
 }
 
+// The same table occurs in Lovepical Poppy, Triple Pairing and One Night
+// After. Modern scripts can select these modes even without a readable EXE.
+// Entries 5 and 7 differ from the classic eight-mode table.
+const MODERN_DISPLAY_MODES: [(i32, i32); 16] = [
+    (320, 240),
+    (640, 480),
+    (800, 600),
+    (1024, 768),
+    (1024, 576),
+    (1280, 960),
+    (1280, 720),
+    (1920, 1440),
+    (1920, 1080),
+    (2560, 1920),
+    (2560, 1440),
+    (3840, 2880),
+    (3840, 2160),
+    (1600, 900),
+    (1366, 768),
+    (960, 540),
+];
+
 impl NativeRuntimeProfile {
     fn configure_api(self, api: &mut RuntimeTraceApi) {
         api.native_abi = self.abi;
@@ -337,9 +359,13 @@ impl NativeRuntimeProfile {
         api.configure_native_sound_channels(self.se_channels);
         api.modern_gradient_blur = self.modern_gradient_blur;
         api.extended_icon_item_draw_disable = self.extended_icon_item_draw_disable;
-        if let Some(sizes) = self.display_modes {
+        use crate::NativeAbiProfile::{Modern, ModernFused};
+        let modes = self.display_modes.or_else(|| {
+            matches!(self.abi.system, Modern | ModernFused).then_some(MODERN_DISPLAY_MODES)
+        });
+        if let Some(sizes) = modes {
             api.display_mode_sizes = sizes.map(Some);
-            api.display_mode_limit = 16;
+            api.display_mode_limit = sizes.len();
         }
         // BGI 1.494 starts in mode 2 (445C19 -> 43D4B0), even if the
         // bootstrap never calls Sys80:60. Keep later startup defaults intact.
@@ -1406,8 +1432,9 @@ struct RuntimeTraceApi {
     /// Target pixel/raster format mode and the derived component layout.
     graph_raster_format_mode: i32,
     graph_raster_layout: (i32, i32, i32),
-    /// dword_506BD4 (Graph90:01): the main loop presents only while set.
+    /// Graph90:01 enables ordinary redraws. Graph91:00 can force presentation.
     graph_scheduler_enabled: bool,
+    scene_presented: bool,
     /// dword_506BCC: milliseconds between presented frames (1000 / rate).
     graph_frame_interval_ms: u32,
     /// dword_566758: clock value of the next presentation.
@@ -1907,6 +1934,7 @@ impl RuntimeTraceApi {
             graph_raster_format_mode: 0,
             graph_raster_layout: (0, 0, 1),
             graph_scheduler_enabled: true,
+            scene_presented: false,
             graph_frame_interval_ms: 16,
             graph_next_present_ms: 0,
             graph_memory_limit: 0,
@@ -2141,7 +2169,7 @@ impl RuntimeTraceApi {
             window_monitor_adapter_mode: 1,
             system_config_input_mode: 0,
             shader_effect_enabled: false,
-            native_system: native_system::NativeSystemState::default(),
+            native_system: native_system::NativeSystemState::new(),
             native_abi: NativeAbi::default(),
             getchar_layout: Default::default(),
             native_user: native_user::NativeUserState::default(),
@@ -2718,8 +2746,9 @@ impl RuntimeTraceApi {
         }
         let key = format!("runtime:priority-bitmap:{bitmap}");
         self.store_graph_image(key.clone(), captured);
-        self.graph_resources
-            .insert(bitmap, RuntimeGraphResource::whole(key));
+        let mut resource = RuntimeGraphResource::whole(key);
+        resource.capture_revision = Some(self.graph_image_revision(&resource.key));
+        self.graph_resources.insert(bitmap, resource);
         if let Some(surface) = self.graph_surfaces.get_mut(&bitmap) {
             surface.resource_id = Some(bitmap);
         }
@@ -4706,25 +4735,25 @@ impl RuntimeTraceApi {
         self.apply_display_toggle_request();
     }
 
-    /// dword_506B8C/506BAC[dword_506B88].
-    /// sub_462100: whether this main-loop pass presents a frame. Presenting
-    /// needs the display enabled (Graph90:01) and the frame interval
-    /// (Graph90:02) elapsed; the next time advances by whole intervals.
-    /// The portable compositor re-derives every frame from the display tree,
-    /// so a redraw counts as requested on every pass.
-    pub(crate) fn take_present_due(&mut self) -> bool {
-        if !self.graph_scheduler_enabled {
+    fn scene_deadline_due(&self) -> bool {
+        let now = self.clock_base_ms.wrapping_add(self.engine_time_ms as u32);
+        (self.graph_scheduler_enabled || self.graph_force_present != 0)
+            && self.graph_next_present_ms <= now
+    }
+
+    // 1.656.2 sub_46BD50 keeps a redraw pending until presentation is
+    // enabled and due. An idle loop must not consume the next deadline.
+    fn take_present_due(&mut self) -> bool {
+        if !self.scene_deadline_due() || self.graph_redraw_requested.is_none() {
             return false;
         }
         let now = self.clock_base_ms.wrapping_add(self.engine_time_ms as u32);
-        if self.graph_next_present_ms > now {
-            return self.graph_force_present != 0;
-        }
-        let interval = self.graph_frame_interval_ms.max(1);
+        let interval = self.graph_frame_interval_ms;
         self.graph_redraw_requested = None;
-        self.graph_next_present_ms = self
-            .graph_next_present_ms
-            .wrapping_add(interval.wrapping_mul((now - self.graph_next_present_ms) / interval + 1));
+        if interval != 0 {
+            let steps = ((now - self.graph_next_present_ms) / interval).wrapping_add(1);
+            self.graph_next_present_ms = self.graph_next_present_ms.wrapping_add(interval.wrapping_mul(steps));
+        }
         true
     }
 
@@ -4910,6 +4939,9 @@ impl RuntimeTraceApi {
     }
 
     fn remove_graph_object(&mut self, object: i32) -> bool {
+        if self.sprite_pointer_query_enabled(object) {
+            self.unregister_pointer_object_node(object);
+        }
         self.layer_animations.clear_object(object);
         self.graph_links.unlink(object);
         self.display_tree.remove(object);
@@ -6363,6 +6395,12 @@ impl RuntimeTraceApi {
         Ok(())
     }
 
+    fn sprite_pointer_query_enabled(&self, object: i32) -> bool {
+        self.graph_object_properties.get(&object)
+            .and_then(|properties| properties.properties.get(&0x8000_0000))
+            .is_some_and(|&(value, _)| value != 0)
+    }
+
     fn graph90_sprite_mode(&self, object: i32) -> Option<i32> {
         (self.display_tree.kind(object) == Some(NativeDisplayKind::Sprite)).then(|| {
             self.graph_object_properties
@@ -6450,6 +6488,20 @@ impl RuntimeTraceApi {
                     }
                     true
                 }
+                // 1.689.1: sprite setter 140063FBC toggles a pointer node
+                // only when its registration flag changes (140055480).
+                0x8000_0000 => {
+                    let enabled = value != 0;
+                    if self.sprite_pointer_query_enabled(target) != enabled {
+                        if enabled {
+                            self.register_pointer_object_node(target);
+                        } else {
+                            self.unregister_pointer_object_node(target);
+                        }
+                        store(self, value, extra);
+                    }
+                    true
+                }
                 // 0x60 (sub_428540) is stored for every mode; 0x8F likewise.
                 0x60 | 0x8f => {
                     store(self, value, extra);
@@ -6479,7 +6531,7 @@ impl RuntimeTraceApi {
                         .graph90_replace_sprite_primary(target, value)
                         .map_err(|_| 254)?
                     {
-                        self.graph_redraw_requested = Some(false);
+                        self.graph_redraw_requested.get_or_insert(false);
                     }
                     true
                 }
@@ -8617,6 +8669,12 @@ impl RuntimeTraceApi {
         }
     }
 
+    fn is_scene_capture(&self, bitmap: i32) -> bool {
+        self.graph_resources.get(&bitmap).is_some_and(|binding| {
+            binding.capture_revision == Some(self.graph_image_revision(&binding.key))
+        })
+    }
+
     fn composite_graph_bitmap(
         &mut self,
         destination: i32,
@@ -8755,22 +8813,26 @@ impl RuntimeTraceApi {
                 );
             }
         }
+        // A full, unmodified copy of a captured scene still covers its
+        // projected sprites when used as a BackF primary during a wait.
+        let copied_capture = mode == 0x80 && x == 0 && y == 0
+            && covers_whole(source_ref, source_region)
+            && source_ref.width == destination_image.width
+            && source_ref.height == destination_image.height
+            && self.is_scene_capture(source);
         self.store_graph_image(composite_key.clone(), destination_image);
+        let capture_revision = copied_capture.then(|| self.graph_image_revision(&composite_key));
         // sub_40A9E0 writes the existing bitmap's pixels; it does not allocate
         // another descriptor. Keep the binding generation, just as 90:15
         // does, so eye/mouth blits do not invalidate live projected sprites.
         // SugarStyle's 484020 -> 402980 likewise resolves the existing
         // descriptors via 4085F0 before 40AC60, without allocating a slot.
         // Keep the writable copy separate from shared decoded archive images.
-        if let Some(binding) = self.graph_resources.get_mut(&destination) {
-            binding.key = composite_key.clone();
-            binding.source_rect = None;
-        } else {
-            self.graph_resources.insert(
-                destination,
-                RuntimeGraphResource::whole(composite_key.clone()),
-            );
-        }
+        let binding = self.graph_resources.entry(destination)
+            .or_insert_with(|| RuntimeGraphResource::whole(composite_key.clone()));
+        binding.key = composite_key.clone();
+        binding.source_rect = None;
+        binding.capture_revision = capture_revision;
         if let Some(surface) = self.graph_surfaces.get_mut(&destination) {
             surface.resource_id = Some(destination);
         }
@@ -9849,16 +9911,12 @@ impl RuntimeTraceApi {
                                 Some(NativeBackgroundSecondaryResource::Bitmap { .. })
                             )
                         });
-                        if !has_bitmap_secondary {
-                            return false;
-                        }
-                        let transitioning = properties.transparency_parameter() > 0;
-                        let priority_primary = properties
-                            .background
+                        // The outgoing scene can be the sole source during
+                        // a timed wait before the actual crossfade is bound.
+                        let captured = properties.background
                             .and_then(|bg| bg.resource_binding)
-                            .and_then(|(handle, _)| self.graph_resources.get(&handle))
-                            .is_some_and(|r| r.key.starts_with("runtime:priority-bitmap:"));
-                        transitioning || priority_primary
+                            .is_some_and(|(handle, _)| self.is_scene_capture(handle));
+                        captured || (has_bitmap_secondary && properties.transparency_parameter() > 0)
                     })
         });
         if backf_is_active_transition {
@@ -10771,7 +10829,10 @@ struct RuntimeEngine {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct RuntimeFramePacing;
+struct RuntimeFramePacing {
+    between_samples: bool,
+    has_input: bool,
+}
 
 impl RuntimeFramePacing {
     fn from_env() -> Self {
@@ -10784,11 +10845,11 @@ impl RuntimeFramePacing {
             if std::env::var_os(obsolete).is_some() {
                 tracing::warn!(
                     variable = obsolete,
-                    "legacy VM pacing override ignored; the cooperative scheduler executes one pass per native tick"
+                    "legacy VM pacing override ignored, the cooperative scheduler follows BP deadlines"
                 );
             }
         }
-        Self
+        Self::default()
     }
 }
 
@@ -10798,6 +10859,23 @@ struct RuntimeFrameReport {
     scheduler_passes: usize,
     /// Threads that ended their slice with Sys80:5F in the last pass.
     yields: usize,
+}
+
+impl RuntimeFrameReport {
+    fn append(&mut self, pass: Self) {
+        self.total_steps = self.total_steps.saturating_add(pass.total_steps);
+        self.scheduler_passes = self.scheduler_passes.saturating_add(pass.scheduler_passes);
+        self.yields = pass.yields;
+        self.last_report = pass.last_report;
+    }
+
+    fn can_resume(&self) -> bool {
+        self.last_report.as_ref().is_none_or(|r| {
+            !r.stop_reason.is_fatal() && !matches!(r.stop_reason,
+                crate::VmStopReason::WatchdogExceeded | crate::VmStopReason::SchedulerPassEnded
+                | crate::VmStopReason::WaitingForHost | crate::VmStopReason::InterpreterTerminated)
+        })
+    }
 }
 
 /// Scheduler passes a frame may add for threads that yielded: about the
@@ -10942,15 +11020,14 @@ impl RuntimeEngine {
         self.api.host_realtime_clock = true;
     }
 
-    fn begin_native_pass(&mut self, elapsed_ms: u64) {
-        // The target main loop executes one cooperative scheduler pass per host
-        // iteration. Time-based native procedures sample the pause-adjusted
-        // millisecond clock; a delayed GUI frame must therefore advance time
-        // once, not replay several synthetic 16 ms VM frames.
-        // sub_499290 treats a jump above the Sys81:04 threshold as a pause.
-        let elapsed_ms = normalize_engine_elapsed_ms(elapsed_ms, self.vm.clock_jump_threshold_ms());
+    fn advance_engine_clock(&mut self, elapsed_ms: u64) {
         self.vm.advance_time_ms(elapsed_ms);
         self.api.engine_time_ms = self.api.engine_time_ms.saturating_add(elapsed_ms);
+    }
+
+    // Frame-counted animations, input and streaming backends sample once
+    // per host update. Timer polls below advance only the shared clock.
+    fn sample_host_state(&mut self, elapsed_ms: u64) {
         self.api.advance_cursor_idle(elapsed_ms);
         self.api
             .tick_cursor_motion(elapsed_ms.min(u64::from(u32::MAX)) as u32);
@@ -10977,15 +11054,6 @@ impl RuntimeEngine {
         }
         self.last_report = Some(report.clone());
         report
-    }
-
-    fn run_native_pass(
-        &mut self,
-        _pacing: RuntimeFramePacing,
-        elapsed_ms: u64,
-    ) -> RuntimeFrameReport {
-        self.begin_native_pass(elapsed_ms);
-        self.run_scheduler_pass()
     }
 
     /// One `sub_48CD70` pass over the thread list at the current time.
@@ -11033,6 +11101,42 @@ impl RuntimeEngine {
         }
     }
 
+    // 1.656.2 sub_497B99: after a successful draw the interpreter can
+    // resume immediately. An idle pass observes the script's Sys80:52 hint.
+    fn next_poll_delay_ms(&self) -> u64 {
+        let state = &self.api.native_system;
+        if self.api.scene_presented || state.raster_wait_enabled == 0 {
+            return 0;
+        }
+        let idle = u64::try_from(state.main_loop_wait_override)
+            .ok()
+            .filter(|&ms| ms != 0)
+            .unwrap_or(1)
+            .saturating_sub(state.idle_elapsed_ms);
+        self.vm.next_timer_ms().map_or(idle, |timer| timer.min(idle))
+    }
+
+    fn poll_threads(&mut self) -> RuntimeFrameReport {
+        let mut changes = self.api.display_changes;
+        let mut report = self.run_scheduler_pass();
+        // Input edges are visible for one cooperative main-loop pass.
+        self.api.finish_native_tick_input();
+        // A Sys80:5F between releasing and rebuilding menu objects must
+        // not expose a half-built display tree. Only repeat a yielding
+        // pass at this timestamp when it changed the display list.
+        let mut extra_passes = 0;
+        while report.yields > 0
+            && report.can_resume()
+            && self.api.display_changes != changes
+            && extra_passes < MAX_EXTRA_SCHEDULER_PASSES_PER_FRAME
+        {
+            changes = self.api.display_changes;
+            report.append(self.run_scheduler_pass());
+            extra_passes += 1;
+        }
+        report
+    }
+
     fn run_frame(
         &mut self,
         pacing: RuntimeFramePacing,
@@ -11068,40 +11172,52 @@ impl RuntimeEngine {
         let prev_defer_mode5 = self.api.defer_mode5_resync;
         self.api.defer_backf_refresh = true;
         self.api.defer_mode5_resync = true;
-        let mut changes = self.api.display_changes;
-        let mut report = self.run_native_pass(pacing, elapsed_ms);
-        // Input edges are visible for one cooperative main-loop pass.
-        self.api.finish_native_tick_input();
-        // The target's main loop (sub_48C990) runs a sub_48CD70
-        // scheduler pass per iteration and waits only about a millisecond
-        // between iterations (sub_493AE0 -> sub_4527C0), while a frame is
-        // presented at most once per frame period, when a redraw was
-        // requested (sub_461BA0). A thread that yields with Sys80:5F therefore
-        // runs again long before the screen shows what it left between two
-        // steps: Wonderful Everyday's message button bar releases its icon
-        // processor, yields and builds the next one, and the original never
-        // shows the bar empty; its system menu rebuilds its buttons, yields
-        // and releases them with the menu when it closes, and the original
-        // never shows them again. A pass costs too much to run as many as the
-        // target does, and threads that poll yield on every pass, so a frame
-        // runs another pass at its time only while the last one created or
-        // released a display object and a thread yielded: what such a thread
-        // does next is on screen with the frame, as in the target.
-        let mut extra_passes = 0;
-        while report.yields > 0
-            && self.api.display_changes != changes
-            && extra_passes < MAX_EXTRA_SCHEDULER_PASSES_PER_FRAME
-        {
-            changes = self.api.display_changes;
-            let pass = self.run_scheduler_pass();
-            report.total_steps = report.total_steps.saturating_add(pass.total_steps);
-            report.scheduler_passes = report
-                .scheduler_passes
-                .saturating_add(pass.scheduler_passes);
-            report.yields = pass.yields;
-            report.last_report = pass.last_report;
-            extra_passes += 1;
+        let elapsed = normalize_engine_elapsed_ms(elapsed_ms, self.vm.clock_jump_threshold_ms());
+        let delay = self.next_poll_delay_ms();
+        let first = delay.min(elapsed);
+        self.advance_engine_clock(first);
+        let state = &mut self.api.native_system;
+        state.sample_elapsed_ms = state.sample_elapsed_ms.saturating_add(elapsed);
+        if !pacing.between_samples {
+            let sample_ms = std::mem::take(&mut state.sample_elapsed_ms);
+            self.sample_host_state(sample_ms);
         }
+        // A script can request an idle wait longer than one host update.
+        // Input, host replies and a frozen engine clock still need service.
+        let mut report = if delay > elapsed && elapsed != 0 && !pacing.has_input
+            && self.api.pending_input_state.is_none()
+            && self.last_report.as_ref().is_some_and(|r| r.stop_reason != crate::VmStopReason::WaitingForHost)
+        {
+            self.api.native_system.idle_elapsed_ms += elapsed;
+            RuntimeFrameReport {
+                last_report: self.last_report.clone(),
+                total_steps: 0,
+                scheduler_passes: 0,
+                yields: 0,
+            }
+        } else {
+            self.api.native_system.idle_elapsed_ms = 0;
+            self.poll_threads()
+        };
+        let mut remaining = elapsed - first;
+        // The host interval is a budget of elapsed time, not a BP quantum.
+        // Visit real deadlines in order, including waits installed by a child
+        // during this update. Never borrow time from the next host callback.
+        while remaining != 0
+            && !self.vm.halted
+            && !self.api.quit_requested
+            && !self.api.native_user.has_blocking_message()
+            && self.api.host.pending.is_empty()
+            && report.can_resume()
+        {
+            let Some(delta) = self.vm.next_timer_ms().filter(|&ms| ms <= remaining) else {
+                break;
+            };
+            self.advance_engine_clock(delta);
+            remaining -= delta;
+            report.append(self.poll_threads());
+        }
+        self.advance_engine_clock(remaining);
         self.api.defer_backf_refresh = prev_defer_backf;
         self.api.defer_mode5_resync = prev_defer_mode5;
         self.api.flush_deferred_backf();
@@ -11844,7 +11960,7 @@ mod input_tests {
                 options: crate::VmRunOptions::default(),
                 last_report: None,
             };
-            let report = runtime.run_frame(super::RuntimeFramePacing, 16, 16);
+            let report = runtime.run_frame(super::RuntimeFramePacing::default(), 16, 16);
             assert_eq!(runtime.api.engine_time_ms, 16);
             (
                 report.scheduler_passes,
@@ -11906,7 +12022,7 @@ mod input_tests {
             options: crate::VmRunOptions::default(),
             last_report: None,
         };
-        let report = runtime.run_frame(super::RuntimeFramePacing, 16, 16);
+        let report = runtime.run_frame(super::RuntimeFramePacing::default(), 16, 16);
 
         assert_eq!(runtime.api.engine_time_ms, 16);
         assert_eq!(report.scheduler_passes, 2);
@@ -12000,6 +12116,108 @@ mod input_tests {
             }
         }
         assert_eq!(recovered, 695);
+    }
+
+    #[test]
+    fn fused_query_font_name_copies_first_spelling_and_preserves_output_on_failure() {
+        let manager =
+            crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let mut vm = crate::Vm::new();
+        vm.set_native_abi_profile(crate::NativeAbiProfile::ModernFused);
+        let invoke = |vm: &mut crate::Vm, api: &mut super::RuntimeTraceApi, id, args: Vec<Value>| {
+            let p = crate::script::parse_bp_program_profile(None, &[0xb0, id], vm.native_abi().bp);
+            vm.stack = vec![Value::Int(42)];
+            vm.stack.extend(args);
+            vm.dispatch(&p.instructions[0], api).unwrap();
+            assert_eq!(vm.stack.len(), 2);
+            assert_eq!(vm.stack[0], Value::Int(42));
+            vm.stack[1].as_i32()
+        };
+        let (source, dest) = (0x1800, 0x1900);
+        vm.write_c_string(dest, "unchanged").unwrap();
+        for id in [-1, 2] {
+            assert_eq!(invoke(&mut vm, &mut api, 0xc9, vec![Value::Ptr(dest), Value::Int(id)]), 0);
+            assert_eq!(vm.read_c_string(dest).unwrap(), "unchanged");
+        }
+        assert_eq!(invoke(&mut vm, &mut api, 0xc9, vec![Value::Ptr(dest), Value::Int(0)]), 1);
+        assert_eq!(vm.read_c_string(dest).unwrap(), "ＭＳ ゴシック");
+
+        let name = "書体";
+        vm.write_raw_c_string_bytes(source, name.as_bytes()).unwrap();
+        vm.remember_guest_string(source, name.len() + 1, encoding_rs::UTF_8);
+        let id = invoke(&mut vm, &mut api, 0xc1, vec![Value::Ptr(source), Value::Int(0)]);
+        assert_eq!(id, 2);
+        assert_eq!(invoke(&mut vm, &mut api, 0xc0, vec![Value::Str(name.into())]), id);
+        let mut alias = vec![Value::Str(name.into()), Value::Str("replacement".into())];
+        call_user(&mut api, 0xb0, 0xc8, &mut alias).unwrap();
+        assert_eq!(api.native_user.font_face(id), Some("replacement"));
+        vm.write_c_string(dest, "destination").unwrap();
+        assert_eq!(invoke(&mut vm, &mut api, 0xc9, vec![Value::Ptr(dest), Value::Int(id)]), 1);
+        assert_eq!(vm.read_c_string_bytes(dest).unwrap(), name.as_bytes());
+        assert_eq!(vm.read_int(dest + name.len() as u32 + 1, 0).unwrap(), u32::from(b't'));
+        call_user(&mut api, 0xb0, 0xcf, &mut Vec::new()).unwrap();
+        assert_eq!(invoke(&mut vm, &mut api, 0xc9, vec![Value::Ptr(dest), Value::Int(id)]), 0);
+        assert_eq!(vm.read_c_string_bytes(dest).unwrap(), name.as_bytes());
+    }
+
+    #[test]
+    fn fused_query_pointer_requires_registration_and_reports_held_buttons() {
+        let manager =
+            crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let mut vm = crate::Vm::new();
+        vm.set_native_abi_profile(crate::NativeAbiProfile::ModernFused);
+        api.native_abi = vm.native_abi();
+        api.input_configuration_enabled = 1;
+        api.window_focused = true;
+        api.mouse_pos = Some((1.0, 1.0));
+        api.store_runtime_bitmap(10, DecodedImage {
+            width: 4, height: 4, rgba: vec![255; 64],
+        }, 2);
+        let Value::Int(sprite) = call_graph(&mut api, 0x90, 0x50, &mut Vec::new()).unwrap() else {
+            panic!("sprite creation failed");
+        };
+        let mut args = [sprite, 0, 0, 10, 1, 0, 2176].map(Value::Int).to_vec();
+        call_graph(&mut api, 0x90, 0x56, &mut args).unwrap();
+        api.set_graph_object_draw_enabled(sprite, true);
+
+        let register = |api: &mut super::RuntimeTraceApi, enabled| {
+            let mut args = [sprite, i32::MIN, enabled, 0].map(Value::Int).to_vec();
+            call_graph(api, 0x90, 0x38, &mut args).unwrap();
+        };
+        let p = crate::script::parse_bp_program_profile(None, &[0x90, 0x3e], vm.native_abi().bp);
+        let mut query = |api: &mut super::RuntimeTraceApi, expected: Option<u32>| {
+            let (object, buttons) = (0x1800, 0x1804);
+            vm.write_int(object, 2, 42).unwrap();
+            vm.write_int(buttons, 2, 43).unwrap();
+            vm.stack = vec![Value::Int(44), Value::Ptr(object), Value::Ptr(buttons)];
+            vm.dispatch(&p.instructions[0], api).unwrap();
+            assert_eq!(vm.stack, [Value::Int(44), Value::Int(i32::from(expected.is_some()))]);
+            assert_eq!(vm.read_int(object, 2).unwrap(), expected.map_or(42, |_| sprite as u32));
+            assert_eq!(vm.read_int(buttons, 2).unwrap(), expected.unwrap_or(43));
+        };
+        query(&mut api, None);
+        register(&mut api, 1);
+        register(&mut api, 2);
+        assert_eq!(api.pointer_object_nodes.len(), 1);
+        query(&mut api, Some(0));
+        for (key, mask) in [(1, 1), (2, 2), (4, 4), (5, 16), (6, 32)] {
+            api.input_physically_held.insert(key);
+            query(&mut api, Some(mask));
+            api.input_physically_held.clear();
+        }
+        api.input_physically_held.extend([1, 2, 4, 5, 6]);
+        query(&mut api, Some(0x37));
+        api.mouse_pos = Some((5.0, 5.0));
+        query(&mut api, None);
+        api.mouse_pos = Some((1.0, 1.0));
+        register(&mut api, 0);
+        query(&mut api, None);
+        register(&mut api, 1);
+        call_graph(&mut api, 0x90, 0x51, &mut vec![Value::Int(sprite)]).unwrap();
+        assert!(api.pointer_object_nodes.is_empty());
+        query(&mut api, None);
     }
 
     #[test]
@@ -13925,6 +14143,34 @@ mod input_tests {
     }
 
     #[test]
+    fn graph92_98_accepts_unicode_glyph_slots_in_later_handlers() {
+        use crate::NativeAbiProfile::{HaremKingdom, Modern, ModernFused};
+        let manager =
+            crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.recreate_native_bitmap(3791, 40, 40, 3).unwrap();
+        let glyph = |api: &mut super::RuntimeTraceApi, code, source| {
+            let mut args = [code, source, 0, 0, 40, 40].map(Value::Int).to_vec();
+            call_graph(api, 0x92, 0x98, &mut args)
+        };
+        assert!(glyph(&mut api, 0xF001, 3791).is_err());
+        assert_eq!(glyph(&mut api, 0xFF01, 3791).unwrap(), Value::None);
+        for profile in [HaremKingdom, Modern, ModernFused] {
+            api.native_abi = profile.into();
+            // LipTrip's ipl._bp registers 0xF001, 0xF002 and 0xF003.
+            for code in [0xF001, 0xF002, 0xF003, 0xF7FF, 0xFF01, 0xFFFF] {
+                assert_eq!(glyph(&mut api, code, 3791).unwrap(), Value::None);
+                assert_eq!(api.graphic_resource_keys[&(code, 0)], "runtime:bitmap:3791");
+                assert_eq!(glyph(&mut api, code, -1).unwrap(), Value::None);
+                assert!(!api.graphic_resource_keys.contains_key(&(code, 0)));
+            }
+            for code in [0xF000, 0xF800, 0xFF00, 0x10000] {
+                assert!(glyph(&mut api, code, 3791).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn graph92_1e_draws_one_bit_cells_and_raises_the_target_errors() {
         let font = super::snapshot::load_default_font().unwrap();
         let _font_session = super::snapshot::enter_font_session(&font);
@@ -14000,6 +14246,56 @@ mod input_tests {
         assert!(api.create_bitmap_from_rgb(11, 1, 1, 2, &[1, 2, 3, 0x80]));
         assert_eq!(api.graph_bitmap_image(11).unwrap().rgba, [3, 2, 1, 0x80]);
         assert_eq!(api.read_bitmap_pixels(11, 4), Some(vec![1, 2, 3, 0x80]));
+    }
+
+    #[test]
+    fn modern_zero_rate_removes_only_the_redraw_deadline() {
+        use crate::NativeAbiProfile::{Amachoco, Modern, ModernFused};
+        for profile in [Amachoco, Modern, ModernFused] {
+            let manager =
+                crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            let mut api = super::RuntimeTraceApi::new(manager);
+            api.native_abi.graph90 = profile;
+            api.graph_next_present_ms = 1000;
+            api.graph_redraw_requested = Some(true);
+            call_graph(&mut api, 0x90, 0x02, &mut vec![Value::Int(0)]).unwrap();
+            assert_eq!((api.graph_frame_interval_ms, api.graph_next_present_ms), (0, 0));
+            assert!(api.take_present_due());
+            assert!(!api.take_present_due());
+            api.graph_redraw_requested = Some(false);
+            assert!(api.take_present_due());
+            assert_eq!(api.graph_next_present_ms, 0);
+            call_graph(&mut api, 0x90, 0x02, &mut vec![Value::Int(60)]).unwrap();
+            assert_eq!(api.graph_frame_interval_ms, 16);
+        }
+    }
+
+    #[test]
+    fn forced_presentation_can_redraw_only_when_requested_and_due() {
+        let manager =
+            crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.native_abi = crate::NativeAbiProfile::ModernFused.into();
+        let mut schedule = super::presentation::FrameSchedule::default();
+        let initial = schedule.plan(&mut api);
+        schedule.commit(initial);
+        call_graph(&mut api, 0x90, 0x01, &mut vec![Value::Int(0)]).unwrap();
+        call_graph(&mut api, 0x91, 0x00, &mut vec![Value::Int(1)]).unwrap();
+        api.graph_redraw_requested = Some(true);
+        let deadline = api.graph_next_present_ms;
+        let early = schedule.plan(&mut api);
+        assert!(early.present && !early.refresh_scene);
+        assert_eq!(api.graph_redraw_requested, Some(true));
+        api.engine_time_ms += u64::from(api.graph_frame_interval_ms);
+        let due = schedule.plan(&mut api);
+        assert!(due.refresh_scene);
+        assert_eq!(api.graph_redraw_requested, None);
+        assert!(api.graph_next_present_ms > deadline);
+        schedule.commit(due);
+        api.engine_time_ms += u64::from(api.graph_frame_interval_ms);
+        let idle = schedule.plan(&mut api);
+        assert!(idle.present && !idle.refresh_scene);
+        assert!(!api.graph_scheduler_enabled);
     }
 
     #[test]
@@ -14550,6 +14846,44 @@ mod input_tests {
         vm.dispatch(&program.instructions[2], &mut api).unwrap();
         assert!(api.native_user.has_blocking_message());
         assert!(vm.stack.is_empty());
+    }
+
+    #[test]
+    fn backf_copied_scene_covers_incoming_projected_sprite_until_the_fade() {
+        let manager =
+            crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.screen_width = 4;
+        api.screen_height = 3;
+        activate_backgrounds(&mut api);
+        store_test_bitmap(&mut api, 128, "test:ordinary", [20, 30, 40, 255]);
+        store_test_bitmap(&mut api, 130, "test:copy", [0, 0, 0, 255]);
+        store_test_bitmap(&mut api, 501, "test:portrait", [255, 0, 0, 255]);
+        assert!(api.create_native_work_bitmap(3794, Some(1136)));
+        api.composite_graph_bitmap(130, 3794, 0, 0, 0x80, 0).unwrap();
+        assert!(api.is_scene_capture(130));
+
+        let Value::Int(sprite) = call_graph(&mut api, 0x90, 0x50, &mut vec![]).unwrap() else {
+            panic!()
+        };
+        let mut configure = [
+            sprite, 0, 0, 0, 501, -1, 0, -1, 0, 0, 0, 2, 0, 1, 32, 0, 267,
+        ]
+        .map(Value::Int)
+        .to_vec();
+        call_graph(&mut api, 0x90, 0x5c, &mut configure).unwrap();
+        let mut enable = [sprite, 1].map(Value::Int).to_vec();
+        call_graph(&mut api, 0x90, 0x54, &mut enable).unwrap();
+
+        api.graph_default_priority = 1152;
+        // The sentinel leaves the outgoing scene as the only BackF image.
+        for (bitmap, portrait_index) in [(130, 0), (128, 1)] {
+            let mut bind = [0, 0, bitmap, 0, 0, 0x7fff, -1, 0, 0].map(Value::Int).to_vec();
+            call_graph(&mut api, 0x90, 0x43, &mut bind).unwrap();
+            let items = api.graph_output_draw_items();
+            assert_eq!(items.len(), 2, "{items:?}");
+            assert_eq!(items[portrait_index].owner_object, Some(sprite), "{items:?}");
+        }
     }
 
     #[test]
@@ -20789,7 +21123,7 @@ mod input_tests {
             options: crate::VmRunOptions::default(),
             last_report: None,
         };
-        runtime.run_frame(super::RuntimeFramePacing, 16, 16);
+        runtime.run_frame(super::RuntimeFramePacing::default(), 16, 16);
 
         let image = runtime.api.graph_bitmap_image(halo).unwrap();
         assert_eq!((image.width, image.height), (21, 21));
@@ -23861,21 +24195,30 @@ fn native_pointer_scope_eligible_at(
     packed: i32,
     point: Option<(f32, f32)>,
 ) -> bool {
+    native_pointer_hit_at(api, point).is_some_and(|(scope, _)| scope == packed as u32)
+}
+
+// A virtual hit or an ordinary scope can block objects below it without
+// providing a display handle to 90:3E. Keep registration order for ties.
+fn native_pointer_hit_at(
+    api: &RuntimeTraceApi,
+    point: Option<(f32, f32)>,
+) -> Option<(u32, Option<i32>)> {
     if api.input_configuration_enabled == 0 {
-        return false;
+        return None;
     }
-    let packed = packed as u32;
     let (screen_width, screen_height) = snapshot::runtime_frame_size(api);
     let on_screen = point.is_some_and(|(x, y)| {
         x >= 0.0 && y >= 0.0 && x < screen_width as f32 && y < screen_height as f32
     });
-    let mut nodes = api
+    let nodes = api
         .pointer_object_nodes
         .iter()
         .filter_map(|&(scope, object)| {
             (on_screen && api.graph_object_is_drawable(object)).then(|| {
                 (
                     scope,
+                    Some(object),
                     api.graph_object_pointer_hit_at(object, point)
                         .is_some_and(|hit| hit != 0),
                 )
@@ -23884,25 +24227,14 @@ fn native_pointer_scope_eligible_at(
         .chain(
             api.registered_pointer_input_scopes
                 .scopes_with_counts()
-                .flat_map(|(scope, count)| std::iter::repeat_n((scope, true), count as usize)),
+                .filter(|&(_, count)| count != 0)
+                .map(|(scope, _)| (scope, None, true)),
         )
-        .chain(api.selection_pointer_nodes_at(point))
-        .chain(api.icon_input_pointer_nodes_at(point))
-        .collect::<Vec<_>>();
-    nodes.sort_by(|a, b| b.0.cmp(&a.0));
-    for (scope, covers) in nodes {
-        if scope <= packed {
-            if scope != packed {
-                return false;
-            }
-            if covers {
-                return true;
-            }
-        } else if covers {
-            return false;
-        }
-    }
-    false
+        .chain(api.selection_pointer_nodes_at(point).into_iter().map(|(s, hit)| (s, None, hit)))
+        .chain(api.icon_input_pointer_nodes_at(point).into_iter().map(|(s, hit)| (s, None, hit)));
+    nodes.filter(|&(_, _, hit)| hit)
+        .min_by_key(|&(scope, _, _)| std::cmp::Reverse(scope))
+        .map(|(scope, object, _)| (scope, object))
 }
 
 fn apply_runtime_input_event(api: &mut RuntimeTraceApi, event: RuntimeInputEvent) {
@@ -27842,7 +28174,7 @@ impl crate::SysApi for RuntimeTraceApi {
             }
             (0x80, 0x60) => {
                 // sub_489DD0 -> sub_461670: pops fullscreen, pixel mode
-                // (< 2) and size index (< 8), both checked unsigned.
+                // (< 2) and size index (within the active table), both checked unsigned.
                 let fullscreen = pop_int_value(stack).unwrap_or_default() != 0;
                 let pixel_mode = pop_int_value(stack).unwrap_or_default();
                 let mode = pop_int_value(stack).unwrap_or_default();
@@ -28498,6 +28830,11 @@ impl crate::GraphApi for RuntimeTraceApi {
     fn text_line_height_record(&mut self, token:i32, drain:bool) -> Vec<i32> { self.get_line_height_record(token,drain) }
     fn configure_icon_path(&mut self,args:[i32;10],points:&[[i32;4]]) -> crate::VmResult<i32> { self.configure_eex_icon_path(args,points) }
 
+    fn registered_pointer_object(&self) -> Option<i32> {
+        let (scope, object) = native_pointer_hit_at(self, self.mouse_pos)?;
+        object.filter(|&id| scope != 0 && self.sprite_pointer_query_enabled(id))
+    }
+
     fn pointer_graph_object(&self) -> Option<(i32,i32)> {
         if !self.window_restored || self.window_iconic { return None; }
         for &object in self.display_tree.chain_handles().iter().rev() {
@@ -28942,7 +29279,7 @@ impl crate::GraphApi for RuntimeTraceApi {
                 drawn += 1;
             }
         }
-        self.graph_redraw_requested = Some(false);
+        self.graph_redraw_requested.get_or_insert(false);
         let skipped = records.len().saturating_sub(drawn);
         tracing::debug!(
             window,
@@ -29719,20 +30056,18 @@ impl crate::GraphApi for RuntimeTraceApi {
                 trace_graph!(self, "graph scheduler enabled={enabled}");
             }
             (0x90, 0x02) => {
-                // sub_479EF0 -> sub_462280: 1..=1000 (else fatal); the next
-                // presentation is due at once.
+                use crate::NativeAbiProfile::{Amachoco, Modern, ModernFused};
                 let frame_rate = pop_int_value(stack).unwrap_or_default() as u32;
-                // Wonderful Everyday's boot script (ipl._bp, a BGI older than
-                // 1.622) calls this with 0 and runs on in the original: the
-                // rate stays as it is.
-                if frame_rate != 0 {
-                    if frame_rate.wrapping_sub(1) > 999 {
-                        return Err(crate::VmError::Runtime(format!(
-                            "無効なフレームレート [ {} ] が指定されました",
-                            frame_rate as i32
-                        )));
-                    }
-                    self.graph_frame_interval_ms = (1000 / frame_rate).max(1);
+                if frame_rate > 1000 {
+                    return Err(crate::VmError::Runtime(format!(
+                        "無効なフレームレート [ {} ] が指定されました",
+                        frame_rate as i32
+                    )));
+                }
+                // 46BED0 and 1400B5C30 clear both fields on zero. Retain
+                // the existing zero-rate behavior for older boot scripts.
+                if frame_rate != 0 || matches!(self.native_abi.graph90, Amachoco | Modern | ModernFused) {
+                    self.graph_frame_interval_ms = 1000_u32.checked_div(frame_rate).unwrap_or(0);
                     self.graph_next_present_ms = 0;
                 }
             }
@@ -29990,7 +30325,7 @@ impl crate::GraphApi for RuntimeTraceApi {
                         if record.punch_items != (value != 0) || record.punch_items_mask_parameter != mask_parameter {
                             record.punch_items = value != 0;
                             record.punch_items_mask_parameter = mask_parameter;
-                            self.graph_redraw_requested = Some(false);
+                            self.graph_redraw_requested.get_or_insert(false);
                         }
                         true
                     });
@@ -32739,7 +33074,7 @@ impl crate::GraphApi for RuntimeTraceApi {
             materialized_layers = ?layer_ids,
             "GraphSetExtendedIconInputItemStateApplied"
         );
-        self.graph_redraw_requested = Some(false);
+        self.graph_redraw_requested.get_or_insert(false);
         0
     }
 
@@ -32797,6 +33132,10 @@ impl crate::SoundApi for RuntimeTraceApi {
 
     fn current_user_text(&self) -> String {
         self.native_user.text.clone()
+    }
+
+    fn stored_font_name(&self, id: i32) -> Option<&[u8]> {
+        self.native_user.stored_font_name(id)
     }
 
     fn user_font_families(&self) -> Vec<String> {
@@ -33706,7 +34045,7 @@ fn run_headless(
         .filter(|value| *value > 0)
         .unwrap_or(600);
     tracing::info!(
-        scheduler_passes_per_native_tick = 1,
+        sample_interval_ms = NATIVE_TICK_MS,
         realtime,
         max_frames,
         "headless cooperative scheduler configured"
@@ -33731,7 +34070,6 @@ fn run_headless(
         })
         .unwrap_or_default();
     let mut frame_snapshot_written = false;
-    let mut latest_framebuffer = None;
     let mut previous_native_calls = runtime
         .as_ref()
         .map(|runtime| runtime.api.total_native_calls)
@@ -33770,7 +34108,7 @@ fn run_headless(
             // Use the same scene/sample scheduling as GPU frontends; a global
             // movie never causes a traversal of the suspended display tree.
             let present_started = Instant::now();
-            let frame_composition = presenter.frame(&mut runtime.api).clone();
+            let frame_composition = presenter.frame(&mut runtime.api);
             if let Some(error) = snapshot::take_raster_error() {
                 return Err(EthornellError::Other(format!("headless frame {frame}: {error}")));
             }
@@ -33848,7 +34186,6 @@ fn run_headless(
                     );
                 }
             }
-            latest_framebuffer = Some(frame_composition.framebuffer);
             if runtime.options.fail_on_stub
                 && last_report
                     .as_ref()
@@ -33892,8 +34229,8 @@ fn run_headless(
     if !frame_snapshot_written
         && let (Some(path), Some(runtime)) = (snapshot_path, runtime.as_ref())
     {
-        if let Some(framebuffer) = latest_framebuffer.as_ref() {
-            snapshot::write_composed_runtime_snapshot(&runtime.api, framebuffer, &path)?;
+        if let Some(output) = presenter.output() {
+            snapshot::write_composed_runtime_snapshot(&runtime.api, &output.framebuffer, &path)?;
         } else {
             snapshot::write_runtime_snapshot(&runtime.api, &path)?;
         }

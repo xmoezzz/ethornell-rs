@@ -293,7 +293,7 @@ impl RuntimeTraceApi {
                 revisions,
             },
         );
-        self.graph_redraw_requested = Some(false);
+        self.graph_redraw_requested.get_or_insert(false);
         true
     }
 }

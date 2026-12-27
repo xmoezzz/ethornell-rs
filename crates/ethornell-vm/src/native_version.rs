@@ -397,6 +397,25 @@ impl Vm {
                 }
                 Some(Value::Int(values.len() as i32))
             }
+            (0x90, 0x3e) => {
+                let buttons_out = self.pop_ptr()?;
+                let object_out = self.pop_ptr()?;
+                Some(if let Some(object) = api.registered_pointer_object().filter(|&id| id != 0) {
+                    let mut buttons = 0;
+                    for (key, bit) in [(1, 1), (2, 2), (4, 4), (5, 0x10), (6, 0x20)] {
+                        if api.query_key_held(key) {
+                            buttons |= bit;
+                        }
+                    }
+                    self.resolve_write_range(object_out, 4)?;
+                    self.resolve_write_range(buttons_out, 4)?;
+                    self.write_int(object_out, 2, object as u32)?;
+                    self.write_int(buttons_out, 2, buttons)?;
+                    Value::Int(1)
+                } else {
+                    Value::Int(0)
+                })
+            }
             (0x92, 0x3d) => {
                 let destination = self.pop_ptr()?;
                 Some(if let Some((handle, kind)) = api.pointer_graph_object() {

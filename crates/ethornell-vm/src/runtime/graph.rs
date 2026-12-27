@@ -241,6 +241,9 @@ pub(crate) struct RuntimeGraphResource {
     pub(crate) key: String,
     pub(crate) source_rect: Option<RuntimeClipRect>,
     pub(crate) generation: u64,
+    /// Pixel revision containing a complete priority capture. A write to
+    /// the same slot invalidates the capture without changing its handle.
+    pub(crate) capture_revision: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -267,6 +270,7 @@ impl RuntimeGraphResource {
             key,
             source_rect: None,
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+            capture_revision: None,
         }
     }
 
@@ -284,6 +288,7 @@ impl RuntimeGraphResource {
                 height: height.max(0) as f32,
             }),
             generation: self.generation,
+            capture_revision: None,
         }
     }
 }

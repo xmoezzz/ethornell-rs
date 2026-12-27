@@ -37906,6 +37906,8 @@ const DOCUMENTED_OPCODES: &[NativeOpcodeSpec] = &[
 // the typed wrappers so generated documentation and runtime code cannot drift.
 // External decompiler names are never sufficient for `TargetConfirmed`.
 const TARGET_CONFIRMED_OPCODES: &[NativeOpcode] = &[
+    NativeOpcode { group: 0x90, id: 0x3e },
+    NativeOpcode { group: 0xb0, id: 0xc9 },
     opcodes::USER2_CREATE_PARTICLE_SCREEN,
     opcodes::USER2_RELEASE_PARTICLE_SCREEN,
     opcodes::USER2_SET_PARTICLE_SCREEN_ENABLED,
@@ -38608,6 +38610,8 @@ const TARGET_INFERRED_OPCODES: &[NativeOpcode] = &[opcodes::GRAPH92_OUTLINE_BITM
 const ABI_ONLY_DOCUMENTED_OPCODES: &[NativeOpcode] = &[];
 
 const PORTABLE_EQUIVALENT_OPCODES: &[NativeOpcode] = &[
+    NativeOpcode { group: 0x90, id: 0x3e },
+    NativeOpcode { group: 0xb0, id: 0xc9 },
     opcodes::USER2_CREATE_SPLINE,
     opcodes::USER2_RELEASE_SPLINE,
     opcodes::USER2_CONFIGURE_SPLINE,
@@ -39390,6 +39394,8 @@ pub fn scheduling_effect(opcode: NativeOpcode) -> NativeSchedulingEffect {
 /// called with an unrelated `(group, id)` pair and an anonymous vector.
 #[derive(Debug, Clone)]
 pub struct NativeCallFrame {
+    // B0:C0/C1 intern both the decoded face and its original byte spelling.
+    pub(crate) font_name_bytes: Option<Box<[u8]>>,
     opcode: NativeOpcode,
     args: Vec<Value>,
     text_encoding: Option<&'static encoding_rs::Encoding>,
@@ -39510,6 +39516,7 @@ impl NativeCallFrame {
         Self {
             opcode,
             args,
+            font_name_bytes: None,
             text_encoding: None,
             procedure_completion: None,
             procedure_start: None,

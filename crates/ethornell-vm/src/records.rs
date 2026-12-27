@@ -126,6 +126,11 @@ impl Vm {
         let copied: Vec<_> = self
             .mem_values
             .range(src_start..end)
+            // A decoded BCS value and its encoding must travel together.
+            // A byte copy that omits the NUL may only be a prefix.
+            .filter(|(addr, _)| {
+                self.guest_strings.get(*addr).is_none_or(|(string_end, _)| *string_end <= end)
+            })
             .map(|(addr, value)| (dst_start.saturating_add(*addr - src_start), value.clone()))
             .collect();
         let mut strings: Vec<_> = self

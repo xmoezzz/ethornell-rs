@@ -31,8 +31,15 @@ pub(crate) fn prepare_frame(
     if !plan.present {
         return Ok(None);
     }
-    presenter.frame_counter = presenter.frame_counter.saturating_add(1);
+    #[cfg(not(console_backend))]
+    if !plan.movie_active && api.graph_force_present != 0 {
+        renderer.invalidate_presentation();
+        if !plan.refresh_scene && !presenter.schedule.showing_movie() {
+            return Ok(None);
+        }
+    }
     if plan.refresh_scene {
+        presenter.frame_counter = presenter.frame_counter.saturating_add(1);
         presenter.scene = prepare_scene_frame(renderer, api, textures, presenter.frame_counter)?;
     }
     let commands = if plan.movie_active {

@@ -1317,6 +1317,9 @@ pub trait GraphApi {
         Err(VmError::Runtime("extended icon path host is not connected".into()))
     }
 
+    /// 90:3E only reports objects explicitly registered for pointer queries.
+    fn registered_pointer_object(&self) -> Option<i32> { None }
+
     /// 92:3D: topmost native object at the pointer, returning handle/type.
     /// The VM writes the handle only when an object was hit.
     fn pointer_graph_object(&self) -> Option<(i32,i32)> { None }
@@ -2111,6 +2114,9 @@ pub trait SoundApi {
     fn current_user_text(&self) -> String {
         String::new()
     }
+
+    /// B0:C9 returns the original spelling, independent of rendering aliases.
+    fn stored_font_name(&self, _id: i32) -> Option<&[u8]> { None }
 
     /// B0:C4 enumerates these Shift-JIS font families in this order.
     /// Keep the list stable between the size query and the buffer write.
@@ -6133,6 +6139,13 @@ impl Vm {
                     self.pc = next_pc;
                     return Ok(());
                 }
+                let font_name_bytes = if code == 0xb0 && matches!(id, 0xc0 | 0xc1) {
+                    self.operand_from_top(usize::from(id == 0xc1))
+                        .and_then(|slot| self.guest_string_value(self.operand_value(slot)).ok())
+                        .map(|name| name.bytes.into_boxed_slice())
+                } else {
+                    None
+                };
                 self.normalize_user_string_args(code, id)?;
                 let inspector_result=if code==0xb0 {self.try_native_inspector(api,id)?} else {None};
                 let direct_result = if inspector_result.is_some() {inspector_result} else if (code, id) == (0xb0, 0x1f) {
@@ -6141,6 +6154,15 @@ impl Vm {
                         Ok(value)=>{self.write_int(output,2,value as u32)?;Some(Value::Int(0))},
                         Err(status)=>return Err(VmError::Runtime(format!("native child-window property {property} for {handle:#x}: status {status:#x}"))),
                     }
+                } else if (code, id) == (0xb0, 0xc9) {
+                    let font = self.pop_int()?;
+                    let destination = self.pop_ptr()?;
+                    Some(if let Some(name) = api.stored_font_name(font) {
+                        self.write_raw_c_string_bytes(destination, name)?;
+                        Value::Int(1)
+                    } else {
+                        Value::Int(0)
+                    })
                 } else if (code, id) == (0xb0, 0xc4) && self.native_abi.variants.font_exists {
                     // 45F7E0 reads a single face name. Never write a list into it.
                     let face = self.pop_value()?;
@@ -6434,6 +6456,7 @@ impl Vm {
                     id
                 };
                 let mut call = NativeCallFrame::new(NativeOpcode { group: code, id: host_id }, call_stack);
+                call.font_name_bytes = font_name_bytes;
                 api.observe_user(&call);
                 let host_result = if let Some(result) = direct_result {
                     Some(result)
@@ -12429,6 +12452,27 @@ impl Vm {
         Ok(())
     }
 
+    fn graph_argument_encoding(
+        &self,
+        group: u8,
+        id: u16,
+        from_top: usize,
+        ptr: u32,
+    ) -> &'static encoding_rs::Encoding {
+        let configured = self.graph_text_encoding();
+        // 1.689.1 probes the bitmap message before layout (1400FA790).
+        // Keep CP932 glyph mapping for non-UTF-8 input. Explicit string tags
+        // still take precedence in decode_c_string.
+        if (group, id, from_top) == (0x92, 0x9c, 17)
+            && self.native_abi.text == NativeAbiProfile::ModernFused
+            && configured == encoding_rs::SHIFT_JIS
+            && self.c_string_slice(ptr).is_ok_and(|bytes| std::str::from_utf8(bytes).is_ok())
+        {
+            return encoding_rs::UTF_8;
+        }
+        configured
+    }
+
     fn graph_message_encoding(&mut self, group: u8, id: u16) -> Option<&'static encoding_rs::Encoding> {
         let from_top = match (group, id) {
             (0x92, 0x90) => 13,
@@ -12442,7 +12486,7 @@ impl Vm {
             Value::Int(ptr) => ptr as u32,
             _ => return Some(self.native_string_encoding()),
         };
-        let configured = self.graph_text_encoding();
+        let configured = self.graph_argument_encoding(group, id, from_top, ptr);
         let Ok(bytes) = self.c_string_slice(ptr) else {
             return Some(self.guest_string_encoding(ptr).unwrap_or(configured));
         };
@@ -12518,7 +12562,11 @@ impl Vm {
                     | (0x92, 0x1C | 0x1D | 0x1E | 0x1F | 0x90 | 0x91 | 0x9C)
             );
             let encoding = if text_slot {
-                self.graph_text_encoding()
+                match original {
+                    Value::Ptr(ptr) => self.graph_argument_encoding(group, id, from_top, ptr),
+                    Value::Int(ptr) => self.graph_argument_encoding(group, id, from_top, ptr as u32),
+                    _ => self.graph_text_encoding(),
+                }
             } else {
                 self.system_encoding()
             };
@@ -21379,6 +21427,62 @@ mod tests {
             assert_eq!(vm.read_c_string(dst).unwrap(), "\u{201c}A-B\u{201d}");
             assert_eq!(vm.read_c_string_bytes(legacy).unwrap(), b"\x81\x40A");
             assert_eq!(vm.read_c_string_bytes(space).unwrap(), b"\x81\x40");
+        }
+    }
+
+    #[test]
+    fn bitmap_name_copied_without_terminator_keeps_the_original_byte_count() {
+        use encoding_rs::{SHIFT_JIS, UTF_8};
+
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::ModernFused);
+        vm.set_game_encodings(SHIFT_JIS, UTF_8);
+        let (src, dst) = (0x1800, 0x1900);
+        let memcpy = test_instruction(0, 0x60, "memcpy", vec![0x60], Vec::new());
+        let strlen = test_instruction(0, 0x68, "strlen", vec![0x68], Vec::new());
+        for name in ["老爷爷", "老太太"] {
+            let size = name.len() as u32;
+            vm.write_raw_c_string_bytes(src, name.as_bytes()).unwrap();
+            vm.remember_guest_string(src, name.len() + 1, UTF_8);
+            vm.mem_values.insert(vm.value_key(src), Value::Str(name.into()));
+            vm.write_int(dst + size, 0, 1).unwrap();
+            vm.stack = vec![Value::Ptr(dst), Value::Ptr(src), Value::Int(size as i32)];
+            vm.dispatch(&memcpy, &mut TraceApi).unwrap();
+            vm.write_int(dst + size, 0, 0).unwrap();
+            vm.stack = vec![Value::Ptr(dst)];
+            vm.dispatch(&strlen, &mut TraceApi).unwrap();
+            assert_eq!(vm.stack, [Value::Int(size as i32)]);
+            assert_eq!(vm.read_c_string_bytes(dst).unwrap(), name.as_bytes());
+            assert!(vm.shadow_string_at(dst).is_none());
+            assert!(vm.guest_string_encoding(dst).is_none());
+        }
+    }
+
+    #[test]
+    fn bitmap_name_probe_respects_the_text_handler_and_explicit_encodings() {
+        use encoding_rs::{GBK, SHIFT_JIS, UTF_8};
+
+        let mut vm = Vm::new();
+        vm.set_game_encodings(SHIFT_JIS, UTF_8);
+        let ptr = 0x1800;
+        for (handler, bytes, tag, expected) in [
+            (NativeAbiProfile::ModernFused, "老爷爷".as_bytes(), None, UTF_8),
+            (NativeAbiProfile::ModernFused, b"\x82\xa0".as_slice(), None, SHIFT_JIS),
+            (NativeAbiProfile::ModernFused, b"\xc4\xb8".as_slice(), Some(GBK), GBK),
+            (NativeAbiProfile::Modern, "老太太".as_bytes(), None, SHIFT_JIS),
+        ] {
+            vm.native_abi.text = handler;
+            vm.write_raw_c_string_bytes(ptr, bytes).unwrap();
+            if let Some(encoding) = tag {
+                vm.remember_guest_string(ptr, bytes.len() + 1, encoding);
+            }
+            for address in [Value::Ptr(ptr), Value::Int(ptr as i32)] {
+                vm.stack = vec![Value::Int(0); 21];
+                vm.stack[3] = address;
+                assert_eq!(vm.graph_message_encoding(0x92, 0x9c), Some(expected));
+                vm.normalize_graph_string_args(0x92, 0x9c).unwrap();
+                assert_eq!(vm.stack[3], Value::Str(expected.decode(bytes).0.into_owned()));
+            }
         }
     }
 

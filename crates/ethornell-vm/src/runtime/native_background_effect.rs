@@ -374,7 +374,7 @@ impl RuntimeTraceApi {
             .or_default()
             .insert(object);
         self.background_effects.get_mut(&object).unwrap().signature = signature;
-        self.graph_redraw_requested = Some(false);
+        self.graph_redraw_requested.get_or_insert(false);
         true
     }
 }

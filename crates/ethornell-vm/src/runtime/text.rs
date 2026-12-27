@@ -108,7 +108,7 @@ pub(crate) struct MessageTextEnd {
     pub(crate) line_height: f32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RuntimeTextNode {
     pub(crate) text: String,
     pub(crate) enabled: bool,

@@ -152,6 +152,33 @@ mod tests {
         }
     }
     #[test]
+    fn observed_extension_handlers_only_change_the_module_selectors() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(crate::NativeAbiProfile::Amachoco);
+        let original = vm.native_abi();
+        vm.native_abi.variants.extension_modules = true;
+        let mut host = Host(Default::default());
+        for (id, args) in [(0xec, 2), (0xed, 1), (0xee, 6)] {
+            let call = vm.native_abi().lookup(0x80, id).unwrap();
+            assert_eq!((call.argc, call.stack_outputs), (args, 1));
+        }
+        assert_eq!(vm.native_abi().lookup(0x80, 0xef), original.lookup(0x80, 0xef));
+        vm.stack = vec![Value::Ptr(256), Value::Str("portable".into())];
+        assert_eq!(vm.try_version_system(&mut host, 0x80, 0xec).unwrap(), Some(Value::Int(0)));
+        let handle = vm.read_int(256, 2).unwrap() as i32;
+        vm.stack = vec![
+            Value::Ptr(260), Value::Int(handle), Value::Int(5),
+            Value::Str("name".into()), Value::Int(-3), Value::Int(1),
+        ];
+        assert_eq!(vm.try_version_system(&mut host, 0x80, 0xee).unwrap(), Some(Value::Int(4)));
+        assert!(vm.stack.is_empty());
+        assert_eq!(vm.read_int(260, 2).unwrap(), 42);
+        vm.stack.push(Value::Int(handle));
+        assert_eq!(vm.try_version_system(&mut host, 0x80, 0xed).unwrap(), Some(Value::Int(0)));
+        assert!(vm.stack.is_empty());
+    }
+
+    #[test]
     fn version_extension_parameters_results_and_owned_module_lifetime() {
         let dropped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut host = Host(dropped.clone());

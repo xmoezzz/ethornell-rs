@@ -5,6 +5,41 @@ use crate::{
 use crate::script::BpInstruction;
 
 impl Vm {
+    /// The active VM owns the shared clock. Inactive child contexts hold
+    /// swapped-out clock state, so compare every deadline to the root clock.
+    pub(crate) fn next_timer_ms(&self) -> Option<u64> {
+        use crate::native_thread::CProcedure;
+        let now = self.timing.tick_count() as u32;
+        std::iter::once(self)
+            .chain(
+                self.async_tasks
+                    .iter()
+                    .filter(|task| task.runnable && !task.completed)
+                    .map(|task| task.vm.as_ref()),
+            )
+            .filter(|vm| {
+                self.exclusive_thread_id
+                    .is_none_or(|id| vm.thread.thread_id() == id)
+            })
+            .filter_map(|vm| {
+                let deadline = match vm.thread.current_procedure()?.object {
+                    CProcedure::WaitTiming(wait) => wait.base.native.deadline_tick,
+                    CProcedure::WaitTimingEx(wait) => wait.native.base.deadline_tick,
+                    CProcedure::DspMsg(message) => message
+                        .auto_deadline_tick
+                        .unwrap_or(message.initial_deadline_tick),
+                    _ => return None,
+                };
+                // An already due procedure is polled on the next normal pass.
+                // A zero-duration wait must never spin at the same timestamp.
+                deadline
+                    .checked_sub(now)
+                    .filter(|&delta| delta != 0)
+                    .map(u64::from)
+            })
+            .min()
+    }
+
     /// Dispatch native opcodes that directly control the cooperative BP
     /// scheduler. Keeping these handlers outside the generic system-call chain
     /// makes their parameters and stop semantics explicit and prevents a

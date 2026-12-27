@@ -3391,7 +3391,7 @@ impl RuntimeTraceApi {
                     self.invalidate_projected_mips(handle, [_x,_y,width,height]);
                     let _ = self.graph90_resync_fixed_sprite_geometry(handle);
                 }
-                self.graph_redraw_requested = Some(false);
+                self.graph_redraw_requested.get_or_insert(false);
                 self.graph90_record_call(handle, id, &args);
                 crate::Value::None
             }
@@ -3679,7 +3679,7 @@ impl RuntimeTraceApi {
                         );
                     }
                     if replaced {
-                        self.graph_redraw_requested = Some(false);
+                        self.graph_redraw_requested.get_or_insert(false);
                     }
                     self.graph90_record_call(*object, id, &args);
                 }

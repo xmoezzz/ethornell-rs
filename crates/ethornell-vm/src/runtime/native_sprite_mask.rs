@@ -130,7 +130,7 @@ impl RuntimeTraceApi {
             layer.src_y = 0.0;
         }
         self.native_sprite_masks.get_mut(&object).unwrap().last = Some((revision, threshold));
-        self.graph_redraw_requested = Some(false);
+        self.graph_redraw_requested.get_or_insert(false);
         true
     }
 }

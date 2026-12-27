@@ -13,8 +13,89 @@ struct MovieStamp {
     canvas: (i32, i32),
 }
 
-#[derive(Clone, Copy)]
+/// Some portable producers (notably text reveal and bitmap animation)
+/// mutate visible state without an explicit Graph90:00. Compare the inputs
+/// to composition, never the pixels of a newly rendered frame.
+#[derive(PartialEq)]
+struct SceneStamp {
+    canvas: (i32, i32),
+    images: Vec<(RuntimeGraphDrawItem, Option<u64>)>,
+    text: Vec<TextStamp>,
+    masks: Vec<(i32, i32, Vec<(i32, i32)>)>,
+}
+
+#[derive(PartialEq)]
+struct TextStamp {
+    node: RuntimeTextNode,
+    clip: Option<RuntimeClipRect>,
+    shadow: snapshot::TextNodeShadow,
+    layout: text::RuntimeFormattedTextLayout,
+    transform: Option<native_graph_sys91::Graph91FontTransform>,
+}
+
+impl SceneStamp {
+    fn capture(api: &RuntimeTraceApi) -> Self {
+        let mut items = api.graph_output_draw_items();
+        items.extend(api.native_control_draw_items());
+        let mut masks = Vec::new();
+        for (&id, surface) in &api.graph_surfaces {
+            if let Some(item) = snapshot::window_text_bitmap_item(api, id, false) {
+                items.push(item);
+            }
+            if surface.punch_items {
+                masks.push((
+                    id,
+                    surface.punch_items_mask_parameter,
+                    api.window_selection_overlays(id).collect(),
+                ));
+            }
+        }
+        let images = items
+            .into_iter()
+            .map(|item| {
+                let revision = api
+                    .graph_images
+                    .contains_key(&item.key)
+                    .then(|| api.graph_image_revision(&item.key));
+                (item, revision)
+            })
+            .collect();
+        let mut text = Vec::new();
+        for (&id, node) in &api.text_nodes {
+            for run in api.presentation_text_nodes(id, node) {
+                if !api.should_draw_text_node(&run) {
+                    continue;
+                }
+                let mut node = run.into_owned();
+                node.style_spans = api.text_node_style_spans(&node);
+                if let Some(window) = node.target_surface {
+                    let (x, y) = api.surface_world_position(window);
+                    node.x += x;
+                    node.y += y;
+                    node.color[3] *= api.surface_display_opacity(window);
+                }
+                text.push(TextStamp {
+                    clip: node
+                        .target_surface
+                        .and_then(|id| api.surface_chain_clip(id)),
+                    shadow: api.text_node_shadow(&node),
+                    layout: api.formatted_text_layout(&node),
+                    transform: api.named_font_transform(node.target_surface),
+                    node,
+                });
+            }
+        }
+        Self {
+            canvas: (api.screen_width, api.screen_height),
+            images,
+            text,
+            masks,
+        }
+    }
+}
+
 pub(super) struct FramePlan {
+    scene: Option<SceneStamp>,
     pub(super) refresh_scene: bool,
     pub(super) present: bool,
     pub(super) movie_active: bool,
@@ -23,11 +104,16 @@ pub(super) struct FramePlan {
 
 #[derive(Default)]
 pub(super) struct FrameSchedule {
+    scene: Option<SceneStamp>,
     movie: Option<MovieStamp>,
     initialized: bool,
 }
 
 impl FrameSchedule {
+    pub(super) fn showing_movie(&self) -> bool {
+        self.movie.is_some()
+    }
+
     pub(super) fn plan(&self, api: &mut RuntimeTraceApi) -> FramePlan {
         let movie = api.active_global_movie_handle().and_then(|handle| {
             (api.graph_effects.state(handle) == 0).then(|| {
@@ -38,22 +124,44 @@ impl FrameSchedule {
                         .graph_images
                         .contains_key(&key)
                         .then(|| api.graph_image_revision(&key)),
-                    size: if api.version_graph.mf_handle==Some(handle) {(0,0)} else {api.global_movie_size},
+                    size: if api.version_graph.mf_handle == Some(handle) {
+                        (0, 0)
+                    } else {
+                        api.global_movie_size
+                    },
                     canvas: (api.screen_width, api.screen_height),
                 }
             })
         });
         // Do not consume the scene deadline while its presenter is suspended.
-        let refresh_scene = movie.is_none() && (api.take_present_due() || !self.initialized);
+        let mut scene = None;
+        if movie.is_none() && (self.scene.is_none() || api.scene_deadline_due()) {
+            let current = SceneStamp::capture(api);
+            if self.scene.as_ref() != Some(&current) {
+                api.graph_redraw_requested.get_or_insert(false);
+            }
+            if api.take_present_due() || self.scene.is_none() {
+                scene = Some(current);
+            }
+        }
+        let refresh_scene = scene.is_some();
+        // 91:00 can submit the retained back buffer without traversing
+        // the scene or moving the next Graph90:02 refresh deadline.
+        let forced = movie.is_none() && api.graph_force_present != 0;
+        api.scene_presented = refresh_scene;
         FramePlan {
+            scene,
             refresh_scene,
-            present: refresh_scene || !self.initialized || movie != self.movie,
+            present: refresh_scene || forced || !self.initialized || movie != self.movie,
             movie_active: movie.is_some(),
             movie,
         }
     }
 
     pub(super) fn commit(&mut self, plan: FramePlan) {
+        if plan.scene.is_some() {
+            self.scene = plan.scene;
+        }
         self.movie = plan.movie;
         self.initialized = true;
     }
@@ -65,7 +173,7 @@ impl FrameSchedule {
 pub(super) struct CpuPresenter {
     schedule: FrameSchedule,
     scene: Option<snapshot::RuntimeFrameComposition>,
-    output: Option<snapshot::RuntimeFrameComposition>,
+    video: Option<snapshot::RuntimeFrameComposition>,
 }
 
 impl CpuPresenter {
@@ -81,7 +189,7 @@ impl CpuPresenter {
             self.scene = Some(snapshot::compose_runtime_frame_with_diagnostics(api, true));
         }
         if plan.present {
-            self.output = Some(if plan.movie_active || self.scene.is_none() {
+            self.video = plan.movie_active.then(|| {
                 let framebuffer = snapshot::compose_global_movie_frame(api);
                 let framebuffer_hash = snapshot::stable_framebuffer_hash(&framebuffer);
                 snapshot::RuntimeFrameComposition {
@@ -89,12 +197,14 @@ impl CpuPresenter {
                     framebuffer_hash,
                     render_tree_nodes: usize::from(api.directshow_movie_draw_item().is_some()),
                 }
-            } else {
-                self.scene.as_ref().expect("retained scene").clone()
             });
             self.schedule.commit(plan);
             api.performance_profile.end(true);
         }
-        self.output.as_ref().expect("initial presentation")
+        self.output().expect("initial presentation")
+    }
+
+    pub(super) fn output(&self) -> Option<&snapshot::RuntimeFrameComposition> {
+        self.video.as_ref().or(self.scene.as_ref())
     }
 }

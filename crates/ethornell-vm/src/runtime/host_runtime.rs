@@ -11,6 +11,13 @@ fn elapsed_ms_with_carry(delta_ns: u64, remainder: &mut u64) -> u64 {
     total / 1_000_000
 }
 
+// A high refresh rate gives BP more chances to run. Keep legacy frame
+// counters and replay input on the same sample phase as the desktop.
+fn between_samples(last_tick: Option<u64>, now: u64) -> bool {
+    let interval = NATIVE_TICK_MS * 1_000_000;
+    last_tick.is_some_and(|last| last / interval == now / interval)
+}
+
 fn admit_step(last_tick: &mut Option<u64>, remainder: &mut u64, now: u64) -> Result<Option<u64>> {
     let Some(last) = *last_tick else {
         *last_tick = Some(now);
@@ -20,11 +27,9 @@ fn admit_step(last_tick: &mut Option<u64>, remainder: &mut u64, now: u64) -> Res
         *last_tick = Some(now);
         return Err(EthornellError::Other("non-monotonic host clock".into()));
     }
-    if now - last < 16_000_000 {
-        return Ok(None);
-    }
     *last_tick = Some(now);
-    Ok(Some(elapsed_ms_with_carry(now - last, remainder)))
+    let elapsed = elapsed_ms_with_carry(now - last, remainder);
+    Ok((elapsed != 0).then_some(elapsed))
 }
 
 // A bounded admission profile, not a process RSS limit. Real Amairo bootstrap
@@ -776,6 +781,10 @@ impl HostRuntime {
             self.tick_remainder_ns = 0;
             return Ok(());
         }
+        let pacing = RuntimeFramePacing {
+            between_samples: between_samples(self.last_tick, now),
+            ..Default::default()
+        };
         let Some(raw_elapsed) = admit_step(&mut self.last_tick, &mut self.tick_remainder_ns, now)?
         else {
             return Ok(());
@@ -799,7 +808,7 @@ impl HostRuntime {
             &mut self.runtime,
             &mut self.input_queue,
             &mut self.input_script,
-            RuntimeFramePacing,
+            pacing,
             elapsed,
             raw_elapsed,
             self.audio.as_mut(),
@@ -871,7 +880,13 @@ impl HostRuntime {
         self.runtime.api.performance_profile.end(changed);
         #[cfg(target_os = "vita")]
         let render_start = Instant::now();
+        // Console backends also own the hardware cursor and buffer swap.
+        #[cfg(console_backend)]
         renderer.render(self.hidpi_text)?;
+        #[cfg(not(console_backend))]
+        if renderer.needs_present() {
+            renderer.render(self.hidpi_text)?;
+        }
         #[cfg(target_os = "vita")]
         if update_start.elapsed() >= Duration::from_millis(80)
             && (self.last_slow_frame_log == 0
@@ -1259,7 +1274,7 @@ mod tests {
                         &mut host.runtime,
                         &mut host.input_queue,
                         &mut input,
-                        RuntimeFramePacing,
+                        RuntimeFramePacing::default(),
                         16,
                         16,
                         None,
@@ -1383,7 +1398,7 @@ mod tests {
                     if frame==2010 && std::env::var_os("ETHORNELL_RESTRICTED_TRACE").is_some(){for (&id,obj) in &host.runtime.api.graph_input_objects {eprintln!("local-only VISFACT obj={id} drawable={} opacity={} props={:?}",host.runtime.api.display_tree.chain_drawable(obj.layer),host.runtime.api.surface_display_opacity(obj.layer),host.runtime.api.graph_object_properties.get(&obj.layer));}}
                     let budget=if measure_only {crate::VmResourceBudget {max_vm_count:64,max_memory_capacity_bytes:2*1024*1024*1024}} else {host.vm_budget};
                     host.runtime.vm.check_resource_budget(budget).map_err(|_|EthornellError::Other(format!("restricted budget failed before frame={frame} usage={:?}",host.runtime.vm.resource_usage())))?;
-                    let report = runtime_frontend::drive_runtime_frame_checked(&mut host.runtime,&mut host.input_queue,&mut input,RuntimeFramePacing,16,16,None,"restricted-repro",false)?;
+                    let report = runtime_frontend::drive_runtime_frame_checked(&mut host.runtime,&mut host.input_queue,&mut input,RuntimeFramePacing::default(),16,16,None,"restricted-repro",false)?;
                     host.runtime.vm.check_resource_budget(budget).map_err(|_|EthornellError::Other(format!("restricted budget failed after frame={frame} root_memory={} usage={:?} tasks={:#?}",host.runtime.vm.memory.len(),host.runtime.vm.resource_usage(),host.runtime.vm.task_memory_breakdown())))?;
                     let usage=host.runtime.vm.resource_usage();peak_capacity=peak_capacity.max(usage.memory_capacity_bytes);peak_vms=peak_vms.max(usage.vm_count);
                     if let Some(message)=host.runtime.api.host.fatal.take() {return Err(EthornellError::Other(format!("restricted host failure at frame={frame}; opcode={:?}; category={}",host.runtime.api.last_native_call,if message.contains("missing BP program") {"missing_program"} else {"host_denied"})));}
@@ -1432,7 +1447,7 @@ mod tests {
         assert!(dropped.get());
     }
     #[test]
-    fn display_refresh_elapsed_carries_submilliseconds_without_extra_vm_passes() {
+    fn display_refresh_elapsed_carries_submilliseconds_at_each_refresh() {
         for hz in [60u64, 90, 120] {
             let mut last_tick = None;
             let mut carry = 0;
@@ -1440,8 +1455,10 @@ mod tests {
             let mut last = 0;
             let mut sum = 0;
             let mut passes = 0;
+            let mut samples = 0;
             for frame in 1..=hz * 10 {
                 let now = frame * 1_000_000_000 / hz;
+                samples += u64::from(!between_samples(last_tick, now));
                 let Some(elapsed) = admit_step(&mut last_tick, &mut carry, now).unwrap() else {
                     continue;
                 };
@@ -1450,11 +1467,9 @@ mod tests {
                 last = now;
             }
             assert_eq!(sum, last / 1_000_000);
-            assert!(passes <= 600);
+            assert_eq!(passes, hz * 10);
+            assert_eq!(samples, passes.min(10_000 / NATIVE_TICK_MS));
             assert!(carry < 1_000_000);
-            if hz == 60 {
-                assert_eq!(passes, 600);
-            }
         }
         assert_eq!(normalize_engine_elapsed_ms(501, 500), 0);
     }

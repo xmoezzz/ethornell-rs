@@ -146,12 +146,16 @@ fn drive_frame(
     // the native tick. Consuming only one message per redraw can leave a
     // MouseDown/MouseUp edge stranded behind pointer motion for several VM
     // passes, so preserve FIFO order while draining the complete host queue.
+    let mut pacing = pacing;
+    pacing.has_input = !pending_input_events.is_empty();
     while let Some(event) = pending_input_events.pop_front() {
         apply_runtime_input_event(&mut runtime.api, event);
     }
-    if let Some(script) = input_script.as_mut()
+    if !pacing.between_samples
+        && let Some(script) = input_script.as_mut()
         && let Some(event) = script.tick()
     {
+        pacing.has_input = true;
         apply_headless_input_event(&mut runtime.api, event);
     }
 
@@ -257,7 +261,7 @@ mod tests {
             &mut runtime,
             &mut inputs,
             &mut None,
-            RuntimeFramePacing,
+            RuntimeFramePacing::default(),
             16,
             16,
             None,
