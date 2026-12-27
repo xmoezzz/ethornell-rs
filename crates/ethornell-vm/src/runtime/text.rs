@@ -10,6 +10,17 @@ use crate::runtime::text_anim::{
 use crate::render::ZERO_WIDTH_SPACE;
 use std::collections::BTreeMap;
 
+/// Shared by proportional measurement (91:9B) and bitmap layout (91/92:9C).
+pub(super) fn bitmap_glyph_advance(
+    ch: char,
+    size: f32,
+    width_percent: f32,
+    transform: Option<super::native_graph_sys91::Graph91FontTransform>,
+) -> f32 {
+    let tracking = transform.map_or(0.0, |t| t.advance_adjustment(size));
+    (snapshot::glyph_advance(ch, size, width_percent) + tracking).max(0.0)
+}
+
 const MESSAGE_TEXT_NODE_ID: i32 = -20_000;
 const MESSAGE_NAME_TEXT_NODE_ID: i32 = -20_001;
 const MESSAGE_OVERLAY_TEXT_NODE_ID: i32 = -20_050;
@@ -409,15 +420,12 @@ impl RuntimeTraceApi {
             indent_brackets: self.graph_defaults.text_layout.mode_flag != 0,
         };
         let transform = self.named_font_transform_for_id(font);
-        let advance = transform.map_or(0.0, |t| t.advance_adjustment(size));
         let style_of=|index:usize|parsed.style_spans.iter().find(|span|span.start_char<=index&&index<span.end_char).map(|span|span.style).unwrap_or_default();
         let size_of=|index:usize|style_of(index).font_size.map_or(size,|n|n as f32);
         let width_of=|index:usize|horizontal_scale*(1u32<<style_of(index).width_power) as f32;
         let capture=self.graph_config.text_global_properties.get(&0x8000_0009).copied().unwrap_or(0)!=0;
         let (layout,line_heights) = crate::runtime::text_layout::layout_text_variable(&parsed.text, &params, &|index,ch| {
-            let height=size_of(index);
-            let extra=transform.map_or(advance,|t|t.advance_adjustment(height));
-            (crate::runtime::snapshot::glyph_advance(ch,height,width_of(index))+extra).max(0.0)
+            bitmap_glyph_advance(ch, size_of(index), width_of(index), transform)
         },&size_of,&parsed.line_metrics,capture);
         let spans = parsed.style_spans.clone();
         let color_of = move |index: usize| {

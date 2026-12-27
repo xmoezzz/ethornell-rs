@@ -642,7 +642,7 @@ fn read_int_args(
 fn read_string_z(buf: &[u8], offset: usize, encoding: &'static Encoding) -> Option<(String, usize)> {
     let rest = buf.get(offset..)?;
     let len = rest.iter().position(|byte| *byte == 0)?;
-    let (text, _) = encoding.decode_without_bom_handling(&rest[..len]);
+    let (text, _) = crate::text_codec::decode_game_text(&rest[..len], encoding);
     Some((text.into_owned(), offset + len + 1))
 }
 

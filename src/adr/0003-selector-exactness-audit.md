@@ -286,8 +286,9 @@ drawing is not yet the target's; do these as one renderer pass):
 * Text glyphs come from host fonts; the anti-aliasing layouts of 90:0D
   are stored but GDI rasterization is not reproduced.
 * 91:9B with the glyph-box flag (p6) and 91:9C/9D layouts use GDI glyph
-  metrics (sub_4352B0 / sub_434F40); the app uses cell arithmetic. 91:93's
-  p3 drops the default text effects (sub_4351E0(0)) in the target only.
+  metrics (sub_4352B0 / sub_434F40). The portable renderer shares host font
+  advances between measurement and layout. Exact widths depend on the font.
+  91:93's p3 drops the default text effects (sub_4351E0(0)) in the target only.
 * 91:90/92: the message object's p2 (vtable+0x20) and the sub_435150
   options are not applied; the ruby margin is added at layout start for
   every draw, while sub_435640 adds it only with its ruby argument set.
@@ -453,7 +454,7 @@ The supplied `amachoco.exe` confirms these additional contracts:
 * `92:99`, `sub_490540 -> sub_4041C0`: seven arguments and one result.
   Script order is ABC output, count output, text, font, size, width percentage, and style.
   Each output pointer can be null. Each UTF-16 unit receives three signed widths.
-  The portable implementation uses the existing `91:9B` cell approximation instead of GDI glyph metrics.
+  The portable implementation uses the fixed cell widths of `91:9B` with the glyph-box flag cleared.
   `91:9B` also counts UTF-8 characters correctly in this profile.
 
 `userdata._bp` builds an absolute save path from `80:3D`.

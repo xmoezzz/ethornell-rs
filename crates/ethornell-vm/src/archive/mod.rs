@@ -1380,7 +1380,7 @@ fn decode_entry_name(bytes: &[u8], encoding: &'static Encoding) -> String {
     if slice.is_ascii() {
         return String::from_utf8(slice.to_vec()).expect("ASCII is valid UTF-8");
     }
-    let (decoded, _) = encoding.decode_without_bom_handling(slice);
+    let (decoded, _) = crate::text_codec::decode_game_text(slice, encoding);
     decoded.trim_end_matches('\0').to_string()
 }
 

@@ -14823,7 +14823,7 @@ pub mod opcodes {
     ///
     /// # Port
     ///
-    /// Audit status: verified (ADR 0003). Known approximation: the glyph-box flag uses cell arithmetic instead of GDI glyph metrics.
+    /// Verified in ADR 0003. The glyph-box flag selects the bitmap renderer’s font metrics when available.
     pub const GRAPH91_MEASURE_TEXT: NativeOpcode = NativeOpcode {
         group: 0x91,
         id: 0x9B,
@@ -14868,7 +14868,7 @@ pub mod opcodes {
     ///
     /// # Port
     ///
-    /// Audit status: verified (ADR 0003). Checks verified exact; known approximation: layout uses cell arithmetic and the port returns the line count.
+    /// Checks verified in ADR 0003. Layout uses host glyph advances and returns the line count.
     pub const GRAPH91_DRAW_TEXT: NativeOpcode = NativeOpcode {
         group: 0x91,
         id: 0x9C,
@@ -16559,7 +16559,7 @@ pub mod opcodes {
     ///
     /// # Port
     ///
-    /// Audit status: verified (ADR 0003). Verified (checks, texts, order); glyph metrics use cell arithmetic instead of GDI.
+    /// Checks, texts and order verified in ADR 0003. Layout uses host glyph advances.
     pub const GRAPH92_RENDER_TEXT: NativeOpcode = NativeOpcode {
         group: 0x92,
         id: 0x9C,

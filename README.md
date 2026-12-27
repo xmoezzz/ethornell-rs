@@ -43,6 +43,9 @@ nls = "gbk"
 
 `system_nls` controls system text and archive filenames. `nls` controls
 BCS scenario text. Both accept `sjis` (CP932), `gbk`, `big5` and `utf8`.
+If a string fails to decode, the VM tries UTF-8, CP932, GBK and Big5 in that
+order, skipping the encoding it already tried. This leaves the original
+script bytes and offsets intact.
 
 ## Contributing
 

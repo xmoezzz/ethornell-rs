@@ -17543,6 +17543,52 @@ mod input_tests {
     }
 
     #[test]
+    fn graph91_9b_glyph_width_fits_graph92_9c_on_one_line() {
+        let manager =
+            crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let font = super::snapshot::load_default_font().unwrap();
+        let _session = super::snapshot::enter_font_session(&font);
+        let mut vm = crate::Vm::new();
+        let mut measure = |api: &mut super::RuntimeTraceApi, text: &str, scale, flags| {
+            vm.stack = vec![
+                Value::Ptr(0x1800), Value::Str(text.into()), Value::Int(0), Value::Int(34),
+                Value::Int(scale), Value::Int(0), Value::Int(flags),
+            ];
+            assert_eq!(vm.handle_text_measure_call(api).unwrap(), Value::Int(0));
+            vm.read_int(0x1800, 2).unwrap() as i32
+        };
+        assert_eq!(measure(&mut api, "MMMM", 100, 0), 68);
+        assert!(measure(&mut api, "MMMM", 100, 1) > measure(&mut api, "iiii", 100, 1));
+        for (text, scale) in [("Madoka", 100), ("Uruha", 100), ("Wide", 125)] {
+            let width = measure(&mut api, text, scale, 1);
+            api.recreate_native_bitmap(1700, width as u32, 42, 2);
+            let mut args = vec![
+                1700, 0, 0, 0, 0xffffff, 0, 0, 0, 0, 34, scale, 0, 0, 0, 36, 0, 0, 0, 0, 0, 0,
+            ].into_iter().map(Value::Int).collect::<Vec<_>>();
+            args[3] = Value::Str(text.into());
+            let lines = call_graph(&mut api, 0x92, 0x9c, &mut args).unwrap();
+            assert_eq!(lines, Value::Int(1));
+            let [x, y] = api.system92_text_output_pair;
+            assert_eq!(y, 0);
+            assert!((width - x).abs() <= 1);
+        }
+        api.graph_defaults.text_layout.character_spacing = 3;
+        let spaced = measure(&mut api, "Wi", 100, 1);
+        assert_eq!(measure(&mut api, "W\u{200b}i", 100, 1), spaced);
+        api.graph_defaults.text_layout.character_spacing = 0;
+        let width = measure(&mut api, "Wi", 100, 1);
+        assert_eq!(spaced, width + 3);
+        vm.mem_values.insert(vm.value_key(0x1900), Value::Str("Wi".into()));
+        vm.stack = vec![
+            Value::Ptr(0x1800), Value::Ptr(0x1900), Value::Int(0), Value::Int(34),
+            Value::Int(100), Value::Int(0), Value::Int(1),
+        ];
+        vm.handle_text_measure_call(&mut api).unwrap();
+        assert_eq!(vm.read_int(0x1800, 2).unwrap(), width as u32);
+    }
+
+    #[test]
     fn graph92_9c_rasterizes_config_help_text_into_bitmap_pixels() {
         let manager =
             crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
@@ -28450,6 +28496,29 @@ impl crate::GraphApi for RuntimeTraceApi {
 
     fn text_character_spacing(&self) -> i32 {
         self.graph_defaults.text_layout.character_spacing
+    }
+
+    fn measure_bitmap_text(
+        &self,
+        text: &str,
+        font: i32,
+        size: i32,
+        width_percent: i32,
+    ) -> Option<i32> {
+        let transform = self.named_font_transform_for_id(font);
+        let spacing = self.graph_defaults.text_layout.character_spacing as f32;
+        let mut width = 0.0;
+        for (index, ch) in text.chars()
+            .filter(|&ch| ch >= ' ' && ch != crate::render::ZERO_WIDTH_SPACE)
+            .enumerate()
+        {
+            if index != 0 {
+                width += spacing;
+            }
+            width += text::bitmap_glyph_advance(ch, size as f32, width_percent as f32, transform);
+        }
+        // The script allocates an integer bitmap for a fractional layout.
+        Some(width.ceil() as i32)
     }
 
     fn graph91_landscape_hit_test(

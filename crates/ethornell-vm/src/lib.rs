@@ -43,6 +43,7 @@ mod child_thread;
 mod compact_bp;
 mod modern_bp;
 mod native_version;
+mod text_codec;
 mod version_system;
 mod native_buffers;
 mod native_diagnostics;
@@ -1509,6 +1510,18 @@ pub trait GraphApi {
     /// dword_565BC0, the character spacing set by 91:98.
     fn text_character_spacing(&self) -> i32 {
         0
+    }
+
+    /// Proportional width for 91:9B, including spacing between visible glyphs.
+    /// Hosts without a font backend can fall back to the VM's cell widths.
+    fn measure_bitmap_text(
+        &self,
+        _text: &str,
+        _font: i32,
+        _size: i32,
+        _width_percent: i32,
+    ) -> Option<i32> {
+        None
     }
 
     /// The message waits at the end of its text: `sub_433E40` runs
@@ -4088,11 +4101,7 @@ impl Vm {
                 let found = if let Some(limit) = self.native_string_probe_limit() {
                     let system = self.system_encoding();
                     let kind = haystack.character_encoding(Some(limit), system);
-                    let needle_bytes = if haystack.encoding.is_some() || needle.encoding.is_some() {
-                        needle.matching_bytes(kind, limit, system)
-                    } else {
-                        Some(Cow::Borrowed(needle.bytes.as_slice()))
-                    };
+                    let needle_bytes = needle.matching_bytes(kind, limit, system);
                     if let Some(needle) = needle_bytes {
                         version_system::find_native_string(&haystack.bytes, &needle, kind)?
                             .map_or(-1, |offset| offset as i32)
@@ -4124,11 +4133,7 @@ impl Vm {
                     } else {
                         kind.encoding()
                     };
-                    let needle_bytes = if haystack.encoding.is_some() || needle.encoding.is_some() {
-                        needle.matching_bytes(kind, limit, system)
-                    } else {
-                        Some(Cow::Borrowed(needle.bytes.as_slice()))
-                    };
+                    let needle_bytes = needle.matching_bytes(kind, limit, system);
                     if let Some(needle) = needle_bytes {
                         let replacement_kind = replacement.character_encoding(Some(limit), system);
                         let bytes = if replacement_kind == CharacterEncoding::Ascii
@@ -8511,15 +8516,15 @@ impl Vm {
     /// 0x80000001, width outside 25..=200 0x80000002. sub_4352B0 without the
     /// glyph flag (p6) advances size*width/100 per double-byte character,
     /// half that per single byte, plus the 91:98 character spacing after
-    /// every character but the last. The glyph-box path (p6 != 0) uses GDI
-    /// metrics; it shares this cell arithmetic here.
+    /// every character but the last. The glyph-box path (p6 != 0) uses
+    /// the host's bitmap font metrics when available.
     fn handle_text_measure_call<A: GraphApi + ?Sized>(&mut self, api: &mut A) -> VmResult<Value> {
-        let _glyph_metrics = self.pop_int()?;
+        let glyph_metrics = self.pop_int()? != 0;
         let _style = self.pop_int()?;
         let width_percent = self.pop_int()?;
         let font_size = self.pop_int()?;
         let font = self.pop_int()?;
-        let text = self.pop_native_string_bytes()?;
+        let source = self.pop_value()?;
         let dest = self.pop_ptr()?;
         if !api.native_font_registered(font) {
             return Ok(Value::Int(0x8000_0003_u32 as i32));
@@ -8530,6 +8535,29 @@ impl Vm {
         if !(25..=200).contains(&width_percent) {
             return Ok(Value::Int(0x8000_0002_u32 as i32));
         }
+        if glyph_metrics {
+            // Match the display string used by bitmap drawing, including
+            // scenario text held in a shadow rather than in guest memory.
+            let text = match &source {
+                Value::Str(text) => Cow::Borrowed(text.as_str()),
+                Value::Ptr(_) | Value::Int(_) | Value::Func { .. } => {
+                    let ptr = source.as_i32() as u32;
+                    match self.shadow_string_at(ptr) {
+                        Some(text) => Cow::Owned(text),
+                        None => {
+                            let bytes = self.c_string_slice(ptr)?;
+                            self.decode_c_string(ptr, bytes, self.graph_text_encoding()).0
+                        }
+                    }
+                }
+                _ => Cow::Borrowed(""),
+            };
+            if let Some(width) = api.measure_bitmap_text(&text, font, font_size, width_percent) {
+                self.write_int(dest, 2, width as u32)?;
+                return Ok(Value::Int(0));
+            }
+        }
+        let text = self.guest_string_value(source)?.bytes;
         let cell = font_size * width_percent / 100;
         let spacing = api.text_character_spacing();
         let mut width = 0i32;
@@ -8903,33 +8931,49 @@ impl Vm {
         ptr: u32,
         encoding: &'static encoding_rs::Encoding,
     ) -> VmResult<String> {
-        let bytes = self.read_c_string_bytes(ptr)?;
-        if let Some(encoding) = self.guest_string_encoding(ptr) {
-            return Ok(encoding.decode_without_bom_handling(&bytes).0.into_owned());
+        let bytes = self.c_string_slice(ptr)?;
+        Ok(self.decode_c_string(ptr, bytes, encoding).0.into_owned())
+    }
+
+    fn decode_c_string<'a>(
+        &self,
+        ptr: u32,
+        bytes: &'a [u8],
+        configured: &'static encoding_rs::Encoding,
+    ) -> (Cow<'a, str>, &'static encoding_rs::Encoding) {
+        use encoding_rs::{SHIFT_JIS, UTF_8};
+
+        if let Some(tagged) = self.guest_string_encoding(ptr) {
+            return text_codec::decode_game_text(bytes, tagged);
         }
-        if self.native_utf8_enabled() {
-            if let Ok(text)=std::str::from_utf8(&bytes) {return Ok(text.to_owned());}
+        if self.native_utf8_enabled() && let Ok(text) = std::str::from_utf8(bytes) {
+            return (Cow::Borrowed(text), UTF_8);
         }
-        let bytes = if encoding == encoding_rs::SHIFT_JIS {
-            engine_shift_jis_bytes(&bytes)
-        } else {
-            Cow::Borrowed(bytes.as_slice())
-        };
-        let (text, _) = encoding.decode_without_bom_handling(&bytes);
-        Ok(text.into_owned())
+        // Engine glyph codes are valid in BGI even when CP932 rejects them.
+        // Other decoders must always see the original, unmapped bytes.
+        if configured == SHIFT_JIS && let Cow::Owned(mapped) = engine_shift_jis_bytes(bytes) {
+            let (text, errors) = SHIFT_JIS.decode_without_bom_handling(&mapped);
+            if !errors {
+                return (Cow::Owned(text.into_owned()), SHIFT_JIS);
+            }
+        }
+        let (text, actual) = text_codec::decode_game_text(bytes, configured);
+        if actual == SHIFT_JIS && configured != SHIFT_JIS
+            && let Cow::Owned(mapped) = engine_shift_jis_bytes(bytes)
+        {
+            return (Cow::Owned(actual.decode_without_bom_handling(&mapped).0.into_owned()), actual);
+        }
+        (text, actual)
     }
 
     fn read_c_string_bytes(&self, ptr: u32) -> VmResult<Vec<u8>> {
+        Ok(self.c_string_slice(ptr)?.to_vec())
+    }
+
+    fn c_string_slice(&self, ptr: u32) -> VmResult<&[u8]> {
         let start = self.memory_addr(ptr) as usize;
-        if start >= self.memory.len() {
-            return Err(VmError::MemoryOutOfBounds { addr: ptr, size: 1 });
-        }
-        let end = self.memory[start..]
-            .iter()
-            .position(|byte| *byte == 0)
-            .map(|offset| start + offset)
-            .unwrap_or(self.memory.len());
-        Ok(self.memory[start..end].to_vec())
+        let len = self.c_string_byte_len(ptr)?;
+        Ok(&self.memory[start..start + len])
     }
 
     fn read_wide_c_string(&self, ptr: u32) -> VmResult<Vec<u16>> {
@@ -9055,11 +9099,7 @@ impl Vm {
     }
 
     fn decode_native_string_lossy(&self, bytes: &[u8]) -> String {
-        if self.native_utf8_enabled() {
-            String::from_utf8_lossy(bytes).into_owned()
-        } else {
-            self.system_encoding().decode_without_bom_handling(bytes).0.into_owned()
-        }
+        text_codec::decode_game_text(bytes, self.native_string_encoding()).0.into_owned()
     }
 
     /// Write one target C string without splitting a multibyte
@@ -12402,14 +12442,11 @@ impl Vm {
             Value::Int(ptr) => ptr as u32,
             _ => return Some(self.native_string_encoding()),
         };
-        self.guest_string_encoding(ptr).or_else(|| {
-            let encoding = self.graph_text_encoding();
-            if self.native_utf8_enabled() && self.read_c_string_bytes(ptr).is_ok_and(|raw| std::str::from_utf8(&raw).is_ok()) {
-                Some(encoding_rs::UTF_8)
-            } else {
-                Some(encoding)
-            }
-        })
+        let configured = self.graph_text_encoding();
+        let Ok(bytes) = self.c_string_slice(ptr) else {
+            return Some(self.guest_string_encoding(ptr).unwrap_or(configured));
+        };
+        Some(self.decode_c_string(ptr, bytes, configured).1)
     }
 
     fn normalize_graph_string_args(&mut self, group: u8, id: u16) -> VmResult<()> {
@@ -12939,12 +12976,14 @@ impl Vm {
         let Some(Value::Str(text)) = self.mem_values.get(&self.value_key(ptr)) else {
             return self.read_c_string_bytes(ptr);
         };
-        if let Ok(raw) = self.read_c_string_bytes(ptr) {
-            if self
-                .read_c_string(ptr)
-                .is_ok_and(|decoded| decoded == *text)
+        if let Ok(raw) = self.c_string_slice(ptr) {
+            let system = self.system_encoding();
+            // Older script shadows may contain replacement characters from
+            // the original code page. They still refer to the same raw bytes.
+            if self.decode_c_string(ptr, raw, system).0 == *text
+                || (text.contains('\u{fffd}') && system.decode_without_bom_handling(raw).0 == *text)
             {
-                return Ok(raw);
+                return Ok(raw.to_vec());
             }
         }
         Ok(self.encode_native_string(text).into_owned())
@@ -21276,6 +21315,70 @@ mod tests {
                 encoding_rs::SHIFT_JIS.encode(bitmap).0.as_ref(),
             );
             assert!(vm.guest_string_encoding(copied).is_none());
+        }
+    }
+
+    #[test]
+    fn bcs_fallback_applies_to_pointers_inside_the_same_string() {
+        use encoding_rs::{SHIFT_JIS, UTF_8};
+
+        let mut vm = Vm::new();
+        vm.set_game_encodings(UTF_8, UTF_8);
+        let mut bytes = b"BurikoCompiledScriptVer1.00\0".to_vec();
+        for word in [12u32, 0, 0, 3, 28, 0x140, 3, 33, 0x260, 0x1b] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        let base = 0x1800;
+        let pool = base + bytes.len() as u32;
+        // The full string is CP932, but its last two bytes also form valid UTF-8.
+        bytes.extend_from_slice(b"\x81\x40\xc4\xb8\0");
+        bytes.extend_from_slice("\u{201c}Hello\u{201d}\0".as_bytes());
+        let range = vm.resolve_write_range(base, bytes.len()).unwrap();
+        vm.memory[range].copy_from_slice(&bytes);
+        vm.scenario_loaded_file_preprocess("scene", base, &bytes).unwrap();
+        assert_eq!(vm.guest_string_encoding(pool + 5), Some(UTF_8));
+        assert_eq!(vm.guest_string_encoding(pool + 2), Some(SHIFT_JIS));
+        assert_eq!(vm.read_c_string(pool + 2).unwrap(), "\u{ff84}\u{ff78}");
+        assert_eq!(vm.read_shadowed_c_string(pool).unwrap(), "\u{3000}\u{ff84}\u{ff78}");
+    }
+
+    #[test]
+    fn native_string_operations_fall_back_per_operand_and_keep_byte_offsets() {
+        use encoding_rs::UTF_8;
+
+        let find = test_instruction(0, 0x66, "find", vec![0x66], Vec::new());
+        let replace = test_instruction(0, 0x67, "replace", vec![0x67], Vec::new());
+        let (legacy, space, quoted, dst) = (0x1800, 0x1900, 0x1a00, 0x1b00);
+        for tagged in [false, true] {
+            let mut vm = Vm::new();
+            vm.set_native_abi_profile(NativeAbiProfile::ModernFused);
+            vm.set_game_encodings(UTF_8, UTF_8);
+            vm.write_raw_c_string_bytes(legacy, b"\x81\x40A").unwrap();
+            vm.write_raw_c_string_bytes(space, b"\x81\x40").unwrap();
+            vm.write_raw_c_string_bytes(quoted, "\u{201c}A\u{3000}B\u{201d}".as_bytes()).unwrap();
+            if tagged {
+                vm.remember_guest_string(legacy, 4, UTF_8);
+                vm.remember_guest_string(space, 3, UTF_8);
+            }
+
+            assert_eq!(vm.read_c_string(legacy).unwrap(), "\u{3000}A");
+            vm.stack = vec![Value::Ptr(legacy)];
+            vm.stack.extend(std::iter::repeat_n(Value::Int(0), 13));
+            assert_eq!(vm.graph_message_encoding(0x92, 0x90), Some(encoding_rs::SHIFT_JIS));
+            vm.stack = vec![Value::Ptr(legacy), Value::Str("A".into())];
+            vm.dispatch(&find, &mut TraceApi).unwrap();
+            assert_eq!(vm.stack, [Value::Int(2)]);
+            vm.stack = vec![Value::Ptr(quoted), Value::Ptr(space)];
+            vm.dispatch(&find, &mut TraceApi).unwrap();
+            assert_eq!(vm.stack, [Value::Int(4)]);
+            vm.stack = vec![
+                Value::Ptr(dst), Value::Ptr(quoted), Value::Ptr(space), Value::Str("-".into()),
+            ];
+            vm.dispatch(&replace, &mut TraceApi).unwrap();
+            assert_eq!(vm.stack, [Value::Int(1)]);
+            assert_eq!(vm.read_c_string(dst).unwrap(), "\u{201c}A-B\u{201d}");
+            assert_eq!(vm.read_c_string_bytes(legacy).unwrap(), b"\x81\x40A");
+            assert_eq!(vm.read_c_string_bytes(space).unwrap(), b"\x81\x40");
         }
     }
 

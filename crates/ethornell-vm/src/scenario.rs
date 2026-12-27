@@ -154,11 +154,14 @@ impl Vm {
         for command in commands {
             for string_ref in &command.string_refs {
                 let addr = bcs_base.saturating_add(string_ref.offset);
-                if let Some(len) = bytes
-                    .get(string_ref.offset as usize..)
-                    .and_then(|tail| tail.iter().position(|byte| *byte == 0))
+                if let Some(tail) = bytes.get(string_ref.offset as usize..)
+                    && let Some(len) = tail.iter().position(|byte| *byte == 0)
                 {
-                    self.remember_guest_string(addr, len + 1, self.scenario_encoding());
+                    // A pointer into the middle of the string must use the
+                    // same code page even when its suffix is ambiguous.
+                    let (_, encoding) =
+                        crate::text_codec::decode_game_text(&tail[..len], self.scenario_encoding());
+                    self.remember_guest_string(addr, len + 1, encoding);
                 }
                 if !string_ref.text.is_empty() {
                     self.mem_values

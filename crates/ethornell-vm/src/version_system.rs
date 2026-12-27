@@ -1,7 +1,7 @@
 //! BGI 1.653 / 1.687 system-table extensions. Native buffers remain guest
 //! memory; strings are converted without exposing host pointers.
 use crate::*;
-use encoding_rs::{Encoding, GBK, SHIFT_JIS, UTF_8};
+use encoding_rs::{BIG5, Encoding, GBK, SHIFT_JIS, UTF_8};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct GuestStringBytes {
@@ -22,15 +22,28 @@ impl GuestStringBytes {
         limit: Option<usize>,
         system: &'static Encoding,
     ) -> CharacterEncoding {
-        match self.encoding {
-            Some(encoding) if encoding == UTF_8 => CharacterEncoding::Utf8,
-            Some(encoding) => CharacterEncoding::Legacy(encoding),
+        let preferred = match self.encoding {
+            Some(encoding) => encoding,
             None => match limit.map_or(0, |limit| encoding_kind(&self.bytes, limit)) {
-                1 => CharacterEncoding::Utf8,
-                i32::MIN => CharacterEncoding::Ascii,
-                _ if system == UTF_8 => CharacterEncoding::Utf8,
-                _ => CharacterEncoding::Legacy(system),
+                1 => UTF_8,
+                i32::MIN => return CharacterEncoding::Ascii,
+                _ => system,
             },
+        };
+        // Native character operations also understand CESU-8 and historical
+        // five- and six-byte sequences. Keep these on the native reader.
+        if preferred == UTF_8 && encoding_kind(&self.bytes, usize::MAX) != 0 {
+            return CharacterEncoding::Utf8;
+        }
+        let encoding = if self.bytes.is_ascii() {
+            preferred
+        } else {
+            crate::text_codec::decode_game_text(&self.bytes, preferred).1
+        };
+        if encoding == UTF_8 {
+            CharacterEncoding::Utf8
+        } else {
+            CharacterEncoding::Legacy(encoding)
         }
     }
 
@@ -179,9 +192,13 @@ pub(super) fn character_info(bytes: &[u8], kind: CharacterEncoding) -> VmResult<
         CharacterEncoding::Ascii => Ok((1, u32::from(first), false)),
         CharacterEncoding::Legacy(encoding) => {
             let double = is_legacy_lead(first, encoding)
-                && (encoding != GBK || bytes.get(1).is_some_and(|&trail| {
-                    (0x40..=0xfe).contains(&trail) && trail != 0x7f
-                }));
+                && if encoding == GBK {
+                    matches!(bytes.get(1), Some(0x40..=0x7e | 0x80..=0xfe))
+                } else if encoding == BIG5 {
+                    matches!(bytes.get(1), Some(0x40..=0x7e | 0xa1..=0xfe))
+                } else {
+                    true
+                };
             let value = if double { (u32::from(first) << 8) | u32::from(bytes.get(1).copied().unwrap_or(0)) }
                 else { u32::from(first) };
             Ok((if double { 2 } else { 1 }, value, double))
@@ -190,7 +207,7 @@ pub(super) fn character_info(bytes: &[u8], kind: CharacterEncoding) -> VmResult<
 }
 
 pub(super) fn is_legacy_lead(byte: u8, encoding: &'static Encoding) -> bool {
-    if encoding == GBK {
+    if encoding == GBK || encoding == BIG5 {
         (0x81..=0xfe).contains(&byte)
     } else {
         // The native CP932 lead test includes FF, but excludes FD/FE.
@@ -752,12 +769,10 @@ impl Vm {
                     }
                 } else {
                     let source = self.guest_string_value(source)?;
-                    source
-                        .encoding
-                        .unwrap_or(self.system_encoding())
-                        .decode_without_bom_handling(&source.bytes)
-                        .0
-                        .into_owned()
+                    crate::text_codec::decode_game_text(
+                        &source.bytes,
+                        source.encoding.unwrap_or(self.system_encoding()),
+                    ).0.into_owned()
                 };
                 self.write_version_utf8(output, &text)?;
                 Value::None
@@ -864,6 +879,13 @@ mod tests {
             .unwrap()
             .unwrap()
     }
+    #[test]
+    fn big5_trail_byte_is_not_a_separate_character() {
+        let kind = CharacterEncoding::Legacy(BIG5);
+        let bytes = b"\xa1\x40@";
+        assert_eq!(find_native_string(bytes, b"@", kind).unwrap(), Some(2));
+    }
+
     #[test]
     fn pre_fused_conversion_has_a_two_argument_zero_result_contract() {
         for profile in [
