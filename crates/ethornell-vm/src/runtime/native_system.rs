@@ -16,6 +16,7 @@ pub(super) struct NativeSystemState {
     pub(super) display_scaling_mode: i32,
     pub(super) cursor_index: i32,
     pub(super) native_close_mode: i32,
+    pub(super) raster_wait: RasterWaitVariant,
     pub(super) raster_wait_enabled: i32,
     /// (root, archive, file) of a restart within the portable engine.
     pub(super) bootstrap_request: Option<(Option<String>, String, String)>,
@@ -182,6 +183,9 @@ impl RuntimeTraceApi {
             }
             0x6E => {
                 self.native_system.raster_wait_enabled = pop_int_value(stack).unwrap_or_default();
+                if self.native_system.raster_wait == RasterWaitVariant::Reconfigure {
+                    self.reapply_display_mode();
+                }
                 crate::Value::None
             }
             0x6F => crate::Value::Int(i32::from(self.display_aspect_mismatch())),

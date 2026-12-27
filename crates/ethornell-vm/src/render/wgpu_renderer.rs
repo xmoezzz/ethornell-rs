@@ -207,6 +207,7 @@ fn native_pipeline_kind(blend_mode: i32, opacity: f32, texture_opaque: bool) -> 
 pub struct Renderer<'w> {
     /// The adapter's driver description (wgpu `AdapterInfo::name`).
     adapter_name: String,
+    present_wait: std::time::Duration,
     /// How the game frame fills the surface (Sys81:61's effective mode).
     presentation_scale: PresentationScale,
     surface: wgpu::Surface<'w>,
@@ -447,6 +448,7 @@ impl<'w> Renderer<'w> {
 
         let renderer = Self {
             adapter_name,
+            present_wait: std::time::Duration::ZERO,
             presentation_scale: PresentationScale::Fit,
             surface,
             device,
@@ -857,6 +859,25 @@ impl<'w> Renderer<'w> {
         self.presentation_pending = true;
     }
 
+    pub(crate) fn set_raster_wait(&mut self, enabled: bool) {
+        let mode = if enabled {
+            wgpu::PresentMode::Fifo
+        } else {
+            wgpu::PresentMode::AutoNoVsync
+        };
+        if self.config.present_mode != mode {
+            self.config.present_mode = mode;
+            if !self.surface_suspended {
+                configure_surface(&self.surface, &self.device, &self.config);
+            }
+            self.invalidate_presentation();
+        }
+    }
+
+    pub(crate) fn present_wait(&self) -> std::time::Duration {
+        self.present_wait
+    }
+
     pub fn needs_present(&self) -> bool {
         self.presentation_pending && !self.surface_suspended
     }
@@ -922,6 +943,10 @@ impl<'w> Renderer<'w> {
         }
         // Keep pending work across surface loss and temporary unavailability.
         self.invalidate_presentation();
+        // wgpu exposes no scanline counter. Only count time spent acquiring
+        // a FIFO surface and presenting it, excluding command encoding.
+        #[cfg(not(target_arch = "wasm32"))]
+        let acquire = std::time::Instant::now();
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
@@ -936,6 +961,8 @@ impl<'w> Renderer<'w> {
                 return Err(EthornellError::Other("surface validation failed".into()));
             }
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let acquired = acquire.elapsed();
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -1242,7 +1269,17 @@ impl<'w> Renderer<'w> {
         }
         self.queue.submit(Some(encoder.finish()));
         self.texture_uploads_pending = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let present = std::time::Instant::now();
         self.queue.present(frame);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.present_wait = if self.config.present_mode == wgpu::PresentMode::Fifo {
+                acquired + present.elapsed()
+            } else {
+                std::time::Duration::ZERO
+            };
+        }
         self.presentation_pending = false;
         tracing::trace!("presented window frame");
         Ok(true)

@@ -548,6 +548,16 @@ pub(crate) fn process(
     let bytes = colour.to_le_bytes();
     let half = (alpha as u16 >> 1) as i32;
     match kind {
+        // 1.656.2 sub_411D20 expands a mask with the caller's RGB colour.
+        0 if (source_format, destination_format) == (3, 2) => {
+            for y in 0..source.height.min(destination.height) {
+                for x in 0..source.width.min(destination.width) {
+                    let coverage = source.pixels[y * source.stride + x];
+                    let pixel = (colour & 0x00ff_ffff) | (u32::from(coverage) << 24);
+                    write_pixel(destination, y * destination.stride + 4 * x, pixel);
+                }
+            }
+        }
         0 => convert_copy(destination, destination_format, source, source_format),
         // sub_410D80 / sub_410F80
         1 if same && truecolor => for_each_pair(destination, source, source_format == 2, |pixel| {

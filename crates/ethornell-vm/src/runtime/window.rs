@@ -154,6 +154,7 @@ struct WindowApp {
     pending_drop: Option<winit::event_loop::AsyncRequestSerial>,
     frame_pacing: RuntimeFramePacing,
     next_frame: Instant,
+    next_poll: Option<Instant>,
     host_clock_origin: Instant,
     last_engine_clock_ms: u64,
     last_audio_clock_ms: u64,
@@ -278,6 +279,7 @@ impl ApplicationHandler for WindowApp {
             pending_drop,
             frame_pacing,
             next_frame,
+            next_poll,
             host_clock_origin,
             last_engine_clock_ms,
             last_audio_clock_ms,
@@ -632,6 +634,7 @@ impl ApplicationHandler for WindowApp {
 
                 // The shared scheduler resolves BP deadlines within the
                 // elapsed host interval before requesting a scene sample.
+                let mut yielded = false;
                 let frame_now = Instant::now();
                 frame_pacing.between_samples = frame_now < *next_frame;
                 if !frame_pacing.between_samples {
@@ -752,6 +755,10 @@ impl ApplicationHandler for WindowApp {
                                     size.height.min(i32::MAX as u32) as i32;
                             }
                         }
+                    }
+                    if frame_report.scheduler_passes != 0 {
+                        *next_poll = None;
+                        yielded = frame_report.yields != 0 && frame_report.can_resume();
                     }
                     let last_report = frame_report.last_report;
                     if std::mem::take(&mut runtime.api.pending_window_close_request)
@@ -968,6 +975,9 @@ impl ApplicationHandler for WindowApp {
                             if (presented || !cfg!(target_os = "macos"))
                                 && let Some(runtime) = runtime.as_mut()
                             {
+                                if presented {
+                                    runtime.api.draw_result.account_for_present_wait(renderer.present_wait());
+                                }
                                 runtime.api.presentation_state = runtime
                                     .api
                                     .clock_base_ms
@@ -987,6 +997,11 @@ impl ApplicationHandler for WindowApp {
                 }
                 #[cfg(target_os = "macos")]
                 renderer.flush_texture_uploads();
+                // A yielded BP thread can resume between animation samples.
+                // Sleeping procedures already have their own deadlines.
+                if yielded && let Some(runtime) = runtime.as_ref() {
+                    *next_poll = Some(Instant::now() + runtime.next_poll_delay());
+                }
             }
             _ => {}
         }
@@ -1006,10 +1021,14 @@ impl ApplicationHandler for WindowApp {
                     && !runtime.api.engine_clock_frozen
                     && !runtime.api.native_user.has_blocking_message()
                     && runtime.api.host.pending.is_empty()
-                    && let Some(delay) = runtime.vm.next_timer_ms()
                 {
-                    let due = self.last_engine_clock_ms.saturating_add(delay);
-                    wake = wake.min(self.host_clock_origin + Duration::from_millis(due));
+                    if let Some(poll) = self.next_poll {
+                        wake = wake.min(poll);
+                    }
+                    if let Some(delay) = runtime.vm.next_timer_ms() {
+                        let due = self.last_engine_clock_ms.saturating_add(delay);
+                        wake = wake.min(self.host_clock_origin + Duration::from_millis(due));
+                    }
                 }
             }
             if now >= wake && !graphics.scheduled_redraw {
@@ -1095,6 +1114,7 @@ impl WindowApp {
             window.focus_window();
         }
         self.next_frame = Instant::now();
+        self.next_poll = None;
         Ok(Graphics {
             renderer,
             window,
@@ -1201,6 +1221,7 @@ where
         pending_drop: None,
         frame_pacing: RuntimeFramePacing::from_env(),
         next_frame: Instant::now(),
+        next_poll: None,
         host_clock_origin: Instant::now(),
         last_engine_clock_ms: 0,
         last_audio_clock_ms: 0,

@@ -884,8 +884,8 @@ impl HostRuntime {
         #[cfg(console_backend)]
         renderer.render(self.hidpi_text)?;
         #[cfg(not(console_backend))]
-        if renderer.needs_present() {
-            renderer.render(self.hidpi_text)?;
+        if renderer.needs_present() && renderer.render_frame(self.hidpi_text)? {
+            self.runtime.api.draw_result.account_for_present_wait(renderer.present_wait());
         }
         #[cfg(target_os = "vita")]
         if update_start.elapsed() >= Duration::from_millis(80)

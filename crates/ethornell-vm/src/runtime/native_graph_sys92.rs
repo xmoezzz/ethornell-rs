@@ -255,14 +255,16 @@ impl RuntimeTraceApi {
                 crate::Value::Int(advance)
             }
             0x1b => {
-                // Not in the reference build; inferred from logwnd._bp, which
-                // blends the result over the text at (-8, -8) with
-                // transparency 64: see Graph92_1B_OutlineBitmapHalo.
                 let width = pop_int_value(stack).unwrap_or_default();
                 let source = pop_int_value(stack).unwrap_or_default();
                 let destination = pop_int_value(stack).unwrap_or_default();
                 if let Some(image) = self.graph_bitmap_image(source) {
-                    self.store_runtime_bitmap(destination, outline_halo(&image, width), 2);
+                    if self.bitmap_formats.get(&source) == Some(&2) && (1..=3).contains(&width) {
+                        self.store_runtime_bitmap(destination, outline_mask(&image, width as usize), 3);
+                    } else {
+                        // Preserve the existing extension for inputs outside the native contract.
+                        self.store_runtime_bitmap(destination, outline_halo(&image, width), 2);
+                    }
                 }
                 crate::Value::None
             }
@@ -370,6 +372,50 @@ impl RuntimeTraceApi {
 
 /// Margin of a Graph92:1B outline on every side of its source.
 const OUTLINE_HALO_MARGIN: usize = 8;
+
+/// 1.656.2 sub_4128F0 and 1.689.1 sub_140045840 accumulate the source
+/// alpha into a square of saturating bytes, then apply mode 7 at (8, 8).
+fn outline_mask(source: &DecodedImage, radius: usize) -> DecodedImage {
+    let margin = OUTLINE_HALO_MARGIN;
+    let w = source.width as usize;
+    let h = source.height as usize;
+    let stride = w + 2 * margin;
+    let height = h + 2 * margin;
+    let mut mask = bitmap_kernels::TargetBitmap {
+        pixels: vec![0; stride * height],
+        width: stride,
+        height,
+        stride,
+    };
+    for y in 0..h {
+        let row = &source.rgba[y * w * 4..(y + 1) * w * 4];
+        for (x, alpha) in row.chunks_exact(4).map(|p| p[3]).enumerate() {
+            if alpha == 0 {
+                continue;
+            }
+            let left = x + margin - radius;
+            for dy in y + margin - radius..=y + margin + radius {
+                let start = dy * stride + left;
+                for sample in &mut mask.pixels[start..=start + 2 * radius] {
+                    *sample = sample.saturating_add(alpha);
+                }
+            }
+        }
+    }
+    // sub_417DA0 / sub_14004CF10 use 256 in the paired SIMD path
+    // and 255 in the odd final column. Transparent pixels pass through.
+    for y in 0..h {
+        let start = (y + margin) * stride + margin;
+        for (x, sample) in mask.pixels[start..start + w].iter_mut().enumerate() {
+            let alpha = source.rgba[(y * w + x) * 4 + 3];
+            if alpha != 0 {
+                let base = if w % 2 == 1 && x == w - 1 { 255 } else { 256 };
+                *sample = ((u16::from(*sample) * (base - u16::from(alpha))) >> 8) as u8;
+            }
+        }
+    }
+    mask.gray_to_image()
+}
 
 /// White, with the alpha of the source's coverage summed over a
 /// `(2 * width + 1)` square box (capped at opaque) where the source itself

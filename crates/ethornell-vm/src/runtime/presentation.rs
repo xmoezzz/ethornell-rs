@@ -109,6 +109,23 @@ pub(super) struct FrameSchedule {
     initialized: bool,
 }
 
+/// The sign of sub_46BD50 distinguishes idle, draw and raster-waited draw.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum DrawResult {
+    #[default]
+    Idle,
+    Presented,
+    Waited,
+}
+
+impl DrawResult {
+    pub(super) fn account_for_present_wait(&mut self, wait: Duration) {
+        if *self == Self::Presented && wait >= timing::SHORT_WAIT {
+            *self = Self::Waited;
+        }
+    }
+}
+
 impl FrameSchedule {
     pub(super) fn showing_movie(&self) -> bool {
         self.movie.is_some()
@@ -148,7 +165,11 @@ impl FrameSchedule {
         // 91:00 can submit the retained back buffer without traversing
         // the scene or moving the next Graph90:02 refresh deadline.
         let forced = movie.is_none() && api.graph_force_present != 0;
-        api.scene_presented = refresh_scene;
+        api.draw_result = if refresh_scene || forced {
+            DrawResult::Presented
+        } else {
+            DrawResult::Idle
+        };
         FramePlan {
             scene,
             refresh_scene,

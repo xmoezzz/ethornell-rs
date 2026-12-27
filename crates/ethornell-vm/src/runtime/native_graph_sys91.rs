@@ -2717,9 +2717,13 @@ impl RuntimeTraceApi {
         };
         let source_format = self.bitmap_formats.get(&source).copied().unwrap_or(2);
         let destination_format = self.bitmap_formats.get(&destination).copied().unwrap_or(2);
-        let source_bitmap = crate::runtime::bitmap_kernels::TargetBitmap::from_image(&source_image);
-        let mut target = crate::runtime::bitmap_kernels::TargetBitmap::from_image(&destination_image);
-        crate::runtime::bitmap_kernels::process(
+        let source_bitmap = if (process_type, source_format, destination_format) == (0, 3, 2) {
+            bitmap_kernels::TargetBitmap::gray_from_image(&source_image)
+        } else {
+            bitmap_kernels::TargetBitmap::from_image(&source_image)
+        };
+        let mut target = bitmap_kernels::TargetBitmap::from_image(&destination_image);
+        bitmap_kernels::process(
             &mut target,
             destination_format as u32,
             &source_bitmap,

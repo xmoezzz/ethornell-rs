@@ -6,6 +6,7 @@ const EXECUTABLE_INSPECTION_BUDGET: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Capabilities {
+    raster_wait: RasterWaitVariant,
     variants: InstructionVariants,
     version: NativeVersion,
     regions: Option<(u32, u32)>,
@@ -374,7 +375,11 @@ impl<'a> Executable<'a> {
     }
 
     fn x86_table_pointer(&self, address: u32) -> Option<u64> {
-        let rva = address.checked_sub(u32::try_from(self.base).ok()?)?;
+        self.data_pointer(u64::from(address), 4)
+    }
+
+    fn data_pointer(&self, address: u64, width: usize) -> Option<u64> {
+        let rva = u32::try_from(address.checked_sub(self.base)?).ok()?;
         let section = self.pe.section_headers().iter().find(|s| {
             s.Characteristics & 0x20000000 == 0
                 && rva >= s.VirtualAddress
@@ -386,8 +391,53 @@ impl<'a> Executable<'a> {
             .get_section_bytes(section)
             .ok()?
             .get(offset..)?
-            .get(..4)?;
-        Some(u64::from(u32::from_le_bytes(slot.try_into().ok()?)))
+            .get(..width)?;
+        match width {
+            4 => Some(u64::from(u32::from_le_bytes(slot.try_into().ok()?))),
+            8 => Some(u64::from_le_bytes(slot.try_into().ok()?)),
+            _ => None,
+        }
+    }
+
+    // The x64 system dispatcher loads its table with a RIP-relative LEA.
+    // Keep this recognition local to the surveyed system wrappers.
+    fn system_handler(&self, dispatcher: u64, id: u8) -> Option<u64> {
+        if self.width == 4 {
+            return self.selector_address(dispatcher, id);
+        }
+        let code = self.code(dispatcher)?;
+        if code.get(17..24)? != [0x44, 0x0f, 0xb6, 0xc0, 0x48, 0x8d, 0x15]
+            || code.get(28..35)? != [0x4a, 0x8b, 0x14, 0xc2, 0x48, 0x85, 0xd2]
+        {
+            return None;
+        }
+        let disp = i32::from_le_bytes(code[24..28].try_into().ok()?);
+        let table = dispatcher.checked_add(28)?.checked_add_signed(i64::from(disp))?;
+        self.data_pointer(table.checked_add(u64::from(id) * 8)?, 8)
+    }
+
+    fn raster_wait_variant(&self, dispatcher: u64) -> Option<RasterWaitVariant> {
+        let flag = self.system_handler(dispatcher, 0x6e)?;
+        let body = self.code(flag)?;
+        if self.width == 4 && body.starts_with(&[0x8b, 0x4c, 0x24, 4, 0xe8])
+            && body.get(9..11)? == [0x50, 0xe8]
+            && body.get(15..21)? == [0x83, 0xc4, 4, 0x33, 0xc0, 0xc3]
+        {
+            return Some(RasterWaitVariant::FlagOnly);
+        }
+        // 1.656.2/3, 1.680 and 1.687/1.689.1 respectively. Match the
+        // shared display setup callee, independently of the API set.
+        let setup = self.system_handler(dispatcher, 0x60)?;
+        let (flag_call, setup_call) = match self.width {
+            4 if body.get(41..48)? == [0x83, 0xc4, 4, 0x33, 0xc0, 0x5d, 0xc3] => (36, 42),
+            4 if body.get(47..54)? == [0x83, 0xc4, 12, 0x33, 0xc0, 0x5d, 0xc3] => (42, 49),
+            8 if body.get(54..61)? == [0x33, 0xc0, 0x48, 0x83, 0xc4, 0x38, 0xc3] => (49, 64),
+            _ => return None,
+        };
+        let target = self.x86_call_target(flag, flag_call)?;
+        self.code(target)?;
+        (target == self.x86_call_target(setup, setup_call)?)
+            .then_some(RasterWaitVariant::Reconfigure)
     }
 
     fn x86_call_target(&self, address: u64, offset: usize) -> Option<u64> {
@@ -865,6 +915,7 @@ fn inspect_pre_169(exe: &Executable<'_>) -> Option<Capabilities> {
     let mut variants = version.legacy_handlers();
     variants.merge(exe.instruction_variants(table));
     Some(Capabilities {
+        raster_wait: RasterWaitVariant::Unknown,
         variants,
         version,
         regions: exe.regions(),
@@ -921,6 +972,7 @@ fn inspect_wave_master(exe: &Executable<'_>) -> Option<Capabilities> {
         return None;
     }
     Some(Capabilities {
+        raster_wait: RasterWaitVariant::Unknown,
         variants: InstructionVariants::default(),
         version: NativeVersion {
             engine: Some(if second { [1, 8, 297, 25] } else { [1, 0, 265, 5] }),
@@ -1073,7 +1125,12 @@ fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Insp
         }
         _ => InstructionVariants::default(),
     };
+    let raster_wait = match tables.as_slice() {
+        [table] => exe.raster_wait_variant(table[0x80]).unwrap_or_default(),
+        _ => RasterWaitVariant::Unknown,
+    };
     Ok(InspectOutcome::Detected(Capabilities {
+        raster_wait,
         variants,
         version,
         regions: exe.regions(),
@@ -1401,6 +1458,7 @@ pub(super) fn apply(
         );
     }
     profile.display_modes = caps.display_modes;
+    profile.raster_wait = caps.raster_wait;
     tracing::info!(?caps, "read native runtime configuration");
     if caps.legacy_dispatch_with_bp76 {
         // The extended dispatch retains the old pointer layout. Its opcode
@@ -1530,6 +1588,7 @@ mod tests {
     fn legacy_table_evidence_refines_only_the_matching_resource_contract() {
         use crate::NativeAbiProfile::*;
         let caps = Capabilities {
+            raster_wait: RasterWaitVariant::Unknown,
             variants: InstructionVariants::default(),
             version: NativeVersion::default(),
             regions: None,
@@ -1589,6 +1648,7 @@ mod tests {
             compatibility: Some([1, 72]),
         };
         let caps_169 = Capabilities {
+            raster_wait: RasterWaitVariant::Unknown,
             variants: InstructionVariants::default(),
             version: v169,
             regions: None,
@@ -1802,6 +1862,15 @@ mod tests {
         let bytes = std::fs::read(std::env::var_os("ETHORNELL_NATIVE_TEST_SOURCE").unwrap()).unwrap();
         let caps = inspect(&bytes).unwrap().expect("native runtime configuration");
         eprintln!("{caps:?}");
+        match caps.version.engine {
+            Some([1, 494 | 550, 0, 0] | [1, 553, 3, 0] | [1, 573, 2, 0]) => {
+                assert_eq!(caps.raster_wait, RasterWaitVariant::FlagOnly);
+            }
+            Some([1, 656, 2 | 3, 0] | [1, 680 | 687, 0, 0] | [1, 689, 1, 0]) => {
+                assert_eq!(caps.raster_wait, RasterWaitVariant::Reconfigure);
+            }
+            _ => {}
+        }
         match caps.version.engine {
             Some([1,685,3,0] | [1,686,4,0] | [1,687,0,0]) => assert!(caps.fused_bp),
             Some([1, 63, 396, 2] | [1, 64, 398, 3]) => {

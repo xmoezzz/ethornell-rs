@@ -27,6 +27,10 @@ pub(crate) fn prepare_frame(
     textures: &mut BTreeMap<String, CachedGraphTexture>,
     presenter: &mut GpuPresenter,
 ) -> Result<Option<Vec<RenderCommand>>> {
+    #[cfg(not(console_backend))]
+    if api.native_system.raster_wait == RasterWaitVariant::Reconfigure {
+        renderer.set_raster_wait(api.native_system.raster_wait_enabled != 0);
+    }
     let plan = presenter.schedule.plan(api);
     if !plan.present {
         return Ok(None);

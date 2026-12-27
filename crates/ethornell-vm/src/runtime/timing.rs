@@ -1,3 +1,31 @@
+use super::{Duration, RasterWaitVariant, native_system::NativeSystemState, presentation::DrawResult};
+
+/// SetWaitableTimer receives -5000 units of 100 ns for a request of 1.
+pub(super) const SHORT_WAIT: Duration = Duration::from_micros(500);
+
+impl NativeSystemState {
+    pub(super) fn poll_delay(&self, draw: DrawResult) -> Duration {
+        // 1.550 gates the raster fallback only. In 1.656.2 the flag
+        // precedes the idle and short wait branches (sub_497BAA).
+        if self.raster_wait_enabled == 0 && self.raster_wait != RasterWaitVariant::FlagOnly {
+            return Duration::ZERO;
+        }
+        match draw {
+            DrawResult::Waited => Duration::ZERO,
+            DrawResult::Presented => SHORT_WAIT,
+            DrawResult::Idle => {
+                // Without a scanline query the zero override takes the
+                // native short-wait fallback.
+                let delay = match self.main_loop_wait_override {
+                    ms if ms > 1 => Duration::from_millis(ms as u64),
+                    _ => SHORT_WAIT,
+                };
+                delay.saturating_sub(Duration::from_millis(self.idle_elapsed_ms))
+            }
+        }
+    }
+}
+
 /// Reference cadence for headless samples and legacy frame-based animation.
 /// BP procedure deadlines use the shared millisecond clock.
 pub(crate) const NATIVE_TICK_MS: u64 = 16;
@@ -157,9 +185,47 @@ mod scheduler_tests {
         runtime.run_frame(RuntimeFramePacing::default(), 16, 16);
         assert_eq!(runtime.api.native_system.main_loop_wait_override, 7);
         assert_eq!(runtime.vm.next_timer_ms(), Some(28));
-        assert_eq!(runtime.next_poll_delay_ms(), 7);
+        assert_eq!(runtime.next_poll_delay(), Duration::from_millis(7));
         runtime.api.native_system.raster_wait_enabled = 0;
-        assert_eq!(runtime.next_poll_delay_ms(), 0);
+        assert_eq!(runtime.next_poll_delay(), Duration::from_millis(0));
+    }
+
+    #[test]
+    fn draw_result_and_raster_variant_select_the_native_wait() {
+        use super::{DrawResult, SHORT_WAIT};
+        let mut runtime = engine(&[0, 1]);
+        runtime.api.native_system.main_loop_wait_override = 7;
+        assert_eq!(runtime.next_poll_delay(), Duration::from_millis(7));
+        runtime.api.draw_result = DrawResult::Presented;
+        assert_eq!(runtime.next_poll_delay(), SHORT_WAIT);
+        runtime.api.draw_result.account_for_present_wait(SHORT_WAIT);
+        assert_eq!(runtime.next_poll_delay(), Duration::ZERO);
+        runtime.api.native_system.raster_wait_enabled = 0;
+        for variant in [RasterWaitVariant::FlagOnly, RasterWaitVariant::Reconfigure] {
+            runtime.api.native_system.raster_wait = variant;
+            let legacy = variant == RasterWaitVariant::FlagOnly;
+            runtime.api.draw_result = DrawResult::Idle;
+            assert_eq!(runtime.next_poll_delay(), Duration::from_millis(if legacy { 7 } else { 0 }));
+            runtime.api.draw_result = DrawResult::Presented;
+            assert_eq!(runtime.next_poll_delay(), if legacy { SHORT_WAIT } else { Duration::ZERO });
+        }
+        runtime.api.draw_result = DrawResult::Idle;
+        runtime.api.native_system.raster_wait_enabled = 1;
+        for value in [0, 1] {
+            runtime.api.native_system.main_loop_wait_override = value;
+            assert_eq!(runtime.next_poll_delay(), Duration::from_micros(500));
+        }
+    }
+
+    #[test]
+    fn a_fractional_host_wake_does_not_borrow_a_millisecond() {
+        let mut runtime = engine(&[0x80, 0x5f, 0, 42]);
+        let pacing = RuntimeFramePacing { between_samples: true, has_input: false };
+        runtime.run_frame(pacing, 0, 0);
+        runtime.api.draw_result = presentation::DrawResult::Presented;
+        runtime.run_frame(pacing, 0, 0);
+        assert_eq!(runtime.api.engine_time_ms, 0);
+        assert_eq!(runtime.vm.stack.last(), Some(&crate::Value::Int(42)));
     }
 
     #[test]
@@ -184,7 +250,7 @@ mod scheduler_tests {
         runtime.run_frame(RuntimeFramePacing::default(), 1, 1);
         let idle = runtime.run_frame(RuntimeFramePacing::default(), 12, 12);
         assert_eq!(idle.scheduler_passes, 0);
-        assert_eq!(runtime.next_poll_delay_ms(), 18);
+        assert_eq!(runtime.next_poll_delay(), Duration::from_millis(18));
         let input = RuntimeFramePacing {
             between_samples: true,
             has_input: true,

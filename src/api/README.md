@@ -2,12 +2,12 @@
 
 Look up a call by its two hexadecimal bytes. The first selects the group and the second selects the operation. Search the group page for the full number, such as `90:56`.
 
-**867 selectors** across 11 groups. **107** have multiple known variants. The 1.622 audit covers 741 of them. The other 126 come from earlier handlers, extensions and diagnostic tables.
+**867 selectors** across 11 groups. **109** have multiple known variants. The 1.622 audit covers 741 of them. The other 126 come from earlier handlers, extensions and diagnostic tables.
 
 | Group | Operations | Selectors | With multiple variants |
 |:--|:--|--:|--:|
 | [7F](7f.md) | [Sorting and buffers](7f.md) | 12 | 0 |
-| [80](80.md) | [System, files and input](80.md) | 189 | 41 |
+| [80](80.md) | [System, files and input](80.md) | 189 | 43 |
 | [81](81.md) | [System services and streams](81.md) | 93 | 8 |
 | [90](90.md) | [Graphics and controls](90.md) | 195 | 39 |
 | [91](91.md) | [Effects, text and movies](91.md) | 113 | 4 |

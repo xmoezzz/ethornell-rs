@@ -299,8 +299,17 @@ fn configured_game_id(manager: &ResourceManager) -> (String, &'static str) {
 
     (DEFAULT_GAME_ID.into(), "fallback")
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RasterWaitVariant {
+    #[default]
+    Unknown,
+    FlagOnly,
+    Reconfigure,
+}
+
 #[derive(Clone, Copy)]
 struct NativeRuntimeProfile {
+    raster_wait: RasterWaitVariant,
     known_getchar_layout: Option<GetcharLayout>,
     archive_enumeration_success_status: Option<i32>,
     extended_icon_item_draw_disable: Option<bool>,
@@ -316,6 +325,7 @@ struct NativeRuntimeProfile {
 impl Default for NativeRuntimeProfile {
     fn default() -> Self {
         Self {
+            raster_wait: RasterWaitVariant::Unknown,
             known_getchar_layout: None,
             archive_enumeration_success_status: None,
             extended_icon_item_draw_disable: None,
@@ -355,6 +365,7 @@ const MODERN_DISPLAY_MODES: [(i32, i32); 16] = [
 impl NativeRuntimeProfile {
     fn configure_api(self, api: &mut RuntimeTraceApi) {
         api.native_abi = self.abi;
+        api.native_system.raster_wait = self.raster_wait;
         api.getchar_layout = self.getchar_layout();
         api.configure_native_sound_channels(self.se_channels);
         api.modern_gradient_blur = self.modern_gradient_blur;
@@ -499,6 +510,7 @@ fn resolve_native_profile(
             resolution.profile.extended_icon_item_draw_disable.or(selected.extended_icon_item_draw_disable);
         selected.known_getchar_layout = resolution.profile.known_getchar_layout.or(selected.known_getchar_layout);
         selected.display_modes = resolution.profile.display_modes;
+        selected.raster_wait = resolution.profile.raster_wait;
         if let Some(legacy) = legacy {
             legacy.apply(&mut selected);
         }
@@ -1434,7 +1446,7 @@ struct RuntimeTraceApi {
     graph_raster_layout: (i32, i32, i32),
     /// Graph90:01 enables ordinary redraws. Graph91:00 can force presentation.
     graph_scheduler_enabled: bool,
-    scene_presented: bool,
+    draw_result: presentation::DrawResult,
     /// dword_506BCC: milliseconds between presented frames (1000 / rate).
     graph_frame_interval_ms: u32,
     /// dword_566758: clock value of the next presentation.
@@ -1934,7 +1946,7 @@ impl RuntimeTraceApi {
             graph_raster_format_mode: 0,
             graph_raster_layout: (0, 0, 1),
             graph_scheduler_enabled: true,
-            scene_presented: false,
+            draw_result: presentation::DrawResult::Idle,
             graph_frame_interval_ms: 16,
             graph_next_present_ms: 0,
             graph_memory_limit: 0,
@@ -4828,6 +4840,15 @@ impl RuntimeTraceApi {
             self.screen_width = width;
             self.screen_height = height;
             self.graph90_refresh_background_screen_layout();
+        }
+    }
+
+    fn reapply_display_mode(&mut self) {
+        let fullscreen = self.window_mode != 0;
+        self.pending_fullscreen = Some(fullscreen);
+        self.apply_display_canvas();
+        if !fullscreen {
+            self.apply_windowed_client_size();
         }
     }
 
@@ -11101,19 +11122,9 @@ impl RuntimeEngine {
         }
     }
 
-    // 1.656.2 sub_497B99: after a successful draw the interpreter can
-    // resume immediately. An idle pass observes the script's Sys80:52 hint.
-    fn next_poll_delay_ms(&self) -> u64 {
-        let state = &self.api.native_system;
-        if self.api.scene_presented || state.raster_wait_enabled == 0 {
-            return 0;
-        }
-        let idle = u64::try_from(state.main_loop_wait_override)
-            .ok()
-            .filter(|&ms| ms != 0)
-            .unwrap_or(1)
-            .saturating_sub(state.idle_elapsed_ms);
-        self.vm.next_timer_ms().map_or(idle, |timer| timer.min(idle))
+    fn next_poll_delay(&self) -> Duration {
+        let idle = self.api.native_system.poll_delay(self.api.draw_result);
+        self.vm.next_timer_ms().map_or(idle, |ms| idle.min(Duration::from_millis(ms)))
     }
 
     fn poll_threads(&mut self) -> RuntimeFrameReport {
@@ -11173,7 +11184,9 @@ impl RuntimeEngine {
         self.api.defer_backf_refresh = true;
         self.api.defer_mode5_resync = true;
         let elapsed = normalize_engine_elapsed_ms(elapsed_ms, self.vm.clock_jump_threshold_ms());
-        let delay = self.next_poll_delay_ms();
+        // The host owns fractional waits. BP clocks only advance by whole
+        // elapsed milliseconds, including the carry from previous callbacks.
+        let delay = self.next_poll_delay().as_micros().div_ceil(1_000) as u64;
         let first = delay.min(elapsed);
         self.advance_engine_clock(first);
         let state = &mut self.api.native_system;
@@ -20712,6 +20725,33 @@ mod input_tests {
     }
 
     #[test]
+    fn raster_wait_reapplies_only_the_recognized_display_setup() {
+        use super::RasterWaitVariant::*;
+        for variant in [FlagOnly, Reconfigure, Unknown] {
+            let manager =
+                crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            let mut api = super::RuntimeTraceApi::new(manager);
+            super::NativeRuntimeProfile {
+                raster_wait: variant,
+                ..Default::default()
+            }.configure_api(&mut api);
+            call_sys(&mut api, 0x80, 0x60, &mut vec![
+                Value::Int(6), Value::Int(1), Value::Int(0)
+            ]).unwrap();
+            api.configure_screen_size(960, 540);
+            api.pending_fullscreen = None;
+            api.pending_window_size = None;
+            for enabled in [0, 1] {
+                call_sys(&mut api, 0x80, 0x6e, &mut vec![Value::Int(enabled)]).unwrap();
+                assert_eq!(api.native_system.raster_wait_enabled, enabled);
+                assert_eq!((api.screen_width, api.screen_height), (1280, 720));
+                assert_eq!(api.pending_fullscreen.take(), (variant == Reconfigure).then_some(false));
+                assert_eq!(api.pending_window_size.take(), (variant == Reconfigure).then_some((960, 540)));
+            }
+        }
+    }
+
+    #[test]
     fn window_resolution_changes_preserve_the_display_mode_canvas() {
         let manager =
             crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
@@ -21131,6 +21171,49 @@ mod input_tests {
     }
 
     #[test]
+    fn graph92_1b_masks_saturate_and_keep_the_odd_column_rounding() {
+        let manager =
+            crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let glyph = DecodedImage {
+            width: 3,
+            height: 1,
+            rgba: vec![0, 1, 2, 128, 3, 4, 5, 128, 6, 7, 8, 128],
+        };
+        api.store_runtime_bitmap(1, glyph.clone(), 2);
+        for radius in 1..=3 {
+            let mut args = vec![Value::Int(2), Value::Int(1), Value::Int(radius)];
+            call_graph(&mut api, 0x92, 0x1b, &mut args).unwrap();
+            assert_eq!(api.bitmap_formats.get(&2), Some(&3));
+            let mask = api.graph_bitmap_image(2).unwrap();
+            assert_eq!((mask.width, mask.height), (19, 17));
+            let pixel = |x: usize, y: usize| &mask.rgba[(y * 19 + x) * 4..][..4];
+            assert_eq!(pixel(8, 8), [127; 4]);
+            assert_eq!(pixel(9, 8), [127; 4]);
+            assert_eq!(pixel(10, 8), [126; 4]);
+            let edge = 8 - radius as usize;
+            assert_eq!(pixel(edge, edge), [128; 4]);
+            assert_eq!(pixel(edge - 1, edge), [0; 4]);
+            assert_eq!(pixel(9, edge), [255; 4]);
+        }
+        // Type 0 uses the low 24 colour bits and clips to the overlap.
+        api.store_runtime_bitmap(3, DecodedImage {
+            width: 9, height: 9, rgba: vec![0; 9 * 9 * 4],
+        }, 2);
+        let mut args = vec![3, 2, 0, 0x7f123456, 0].into_iter().map(Value::Int).collect();
+        call_graph(&mut api, 0x91, 0x1d, &mut args).unwrap();
+        let painted = api.graph_bitmap_image(3).unwrap();
+        assert_eq!(&painted.rgba[80 * 4..], [0x12, 0x34, 0x56, 127]);
+
+        for (format, radius) in [(2, 0), (2, 4), (1, 1)] {
+            api.store_runtime_bitmap(1, glyph.clone(), format);
+            let mut args = vec![Value::Int(2), Value::Int(1), Value::Int(radius)];
+            call_graph(&mut api, 0x92, 0x1b, &mut args).unwrap();
+            assert_eq!(api.bitmap_formats.get(&2), Some(&2));
+        }
+    }
+
+    #[test]
     fn graph92_1b_outlines_log_text_in_white_around_its_glyphs() {
         // logwnd._bp: 92:1B(B, X, 1), then B blended over X at (-8, -8) with
         // transparency 64 (90:18 mode 1). The stub drew nothing.
@@ -21159,7 +21242,7 @@ mod input_tests {
         assert_eq!(pixel(8, 10)[3], 0);
 
         // The script then copies B into a cleared bitmap of its size with
-        // 91:1D type 0 (sub_40AF50, a plain copy: the halo stays white)
+        // 91:1D type 0 (sub_411D20 expands the mask with white RGB)
         // and blends that over the text.
         let copy = 1432;
         api.store_runtime_bitmap(
@@ -21180,7 +21263,10 @@ mod input_tests {
         ];
         call_graph(&mut api, 0x91, 0x1d, &mut stack).unwrap();
         let copied = api.graph_bitmap_image(copy).unwrap();
-        assert_eq!(copied.rgba, image.rgba);
+        assert_eq!(api.bitmap_formats.get(&halo), Some(&3));
+        for (pixel, mask) in copied.rgba.chunks_exact(4).zip(image.rgba.chunks_exact(4)) {
+            assert_eq!(pixel, [255, 255, 255, mask[0]]);
+        }
         let mut composed = glyph;
         assert!(crate::runtime::bitmap_blend::blit_alpha_over_parameter(
             &mut composed, 2, &copied, 2, -8, -8, 64
@@ -28191,11 +28277,7 @@ impl crate::SysApi for RuntimeTraceApi {
                 self.display_size_index = mode;
                 self.display_pixel_mode = pixel_mode;
                 self.window_mode = i32::from(fullscreen);
-                self.pending_fullscreen = Some(fullscreen);
-                self.apply_display_canvas();
-                if !fullscreen {
-                    self.apply_windowed_client_size();
-                }
+                self.reapply_display_mode();
                 tracing::info!(mode, pixel_mode, fullscreen, "ConfigureDisplayMode");
                 return Ok(crate::Value::None);
             }

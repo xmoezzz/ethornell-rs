@@ -2089,7 +2089,7 @@ pub mod opcodes {
     ///
     /// Set the main-loop wait override.
     ///
-    /// Stores dword_503EF8, which only gates the main loop's idle/raster wait (pacing); no script-visible state.
+    /// Stores dword_503EF8. The idle path reads it when no frame was drawn.
     ///
     /// # ABI
     ///
@@ -2097,7 +2097,7 @@ pub mod opcodes {
     ///
     /// | # | Name | Type | Meaning | Range |
     /// |---|---|---|---|---|
-    /// | 0 | `value` | i32 | Override flag. | any |
+    /// | 0 | `value` | i32 | Idle timer request. A value of 1 requests half a millisecond. | any |
     ///
     /// Returns: nothing
     ///
@@ -2512,7 +2512,7 @@ pub mod opcodes {
     ///
     /// Enable or disable the raster (vblank) wait.
     ///
-    /// Stores dword_507220, which gates the main loop's raster wait.
+    /// Stores dword_507220. The 1.656.2 and 1.689.1 wrappers also reapply the display mode.
     ///
     /// # ABI
     ///
@@ -15781,8 +15781,7 @@ pub mod opcodes {
         group: 0x92,
         id: 0x1A,
     };
-    /// Not in BGI 1.622's table or the reference build; inferred from Wonderful
-    /// Everyday's `logwnd._bp`: a white outline of a bitmap's opaque pixels.
+    /// BGI 1.656.2 and later: build a format-3 outline mask from source alpha.
     pub const GRAPH92_OUTLINE_BITMAP_HALO: NativeOpcode = NativeOpcode {
         group: 0x92,
         id: 0x1B,
@@ -28325,7 +28324,7 @@ const GRAPH92_OUTLINE_BITMAP_HALO_PARAMETERS: &[NativeParameterSpec] = &[
     NativeParameterSpec {
         name: "destination",
         kind: "bitmap handle",
-        description: "Created as a format-2 bitmap 16 pixels wider and taller than the source.",
+        description: "Created as a format-3 mask 16 pixels wider and taller than the source.",
     },
     NativeParameterSpec {
         name: "source",
@@ -28335,7 +28334,7 @@ const GRAPH92_OUTLINE_BITMAP_HALO_PARAMETERS: &[NativeParameterSpec] = &[
     NativeParameterSpec {
         name: "width",
         kind: "i32",
-        description: "Outline width in pixels (1 in logwnd._bp).",
+        description: "Native radius in pixels, 1 through 3.",
     },
 ];
 const GRAPH92_COMPOSE_ALPHA_PARAMETERS: &[NativeParameterSpec] = &[
@@ -35831,7 +35830,7 @@ const DOCUMENTED_OPCODES: &[NativeOpcodeSpec] = &[
         parameters: GRAPH92_OUTLINE_BITMAP_HALO_PARAMETERS,
         returns: "void",
         scheduling: NativeSchedulingEffect::Continue,
-        notes: "Absent from the reference build's dispatch table, and Wonderful Everyday's executable is encrypted (SteamStub), so the behaviour is inferred from its only caller, logwnd._bp: per log entry it copies the entry's text bitmap into X (90:18 mode 0x80), calls 92:1B(B, X, 1), copies B into a cleared format-2 bitmap of B's size (91:1D type 0) and blends that over X at (-8, -8) with transparency 64 (90:18 mode 1). The original's log text has a light edge about one pixel wide around dark glyphs. Portable: B is X plus 8 pixels on every side, white, with the alpha of X's coverage summed over a (2 * width + 1) square box (capped at 255, as the text glow of style mode 2) outside X's own coverage, so the blend outlines the glyphs without lightening them.",
+        notes: "BGI 1.656.2 sub_4128F0 and 1.689.1 sub_140045840 add source alpha with saturation over a square, then attenuate the mask by source coverage. The mask has an eight-pixel margin. Graph91:1D type 0 supplies the colour.",
     },
     NativeOpcodeSpec {
         opcode: opcodes::GRAPH92_DRAW_BITMAP_TEXT_MEASURE,
@@ -37906,6 +37905,7 @@ const DOCUMENTED_OPCODES: &[NativeOpcodeSpec] = &[
 // the typed wrappers so generated documentation and runtime code cannot drift.
 // External decompiler names are never sufficient for `TargetConfirmed`.
 const TARGET_CONFIRMED_OPCODES: &[NativeOpcode] = &[
+    opcodes::GRAPH92_OUTLINE_BITMAP_HALO,
     NativeOpcode { group: 0x90, id: 0x3e },
     NativeOpcode { group: 0xb0, id: 0xc9 },
     opcodes::USER2_CREATE_PARTICLE_SCREEN,
@@ -38605,11 +38605,12 @@ const TARGET_CONFIRMED_OPCODES: &[NativeOpcode] = &[
     opcodes::SOUND_PLAY_WAVE_ASYNC,
 ];
 
-const TARGET_INFERRED_OPCODES: &[NativeOpcode] = &[opcodes::GRAPH92_OUTLINE_BITMAP_HALO];
+const TARGET_INFERRED_OPCODES: &[NativeOpcode] = &[];
 
 const ABI_ONLY_DOCUMENTED_OPCODES: &[NativeOpcode] = &[];
 
 const PORTABLE_EQUIVALENT_OPCODES: &[NativeOpcode] = &[
+    opcodes::GRAPH92_OUTLINE_BITMAP_HALO,
     NativeOpcode { group: 0x90, id: 0x3e },
     NativeOpcode { group: 0xb0, id: 0xc9 },
     opcodes::USER2_CREATE_SPLINE,
@@ -39271,7 +39272,6 @@ const PORTABLE_EQUIVALENT_OPCODES: &[NativeOpcode] = &[
 ];
 
 const PARTIAL_IMPLEMENTATION_OPCODES: &[NativeOpcode] = &[
-    opcodes::GRAPH92_OUTLINE_BITMAP_HALO,
     opcodes::SYS_GET_SPECIAL_FOLDER,
     opcodes::SYS81_SHOW_RESOURCE_FILE_DIALOG,
     opcodes::SYS81_BROWSE_FOLDER,
