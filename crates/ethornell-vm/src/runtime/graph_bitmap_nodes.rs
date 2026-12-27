@@ -99,19 +99,21 @@ impl RuntimeTraceApi {
         width: u32,
         height: u32,
         format: i32,
-    ) {
+    ) -> crate::VmResult<()> {
         let key = self.init_native_bitmap_slot_metadata(bitmap, width, height, format);
-        self.store_graph_image(
-            key.clone(),
-            DecodedImage {
-                width,
-                height,
-                rgba: vec![0; width as usize * height as usize * 4],
-            },
-        );
+        let image = super::snapshot::allocate_native_bitmap(bitmap, width, height).map_err(|error| {
+            // The old slot has already been released. Do not advertise a
+            // replacement surface when there is no storage behind it.
+            self.bitmap_dimensions.remove(&bitmap);
+            self.bitmap_formats.remove(&bitmap);
+            self.graph_surfaces.remove(&bitmap);
+            crate::VmError::Runtime(error.to_string())
+        })?;
+        self.store_graph_image(key.clone(), image);
         self.graph_resources
             .insert(bitmap, RuntimeGraphResource::whole(key));
         self.refresh_bitmap_nodes(bitmap);
+        Ok(())
     }
 
     pub(crate) fn validate_native_bitmap_blit(&mut self, destination: i32, source: i32) -> i32 {

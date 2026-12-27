@@ -5276,12 +5276,14 @@ impl RuntimeTraceApi {
         }
         if !matches!(direction, 0 | 1) {
             let format = self.bitmap_formats.get(&source).copied().unwrap_or(2);
-            self.recreate_native_bitmap(
+            if let Err(error) = self.recreate_native_bitmap(
                 destination,
                 source_image.width,
                 source_image.height,
                 format,
-            );
+            ) {
+                snapshot::record_raster_error(error.to_string());
+            }
             return Err(0x8000_0016);
         }
         let mut output = source_image.clone();
@@ -13890,6 +13892,21 @@ mod input_tests {
     }
 
     #[test]
+    fn graph90_11_reports_unrepresentable_allocations_to_the_vm() {
+        let manager =
+            crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        // This cannot fit a Vec on any supported target. No physical allocation is needed.
+        let mut create = [128, i32::MAX, i32::MAX, 1].map(Value::Int).to_vec();
+        assert!(matches!(
+            call_graph(&mut api, 0x90, 0x11, &mut create),
+            Err(crate::VmError::Runtime(_))
+        ));
+        assert!(!api.graph_images.contains_key("runtime:bitmap:128"));
+        assert!(crate::GraphApi::query_bitmap_info(&mut api, 128).is_none());
+    }
+
+    #[test]
     fn graph90_11_accepts_slot_zero_maps_format_seven_and_rejects_bad_arguments() {
         let manager =
             crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
@@ -14076,7 +14093,7 @@ mod input_tests {
         let mut api = super::RuntimeTraceApi::new(manager);
         let source = 120;
         let destination = 121;
-        api.recreate_native_bitmap(source, 3, 2, 2);
+        api.recreate_native_bitmap(source, 3, 2, 2).unwrap();
         let source_key = format!("runtime:bitmap:{source}");
         api.store_graph_image(
             source_key,
@@ -14146,7 +14163,7 @@ mod input_tests {
         let manager =
             crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
-        api.recreate_native_bitmap(130, 1, 1, 2);
+        api.recreate_native_bitmap(130, 1, 1, 2).unwrap();
 
         let mut missing_destination = vec![
             Value::Int(131),
@@ -14163,7 +14180,7 @@ mod input_tests {
                 .contains("指定された出力先ビットマップ [ 131 ] は存在しません")
         );
 
-        api.recreate_native_bitmap(131, 1, 1, 3);
+        api.recreate_native_bitmap(131, 1, 1, 3).unwrap();
         let mut incompatible = vec![
             Value::Int(131),
             Value::Int(0),
@@ -14563,6 +14580,80 @@ mod input_tests {
     }
 
     #[test]
+    fn graph91_05_lovepical_transition() {
+        let manager =
+            crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        activate_backgrounds(&mut api);
+        let color = [200, 100, 50, 255];
+        store_test_bitmap(&mut api, 3792, "test:background", color);
+        let mut configure = [0, 0, 3792, 0, 0, 0x7fff, -1, 0, 0].map(Value::Int).to_vec();
+        call_graph(&mut api, 0x90, 0x43, &mut configure).unwrap();
+
+        // 103_miu_03 zooms a 2760 x 1640 background to 300%. The script
+        // truncates the viewport before computing the 16.16 scale.
+        let scale = |screen: i32| i64::from((screen << 16) / (screen * 100 / 300));
+        let width = (2760 * scale(1280) / 65536) as i32;
+        let height = (1640 * scale(720) / 65536) as i32;
+        assert_eq!((width, height), (8292, 4920));
+        let bytes = super::snapshot::raster_byte_len(width as u32, height as u32).unwrap();
+        assert_eq!(bytes, 163_186_560);
+        let mut create = [128, width, height, 1].map(Value::Int).to_vec();
+        call_graph(&mut api, 0x90, 0x11, &mut create).unwrap();
+        let key = "runtime:bitmap:128";
+        let buffer = api.graph_images[key].rgba.as_ptr();
+        let mut capture = [128, 1 - width, 1 - height, 1136].map(Value::Int).to_vec();
+        assert_eq!(call_graph(&mut api, 0x91, 0x05, &mut capture).unwrap(), Value::Int(0));
+        let image = &api.graph_images[key];
+        assert_eq!((image.width, image.height), (8292, 4920));
+        assert_eq!(image.rgba.len(), bytes);
+        assert_eq!(image.rgba.as_ptr(), buffer);
+        assert_eq!(&image.rgba[..4], &[0, 0, 0, 255]);
+        assert_eq!(&image.rgba[image.rgba.len() - 4..], &color);
+
+        // The transition must also be able to sample the large bitmap.
+        let mut show = [width - 1, height - 1, 128, 0, 0, 0x7fff, -1, 0, 0]
+            .map(Value::Int)
+            .to_vec();
+        call_graph(&mut api, 0x90, 0x43, &mut show).unwrap();
+        let frame = super::snapshot::compose_runtime_region(&api, false, None, [0, 0], (1, 1));
+        assert_eq!(frame.rgba, color);
+        assert_eq!(super::snapshot::take_raster_error(), None);
+    }
+
+    #[test]
+    fn graph91_05_visible_destination_covers_the_layer_below_with_black() {
+        let manager =
+            crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        activate_backgrounds(&mut api);
+        store_test_bitmap(&mut api, 128, "test:target", [200, 100, 50, 255]);
+        store_test_bitmap(&mut api, 130, "test:below", [10, 20, 30, 255]);
+        let mut configure = [0, 0, 128, 0, 0, 130, -1, 0, 0].map(Value::Int).to_vec();
+        call_graph(&mut api, 0x90, 0x43, &mut configure).unwrap();
+        assert_eq!(api.graph_output_draw_items().len(), 2);
+        let mut capture = [128, 0, 0, 1136].map(Value::Int).to_vec();
+        assert_eq!(call_graph(&mut api, 0x91, 0x05, &mut capture).unwrap(), Value::Int(0));
+        assert_eq!(&api.graph_images["test:target"].rgba[..4], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn graph91_05_rejects_invalid_storage_without_replacing_the_bitmap() {
+        let manager =
+            crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.recreate_native_bitmap(128, 2, 1, 1).unwrap();
+        let key = "runtime:bitmap:128";
+        api.graph_images.get_mut(key).unwrap().rgba.pop();
+        let mut capture = [128, 0, 0, 1136].map(Value::Int).to_vec();
+        assert!(matches!(
+            call_graph(&mut api, 0x91, 0x05, &mut capture),
+            Err(crate::VmError::Runtime(_))
+        ));
+        assert_eq!(api.graph_images[key].rgba.len(), 7);
+    }
+
+    #[test]
     fn graph90_05_capture_starts_from_the_background_above_its_bound() {
         let manager =
             crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
@@ -14586,7 +14677,7 @@ mod input_tests {
 
         // Newer Graph91:05 draws into an existing destination, keeping its
         // dimensions and resource identity, rather than creating screen size.
-        api.recreate_native_bitmap(129, 2, 1, 1);
+        api.recreate_native_bitmap(129, 2, 1, 1).unwrap();
         let mut capture = [129, 0, 0, 71].map(Value::Int).to_vec();
         assert_eq!(call_graph(&mut api, 0x91, 0x05, &mut capture).unwrap(), Value::Int(0));
         let captured = api.graph_bitmap_image(129).unwrap();
@@ -14597,7 +14688,7 @@ mod input_tests {
         assert_eq!(&api.graph_bitmap_image(129).unwrap().rgba[..4], &[0, 0, 0, 255]);
         let mut missing = [130, 0, 0, 71].map(Value::Int).to_vec();
         assert_eq!(call_graph(&mut api, 0x91, 0x05, &mut missing).unwrap(), Value::Int(2));
-        api.recreate_native_bitmap(130, 1, 1, 2);
+        api.recreate_native_bitmap(130, 1, 1, 2).unwrap();
         let mut incompatible = [130, 0, 0, 71].map(Value::Int).to_vec();
         assert_eq!(call_graph(&mut api, 0x91, 0x05, &mut incompatible).unwrap(), Value::Int(1));
     }
@@ -16164,8 +16255,8 @@ mod input_tests {
         api.configure_screen_size(1280, 720);
         let primary = 501;
         let secondary = 502;
-        api.recreate_native_bitmap(primary, 16, 16, 2);
-        api.recreate_native_bitmap(secondary, 16, 16, 2);
+        api.recreate_native_bitmap(primary, 16, 16, 2).unwrap();
+        api.recreate_native_bitmap(secondary, 16, 16, 2).unwrap();
         let Value::Int(sprite) = call_graph(&mut api, 0x90, 0x50, &mut vec![]).unwrap() else {
             panic!("expected a sprite handle");
         };
@@ -17457,9 +17548,9 @@ mod input_tests {
             let mut api = super::RuntimeTraceApi::new(encodings.open_game(&root).unwrap());
             let profile = crate::NativeAbiProfile::ModernFused;
             api.native_abi = profile.into();
-            api.recreate_native_bitmap(1, 1200, 64, 2);
-            api.recreate_native_bitmap(2, 1200, 64, 2);
-            api.recreate_native_bitmap(3, 1200, 64, 2);
+            api.recreate_native_bitmap(1, 1200, 64, 2).unwrap();
+            api.recreate_native_bitmap(2, 1200, 64, 2).unwrap();
+            api.recreate_native_bitmap(3, 1200, 64, 2).unwrap();
 
             let mut instructions = Vec::new();
             let mut emit = |name, raw: Vec<u8>, operands: Vec<BpOperand>| {
@@ -17562,7 +17653,7 @@ mod input_tests {
         assert!(measure(&mut api, "MMMM", 100, 1) > measure(&mut api, "iiii", 100, 1));
         for (text, scale) in [("Madoka", 100), ("Uruha", 100), ("Wide", 125)] {
             let width = measure(&mut api, text, scale, 1);
-            api.recreate_native_bitmap(1700, width as u32, 42, 2);
+            api.recreate_native_bitmap(1700, width as u32, 42, 2).unwrap();
             let mut args = vec![
                 1700, 0, 0, 0, 0xffffff, 0, 0, 0, 0, 34, scale, 0, 0, 0, 36, 0, 0, 0, 0, 0, 0,
             ].into_iter().map(Value::Int).collect::<Vec<_>>();
@@ -17602,7 +17693,7 @@ mod input_tests {
             api.text_state.color,
         );
         let bitmap = 1700;
-        api.recreate_native_bitmap(bitmap, 256, 16, 2);
+        api.recreate_native_bitmap(bitmap, 256, 16, 2).unwrap();
         let key = format!("runtime:bitmap:{bitmap}");
         let yellow = [255_u8, 248, 180, 255];
         {
@@ -17677,7 +17768,7 @@ mod input_tests {
             )
             .unwrap();
         let bitmap = 1700;
-        api.recreate_native_bitmap(bitmap, 8, 8, 2);
+        api.recreate_native_bitmap(bitmap, 8, 8, 2).unwrap();
         let key = format!("runtime:bitmap:{bitmap}");
 
         // Source order [destination bitmap, BF_Movie handle, frame].
@@ -18835,7 +18926,7 @@ mod input_tests {
         let cursor = api.surface_text_states[&window];
         let key = super::snapshot::window_text_bitmap_key(window);
 
-        api.recreate_native_bitmap(101, 180, 40, 2);
+        api.recreate_native_bitmap(101, 180, 40, 2).unwrap();
         let mut erase_top = [window, 0, 0, 101, 128, 0].map(Value::Int).to_vec();
         call_graph(&mut api, 0x92, 0x8d, &mut erase_top).unwrap();
         let pixels = &api.graph_images[&key].rgba;
@@ -18850,7 +18941,7 @@ mod input_tests {
         assert_eq!(&capture.rgba[..4], &[120, 80, 40, 255]);
         assert_eq!(api.graph_bitmap_image(window).unwrap().rgba, background.rgba);
 
-        api.recreate_native_bitmap(103, 180, 90, 2);
+        api.recreate_native_bitmap(103, 180, 90, 2).unwrap();
         let mut erase_all = [window, 0, 0, 103, 128, 0].map(Value::Int).to_vec();
         call_graph(&mut api, 0x92, 0x8d, &mut erase_all).unwrap();
         assert!(!api.graph_images.contains_key(&key));
@@ -18870,7 +18961,7 @@ mod input_tests {
         api.tick_text(100);
         let id = api.text_runtime.target_node.unwrap();
         assert_eq!(api.text_nodes[&id].text, "A");
-        api.recreate_native_bitmap(101, 180, 90, 2);
+        api.recreate_native_bitmap(101, 180, 90, 2).unwrap();
         let mut erase = [window, 0, 0, 101, 128, 0].map(Value::Int).to_vec();
         call_graph(&mut api, 0x92, 0x8d, &mut erase).unwrap();
         assert!(api.presentation_text_nodes(id, &api.text_nodes[&id]).is_empty());
@@ -19712,7 +19803,7 @@ mod input_tests {
                 .insert(window, RuntimeSurface::display(window, 520.0, 150.0));
         }
         let source = 128;
-        api.recreate_native_bitmap(source, 4, 2, 2);
+        api.recreate_native_bitmap(source, 4, 2, 2).unwrap();
 
         let mut message = [balloon, 0, 0, 0, 0, 0].map(Value::Int).to_vec();
         message[1] = Value::Str("Keep this balloon.".into());
@@ -20128,7 +20219,7 @@ mod input_tests {
             crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let bitmap = 41;
-        api.recreate_native_bitmap(bitmap, 320, 96, 2);
+        api.recreate_native_bitmap(bitmap, 320, 96, 2).unwrap();
         let key = format!("runtime:bitmap:{bitmap}");
         let before = api.graph_images[&key].rgba.clone();
         let mut args = vec![
@@ -20167,7 +20258,7 @@ mod input_tests {
             crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let bitmap = 1833;
-        api.recreate_native_bitmap(bitmap, 1175, 172, 2);
+        api.recreate_native_bitmap(bitmap, 1175, 172, 2).unwrap();
         let key = format!("runtime:bitmap:{bitmap}");
         let mut args = vec![
             Value::Int(bitmap),
@@ -20519,7 +20610,7 @@ mod input_tests {
         assert_eq!(api.create_native_bitmap_region(104, 102, 0, 0, 1, 1), 0);
         assert_eq!(api.create_native_bitmap_region(105, 101, 1, 0, 1, 1), 0);
 
-        api.recreate_native_bitmap(102, 1, 1, 2);
+        api.recreate_native_bitmap(102, 1, 1, 2).unwrap();
         assert_eq!(api.graph_bitmap_image(103).unwrap().rgba, RED);
         assert!(api.ensure_graph_image_materialized("runtime:bitmap:103"));
         assert_eq!(api.graph_bitmap_image(103).unwrap().rgba, RED);
@@ -30163,7 +30254,7 @@ impl crate::GraphApi for RuntimeTraceApi {
                     )));
                 }
                 {
-                    self.recreate_native_bitmap(bitmap_id, width as u32, height as u32, format_id);
+                    self.recreate_native_bitmap(bitmap_id, width as u32, height as u32, format_id)?;
                     match format_id {
                         4 => self.effects.create_displacement_map(
                             bitmap_id,
@@ -32205,7 +32296,7 @@ impl crate::GraphApi for RuntimeTraceApi {
                             self.bitmap_formats.insert(bitmap, 1);
                         } else if let Some((width, height)) = self.graph_effects.movie_size(bitmap)
                         {
-                            self.recreate_native_bitmap(bitmap, width, height, 1);
+                            self.recreate_native_bitmap(bitmap, width, height, 1)?;
                         }
                     }
                     options
@@ -33680,6 +33771,9 @@ fn run_headless(
             // movie never causes a traversal of the suspended display tree.
             let present_started = Instant::now();
             let frame_composition = presenter.frame(&mut runtime.api).clone();
+            if let Some(error) = snapshot::take_raster_error() {
+                return Err(EthornellError::Other(format!("headless frame {frame}: {error}")));
+            }
             let present_ms = present_started.elapsed().as_secs_f64() * 1000.0;
             if snapshot_frames.contains(&frame)
                 && let Some(base_path) = snapshot_path.as_ref()

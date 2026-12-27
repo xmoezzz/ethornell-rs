@@ -322,23 +322,11 @@ impl RuntimeTraceApi {
                     None => 2,
                     Some(info) if info.format != 1 => 1,
                     Some(info) => {
-                        // 482450 clears the existing bitmap before traversal;
-                        // a displayed reference to that same resource must not
-                        // feed its old pixels back into the capture.
-                        if let Some(mut pixels) = self.graph_bitmap_image(bitmap) {
-                            for pixel in pixels.rgba.as_chunks_mut::<4>().0 { *pixel = [0,0,0,255]; }
-                            self.replace_graph_bitmap_pixels(bitmap, pixels);
+                        if let Err(error) = snapshot::capture_runtime_region(
+                            self, bitmap, priority, [x, y], (info.width, info.height),
+                        ) {
+                            return Some(Err(error));
                         }
-                        self.clear_bitmap_text(bitmap);
-                        self.refresh_aux_masked_mode5_sprites();
-                        self.refresh_linked_sprite_masks();
-                        self.refresh_native_sprite_filters();
-                        self.refresh_native_filters();
-                        let capture = crate::runtime::snapshot::compose_runtime_region(self, true, Some(priority), [x,y], (info.width,info.height));
-                        if !self.replace_graph_bitmap_pixels(bitmap, capture) {
-                            return Some(Err(crate::VmError::Runtime("native scene capture destination disappeared".into())));
-                        }
-                        self.clear_bitmap_text(bitmap);
                         0
                     }
                 };

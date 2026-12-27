@@ -147,35 +147,67 @@ pub(crate) fn with_font_fallback<T>(font: &FontArc, fallback: &FontFallback, f: 
     f()
 }
 
-const MAX_RASTER_BYTES: usize = 128 * 1024 * 1024;
+const MAX_TEXT_CELL_BYTES: usize = 128 * 1024 * 1024;
 const MAX_TEXT_GLYPHS: usize = 65_536;
 
-pub(crate) fn raster_byte_len(width: u32, height: u32) -> Result<usize> {
-    let bytes = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|n| n.checked_mul(4));
-    match bytes {
-        Some(bytes) if width <= 16_384 && height <= 16_384 && bytes <= MAX_RASTER_BYTES => {
-            Ok(bytes)
-        }
-        _ => Err(EthornellError::Other(
-            "CPU raster image budget exceeded".into(),
-        )),
+// Large images are valid transition targets. Report allocation requests
+// separately from validation so sampling an image never repeats the warning.
+const RASTER_WARNING_BYTES: usize = 512 * 1024 * 1024;
+
+fn trace_raster_allocation(width: u32, height: u32, bytes: usize, bitmap: Option<i32>) {
+    if bytes > RASTER_WARNING_BYTES {
+        tracing::warn!(width, height, bytes, ?bitmap, "large CPU raster allocation requested");
     }
 }
 
+fn rgba_byte_len(width: u32, height: u32) -> Option<usize> {
+    (width as usize).checked_mul(height as usize)?.checked_mul(4)
+}
+
+pub(crate) fn raster_byte_len(width: u32, height: u32) -> Result<usize> {
+    rgba_byte_len(width, height)
+        .filter(|_| width <= 16_384 && height <= 16_384)
+        .ok_or_else(|| EthornellError::Other("invalid CPU raster dimensions".into()))
+}
+
+fn allocate_raster(
+    width: u32,
+    height: u32,
+    bytes: usize,
+    bitmap: Option<i32>,
+) -> Result<DecodedImage> {
+    trace_raster_allocation(width, height, bytes, bitmap);
+    let failed = || EthornellError::Other(format!(
+        "CPU raster allocation failed for {width}x{height} ({bytes} bytes)"
+    ));
+    // Keep the demand-zero behavior of vec![0; bytes] for large native
+    // bitmaps without aborting when the allocator returns null.
+    let rgba = if bytes == 0 {
+        Vec::new()
+    } else {
+        let layout = std::alloc::Layout::array::<u8>(bytes).map_err(|_| failed())?;
+        // SAFETY: the layout is nonempty and valid for the global allocator.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        if ptr.is_null() {
+            return Err(failed());
+        }
+        // SAFETY: this is a unique, fully initialized allocation with exactly
+        // the layout Vec<u8> uses for this length and capacity.
+        unsafe { Vec::from_raw_parts(ptr, bytes, bytes) }
+    };
+    Ok(DecodedImage { width, height, rgba })
+}
+
+pub(super) fn allocate_native_bitmap(bitmap: i32, width: u32, height: u32) -> Result<DecodedImage> {
+    // Native bitmap storage has its own dimensions, independent of the CPU viewport.
+    let bytes = rgba_byte_len(width, height)
+        .ok_or_else(|| EthornellError::Other("bitmap byte count overflow".into()))?;
+    allocate_raster(width, height, bytes, Some(bitmap))
+}
+
 pub(super) fn new_raster(width: u32, height: u32) -> Option<DecodedImage> {
-    let result = raster_byte_len(width, height).and_then(|bytes| {
-        let mut rgba = Vec::new();
-        rgba.try_reserve_exact(bytes)
-            .map_err(|_| EthornellError::Other("CPU raster allocation failed".into()))?;
-        rgba.resize(bytes, 0);
-        Ok(DecodedImage {
-            width,
-            height,
-            rgba,
-        })
-    });
+    let result = raster_byte_len(width, height)
+        .and_then(|bytes| allocate_raster(width, height, bytes, None));
     match result {
         Ok(image) => Some(image),
         Err(error) => {
@@ -594,10 +626,102 @@ pub(crate) fn compose_runtime_region(
             rgba: Vec::new(),
         };
     };
-    for px in out.rgba.as_chunks_mut::<4>().0 {
-        px.copy_from_slice(&[0, 0, 0, 255]);
-    }
+    clear_region(&mut out);
+    draw_runtime_region(
+        api, include_text, maximum_priority, origin, api.graph_output_draw_items(), &mut out,
+    );
+    out
+}
 
+fn clear_region(out: &mut DecodedImage) {
+    for pixel in out.rgba.as_chunks_mut::<4>().0 {
+        *pixel = [0, 0, 0, 255];
+    }
+}
+
+/// Graph91:05 writes into the bitmap allocated by Graph90:11. A zoomed
+/// background can be much larger than the screen or a scratch raster.
+pub(super) fn capture_runtime_region(
+    api: &mut RuntimeTraceApi,
+    bitmap: i32,
+    priority: i32,
+    origin: [i32; 2],
+    size: (u32, u32),
+) -> crate::VmResult<()> {
+    let missing = || crate::VmError::Runtime("native scene capture destination disappeared".into());
+    // Keep errors available to the frontend even when the VM stops here.
+    let raster_error = || RASTER_ERROR.with(|error| error.borrow().clone());
+    let scratch = || -> crate::VmResult<DecodedImage> {
+        let mut image = new_raster(size.0, size.1).ok_or_else(|| {
+            crate::VmError::Runtime(raster_error().unwrap_or_else(|| "scene capture failed".into()))
+        })?;
+        clear_region(&mut image);
+        Ok(image)
+    };
+
+    // Clear before refreshing filters so that references to the destination
+    // see opaque black, never the previous scene. Keep atlas storage intact.
+    let key = api
+        .resolve_graph_resource(bitmap)
+        .filter(|resource| resource.source_rect.is_none())
+        .map(|resource| resource.key.clone());
+    let cleared = if let Some(key) = &key
+        && let Some(image) = api.graph_images.get(key)
+    {
+        if (image.width, image.height) != size
+            || raster_byte_len(size.0, size.1).ok() != Some(image.rgba.len())
+        {
+            return Err(crate::VmError::Runtime("invalid scene capture bitmap storage".into()));
+        }
+        let mut image = api.graph_images.remove(key).ok_or_else(missing)?;
+        clear_region(&mut image);
+        image
+    } else {
+        scratch()?
+    };
+    if !api.replace_graph_bitmap_pixels(bitmap, cleared) {
+        return Err(missing());
+    }
+    api.clear_bitmap_text(bitmap);
+    api.refresh_aux_masked_mode5_sprites();
+    api.refresh_linked_sprite_masks();
+    api.refresh_native_sprite_filters();
+    api.refresh_native_filters();
+
+    let items = api.graph_output_draw_items();
+    // A visible alias or a selection mask must still read the cleared bitmap
+    // while the rest of the scene is composited. Only detach an unshared target.
+    let is_source = |key: &str| {
+        items.iter().any(|item| item.key == key)
+            || api.graph_surfaces.iter().any(|(&window, surface)| {
+                surface.punch_items && api.window_selection_overlays(window).any(|(id, _)| {
+                    api.graph_layers.get(&id).is_some_and(|layer| layer.key == key)
+                })
+            })
+    };
+    let mut out = match key {
+        Some(key) if !is_source(&key) => api.graph_images.remove(&key).ok_or_else(missing)?,
+        _ => scratch()?,
+    };
+    draw_runtime_region(api, true, Some(priority), origin, items, &mut out);
+    if !api.replace_graph_bitmap_pixels(bitmap, out) {
+        return Err(missing());
+    }
+    api.clear_bitmap_text(bitmap);
+    if let Some(error) = raster_error() {
+        return Err(crate::VmError::Runtime(error));
+    }
+    Ok(())
+}
+
+fn draw_runtime_region(
+    api: &RuntimeTraceApi,
+    include_text: bool,
+    maximum_priority: Option<i32>,
+    origin: [i32; 2],
+    draw_items: Vec<RuntimeGraphDrawItem>,
+    out: &mut DecodedImage,
+) {
     // sub_430D30 draws the same CObjectManager list as the frame, stopping at
     // the priority bound; stale Back-class resources are not part of it.
     //
@@ -607,7 +731,6 @@ pub(crate) fn compose_runtime_region(
     // holds the background at 72, the default priority when it was built,
     // above the scene's sprites (16 + n). Without it both captures, and so
     // the whole transition, were black.
-    let draw_items = api.graph_output_draw_items();
     let (backgrounds, others): (Vec<_>, Vec<_>) = draw_items.into_iter().partition(|item| {
         maximum_priority.is_some()
             && item
@@ -623,7 +746,7 @@ pub(crate) fn compose_runtime_region(
             continue;
         };
         let item = translated_item(item, origin);
-        composite_runtime_item(&mut out, src, &item);
+        composite_runtime_item(out, src, &item);
     }
 
     if include_text && std::env::var_os("ETHORNELL_SNAPSHOT_HIDE_TEXT").is_none() {
@@ -632,12 +755,12 @@ pub(crate) fn compose_runtime_region(
             if let Some(plane) = mask_window_text(api, window, false, maximum_priority) {
                 masked_nodes.extend(plane.nodes);
                 let item = translated_item(plane.item, origin);
-                composite_runtime_item(&mut out, &plane.image, &item);
+                composite_runtime_item(out, &plane.image, &item);
             } else if let Some(item) = window_text_bitmap_item(api, window, false)
                 && maximum_priority.is_none_or(|limit| item.z <= limit)
             {
                 let image = &api.graph_images[&item.key];
-                composite_runtime_item(&mut out, image, &translated_item(item, origin));
+                composite_runtime_item(out, image, &translated_item(item, origin));
             }
         }
         for node in api.text_nodes.iter()
@@ -665,7 +788,7 @@ pub(crate) fn compose_runtime_region(
                     .and_then(|surface| api.surface_chain_clip(surface))
                     .map(|mut clip| { clip.x -= origin[0] as f32; clip.y -= origin[1] as f32; clip });
                 draw_transformed_text_node(
-                    &mut out,
+                    out,
                     &positioned,
                     api.formatted_text_layout(&positioned),
                     api.text_node_shadow(&positioned),
@@ -683,10 +806,8 @@ pub(crate) fn compose_runtime_region(
         && let Some(src) = api.graph_images.get(&item.key)
     {
         let item = translated_item(item, origin);
-        composite_runtime_item(&mut out, src, &item);
+        composite_runtime_item(out, src, &item);
     }
-
-    out
 }
 
 pub(crate) fn compose_window_bitmap(api: &RuntimeTraceApi, window: i32) -> Option<DecodedImage> {
@@ -1473,7 +1594,7 @@ pub(crate) fn layout_direct_bitmap_text(
             }
             let cell_bytes = width.max(1) as usize * size as usize * 4;
             allocated = allocated.saturating_add(cell_bytes);
-            if allocated > MAX_RASTER_BYTES {
+            if allocated > MAX_TEXT_CELL_BYTES {
                 record_raster_error("direct text cell budget exceeded");
                 return (Vec::new(), 0);
             }
@@ -1543,7 +1664,7 @@ pub(crate) fn layout_styled_bitmap_text(
         if lead==10 {lines=lines.wrapping_add(1);x=origin[0];y=y.wrapping_add(line_step);hanging=false;if !wrap {maximum=maximum.max(result);result=0;}continue;}
         let nominal=if double {full}else{full/2};
         let Some(mut cell)=new_raster((2*full).max(1) as u32,size) else{return (Vec::new(),0);};
-        allocated=allocated.saturating_add(cell.rgba.len());if allocated>MAX_RASTER_BYTES {record_raster_error("styled text cell budget exceeded");return (Vec::new(),0);}
+        allocated=allocated.saturating_add(cell.rgba.len());if allocated>MAX_TEXT_CELL_BYTES {record_raster_error("styled text cell budget exceeded");return (Vec::new(),0);}
         let mut ink_left=cell.width;let mut ink_right=0u32;let mut has_ink=false;
         if let Some(font)=&font {
             let resolved = resolve_glyph(font, ch);
@@ -2906,6 +3027,23 @@ mod font_session_tests {
             assert!(end_x > 0 && image.rgba.chunks_exact(4).any(|pixel| pixel[3] != 0));
             assert!(!take_missing_glyphs());
         });
+    }
+
+    #[test]
+    fn raster_allocation_preserves_empty_and_zeroed_images() {
+        assert!(allocate_native_bitmap(128, 0, 1).unwrap().rgba.is_empty());
+        assert_eq!(allocate_native_bitmap(128, 3, 2).unwrap().rgba, vec![0; 24]);
+    }
+
+    #[test]
+    fn large_raster_diagnostics_do_not_reject_valid_dimensions() {
+        // Check the boundary without allocating a half-gigabyte test image.
+        assert_eq!(raster_byte_len(16_384, 8192).unwrap(), RASTER_WARNING_BYTES);
+        let bytes = raster_byte_len(16_384, 8193).unwrap();
+        assert!(bytes > RASTER_WARNING_BYTES);
+        trace_raster_allocation(16_384, 8193, bytes, Some(128));
+        assert_eq!(take_raster_error(), None);
+        assert!(raster_byte_len(16_385, 1).is_err());
     }
 
     #[test]
