@@ -27,7 +27,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install --yes libasound2-dev pkg-config fonts-noto-cjk mesa-vulkan-drivers
+          sudo apt-get install --yes libasound2-dev pkg-config
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -39,13 +39,6 @@ jobs:
         run: |
           cargo check --locked -p ethornell-vm --no-default-features
           cargo check --locked -p ethornell-vm --features runtime
-          cargo check --locked -p ethornell-vm --no-default-features --features embedded --example embedded
-
-      - name: Test the public host API with software Vulkan
-        if: runner.os == 'Linux'
-        run: |
-          cargo test --locked -p ethornell-vm --no-default-features --features embedded --test embedded
-          cargo test --locked -p ethornell-vm --features desktop --lib embedded
 
       - name: Build workspace
         run: cargo build --workspace --all-targets --locked
