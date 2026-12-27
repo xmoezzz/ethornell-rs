@@ -962,6 +962,13 @@ pub fn parse_bp_program_with_layout(
         let mut opcode_name_override = None;
 
         match opcode_byte {
+            0x40 | 0x41 if profile == native_abi::NativeAbiProfile::WaveMaster => {
+                opcode_name_override = Some(if opcode_byte == 0x40 {
+                    "sin_fixed"
+                } else {
+                    "cos_fixed"
+                });
+            }
             0x6c if getchar_layout == native_abi::GetcharLayout::WithByteCount => {
                 opcode_name_override = Some(GETCHAR_WITH_BYTE_COUNT);
             }
@@ -1165,7 +1172,10 @@ pub fn parse_bp_program_with_layout(
                 if let Some(value) = read_u8_operand(&mut cursor, &mut raw_len, &mut warning) {
                     operands.push(BpOperand::U8(value));
                     if !matches!(opcode_byte, 0xd0 | 0xe0) {
-                        known_call = candidate_call_name(opcode_byte, value as u16);
+                        known_call = (profile == native_abi::NativeAbiProfile::WaveMaster)
+                            .then(|| native_abi::wave_master_call_name(opcode_byte, u16::from(value)))
+                            .flatten()
+                            .or_else(|| candidate_call_name(opcode_byte, u16::from(value)));
                     }
                 }
             }

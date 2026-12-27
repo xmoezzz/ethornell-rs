@@ -378,6 +378,22 @@ pub struct InstallerWorkflowRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaveMasterInstallVolume {
+    pub marker: String,
+    pub prompt: String,
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaveMasterInstallRequest {
+    pub destination: String,
+    pub volumes: Vec<WaveMasterInstallVolume>,
+    pub save_slots: u32,
+    pub product: String,
+    pub path_file: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallationProcedureRequest {
     pub root: String,
     pub optional_directories: Vec<String>,
@@ -1055,6 +1071,10 @@ pub trait SysApi {
 
     fn set_input_latched_state(&mut self, _value: i32) {}
 
+    fn set_wave_master_left_button_polling(&mut self, _enabled: bool) {}
+
+    fn clear_wave_master_input_records(&mut self) {}
+
     /// One CreateProcessA attempt of sub_472A10 (no application name, so the
     /// command line names the program) with `working_directory` as current
     /// directory; on success it waits for the child, hiding the window
@@ -1096,12 +1116,41 @@ pub trait SysApi {
         None
     }
 
+    fn choose_wave_master_install_type(
+        &mut self,
+        _prompt: &str,
+        _options: &[Option<String>; 3],
+        _selected: i32,
+    ) -> i32 {
+        -1
+    }
+
     fn show_installer_dialog(&mut self, _request: &InstallerDialogRequest) -> bool {
         false
     }
 
     fn run_installer_workflow(&mut self, _request: &InstallerWorkflowRequest) -> bool {
         false
+    }
+
+    fn run_wave_master_installer(&mut self, _request: &WaveMasterInstallRequest) -> bool {
+        false
+    }
+
+    fn wave_master_install_state_dir(&mut self) -> Option<String> {
+        None
+    }
+
+    fn read_wave_master_install_marker(&mut self, _name: &str) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn wave_master_local_media_root(&mut self, _marker: &str) -> Option<String> {
+        None
+    }
+
+    fn read_wave_master_media_archive_entry(&mut self, _archive: &str, _file: &str) -> Option<Vec<u8>> {
+        None
     }
 
     fn run_installation_procedure(
@@ -1133,6 +1182,10 @@ pub trait SysApi {
         _secondary_file: &str,
         _remove_group: bool,
     ) {
+    }
+
+    fn shortcut_creation_available(&mut self) -> bool {
+        false
     }
 
     fn create_shortcut(
@@ -3347,6 +3400,15 @@ impl Vm {
         A: SysApi + GraphApi + SoundApi,
     {
         let code = instruction.opcode.code();
+        if self.native_abi_profile == NativeAbiProfile::WaveMaster
+            && matches!(code, 0x80 | 0x81 | 0x90..=0x92 | 0xa0 | 0xb0 | 0xc0 | 0xd0 | 0xe0)
+        {
+            let id = instruction.raw.get(1).copied().map(u16::from)
+                .ok_or_else(|| VmError::Runtime("Missing WaveMaster native selector".into()))?;
+            if native_abi::lookup_profile(NativeAbiProfile::WaveMaster, code, id).is_none() {
+                return Err(VmError::UnknownDispatch { group: code, id });
+            }
+        }
         let mut next_pc = self.pc + 1;
         // Canonical bytecodes dispatch by their numeric opcode. Names remain
         // diagnostic metadata; legacy synthetic aliases below keep their
@@ -3845,6 +3907,12 @@ impl Vm {
                 let value = self.pop_int()?;
                 self.push_value(Value::Int((value == 0) as i32));
             }
+            BpOpcode::Known { code: 0x40 | 0x41, .. }
+                if self.native_abi_profile == NativeAbiProfile::WaveMaster =>
+            {
+                let angle = self.pop_int()?;
+                self.push_value(Value::Int(native_version::wave_master_trig(angle, code == 0x41)));
+            }
             BpOpcode::Known { code: 0x40, .. } => {
                 let false_value = self.pop_value()?;
                 let true_value = self.pop_value()?;
@@ -4320,9 +4388,17 @@ impl Vm {
                 } else if (code, id) == (0x80, 0x30) {
                     self.sys80_30_read_file_bytes(api)?
                 } else if (code, id) == (0x80, 0x31) {
-                    self.sys80_31_read_file_range(api)?
+                    if self.native_abi_profile == NativeAbiProfile::WaveMaster {
+                        self.sys80_32_write_file(api)?
+                    } else {
+                        self.sys80_31_read_file_range(api)?
+                    }
                 } else if (code, id) == (0x80, 0x32) {
-                    self.sys80_32_write_file(api)?
+                    if self.native_abi_profile == NativeAbiProfile::WaveMaster {
+                        self.sys80_33_delete_file(api)?
+                    } else {
+                        self.sys80_32_write_file(api)?
+                    }
                 } else if (code, id) == (0x80, 0x34) {
                     self.sys80_34_file_exists(api)?
                 } else if (code, id) == (0x80, 0x35) {
@@ -4339,9 +4415,11 @@ impl Vm {
                 } else if (code, id) == (0x80, 0x3f) {
                     self.sys80_3f_find_media(api)?
                 } else if (code, id) == (0x80, 0x45) {
-                    // The target table points at __RTC_NumErrors, but the
-                    // dispatch ABI exposes no result; this selector is a
-                    // BP-visible no-op in the shipped release image.
+                    // Build 265.5 returns scheduler status 1 to end this thread.
+                    // The later release handler is a no-op.
+                    if self.native_abi_profile == NativeAbiProfile::WaveMaster {
+                        self.halted = true;
+                    }
                     Value::None
                 } else if (code, id) == (0x80, 0x50) {
                     // sub_489B30 stores dword_507688 and returns interpreter
@@ -7134,6 +7212,14 @@ impl Vm {
         native_abi::lookup_profile(self.native_abi_profile,group,id).map(|a|a.installs_procedure).unwrap_or_else(||native_abi::installs_procedure(group,id))
     }
     fn effective_strict_support(&self,opcode:NativeOpcode)->bool {
+        if self.native_abi_profile == NativeAbiProfile::WaveMaster
+            && matches!(
+                (opcode.group, opcode.id),
+                (0x80, 0x4c | 0x4d | 0xff) | (0x90, 0x77 | 0x8a | 0x8c..=0x8e)
+            )
+        {
+            return true;
+        }
         if (opcode.group, opcode.id) == (0xb0, 0xc5)
             && self.native_abi_profile.supports_charset_font_enumeration()
         {
@@ -9337,7 +9423,8 @@ impl Vm {
         Ok(Value::Int(received as i32))
     }
 
-    /// System80:0x4C — invoke the target thread callback with three values.
+    /// Invoke the target thread callback with three values (WaveMaster
+    /// Sys80:4D and later Sys80:4C).
     ///
     /// Target evidence: `BPThread_InvokeCallback` at 0x00445230 reads the
     /// callback object at `CThread+0x58`. The immediate output reports whether
@@ -9345,11 +9432,17 @@ impl Vm {
     ///
     /// BP push order: `[thread_or_program, arg1, arg2, arg3]`; native pop
     /// order: `arg3`, `arg2`, `arg1`, `thread_or_program`.
-    fn sys80_4c_invoke_thread_callback(&mut self, trace_events: bool) -> VmResult<Value> {
+    fn invoke_thread_callback(&mut self, trace_events: bool) -> VmResult<Value> {
         let arg3 = self.pop_value()?;
         let arg2 = self.pop_value()?;
         let arg1 = self.pop_value()?;
         let thread_or_program = self.pop_value()?;
+        if self.native_abi_profile == NativeAbiProfile::WaveMaster {
+            let thread_id = thread_or_program.as_i32();
+            if thread_id != MAIN_THREAD_ID && !self.native_thread_exists(thread_id) {
+                return Err(VmError::Runtime(format!("Invalid thread handle {thread_id}")));
+            }
+        }
         let active = self.post_async_program_callback(
             thread_or_program.clone(),
             [arg1.clone(), arg2.clone(), arg3.clone()],
@@ -9436,13 +9529,14 @@ impl Vm {
         let range = self.resolve_write_range(ptr, 512)?;
         self.memory[range].fill(0);
         self.clear_shadow_values(ptr, 512);
-        self.write_int(ptr, 2, record.values[0] as u32)?;
-        for index in 1..9 {
-            self.write_int(
-                ptr + 64 + (index as u32 - 1) * 4,
-                2,
-                record.values[index] as u32,
-            )?;
+        let number_offset = if self.native_abi_profile == NativeAbiProfile::WaveMaster {
+            0
+        } else {
+            self.write_int(ptr, 2, record.values[0] as u32)?;
+            64
+        };
+        for (index, &value) in record.values[1..].iter().enumerate() {
+            self.write_int(ptr + number_offset + index as u32 * 4, 2, value as u32)?;
         }
         self.write_guest_string(ptr + 160, &record.short_text[0])?;
         self.write_guest_string(ptr + 192, &record.short_text[1])?;
@@ -9481,10 +9575,16 @@ impl Vm {
         let short2 = self.pop_guest_string()?;
         let short1 = self.pop_guest_string()?;
         let mut popped = [0i32; 9];
-        for value in &mut popped {
+        // 413710 stores eight consecutive DWORDs. The slot at index zero
+        // is reserved for the extra field in the later record layout.
+        let values = if self.native_abi_profile == NativeAbiProfile::WaveMaster {
+            &mut popped[1..]
+        } else {
+            &mut popped[..]
+        };
+        for value in values.iter_mut().rev() {
             *value = self.pop_int()?;
         }
-        popped.reverse();
         let record = system80_state::StructuredHistoryRecord {
             values: popped,
             short_text: [short1, short2, short3],
@@ -9510,6 +9610,9 @@ impl Vm {
                 .and_then(|shared| shared.history.newest(index))
         });
         let Some(record) = record else {
+            if self.native_abi_profile == NativeAbiProfile::WaveMaster {
+                return Ok(Value::Int(0));
+            }
             return Err(VmError::Runtime(format!(
                 "無効なヒストリインデックス [ {index} ] が指定されました"
             )));
@@ -10903,35 +11006,7 @@ impl Vm {
                 // zero-terminated DWORD descriptor array. It sums
                 // dword_518CA4[6 * descriptor] for every entry without
                 // consuming the input state.
-                let descriptors = self.pop_ptr()?;
-                let mut total = 0i32;
-                if descriptors != 0 {
-                    let start = self.memory_addr(descriptors) as usize;
-                    if start >= self.memory.len() {
-                        return Err(VmError::MemoryOutOfBounds {
-                            addr: self.memory_addr(descriptors),
-                            size: 4,
-                        });
-                    }
-                    let max_entries = (self.memory.len() - start) / 4;
-                    let mut terminated = false;
-                    for index in 0..max_entries {
-                        let descriptor = self
-                            .read_int(descriptors.wrapping_add((index as u32).wrapping_mul(4)), 2)?
-                            as i32;
-                        if descriptor == 0 {
-                            terminated = true;
-                            break;
-                        }
-                        total = total.wrapping_add(api.peek_input_state(descriptor));
-                    }
-                    if !terminated {
-                        return Err(VmError::Runtime(
-                            "Sys80:12 input descriptor array is not zero terminated".into(),
-                        ));
-                    }
-                }
-                Value::Int(total)
+                Value::Int(self.sum_input_descriptor_counts(api)?)
             }
             (0x80, 0x10) => {
                 let value = self.pop_int()?;
@@ -11420,8 +11495,10 @@ impl Vm {
             (0x80, 0x45) => Value::None,
             (0x80, 0x80) => {
                 let result = self.load_global_user_data(api)?;
-                self.push_value(Value::Int(result.window_x));
-                self.push_value(Value::Int(result.window_y));
+                if self.native_abi_profile != NativeAbiProfile::WaveMaster {
+                    self.push_value(Value::Int(result.window_x));
+                    self.push_value(Value::Int(result.window_y));
+                }
                 Value::Int(result.status)
             }
             (0x80, 0x81) => Value::Int(i32::from(self.save_global_user_data(api))),
@@ -11775,7 +11852,12 @@ impl Vm {
                 // initial folder, the 1003 and 1002 outputs, and the output
                 // folder buffer; outputs are written only on OK.
                 let caption = self.pop_nullable_string()?.unwrap_or_default();
-                let default_subfolder = self.pop_string_lossy()?;
+                let default_subfolder = if self.native_abi_profile == NativeAbiProfile::WaveMaster {
+                    // 416270 takes the title directly after the two option values.
+                    String::new()
+                } else {
+                    self.pop_string_lossy()?
+                };
                 let option_value2 = self.pop_int()?;
                 let option_value1 = self.pop_int()?;
                 let initial_text = self.pop_string_lossy()?;
@@ -11797,6 +11879,18 @@ impl Vm {
                 } else {
                     Value::Int(0)
                 }
+            }
+            (0x80, 0xf1) if self.native_abi_profile == NativeAbiProfile::WaveMaster => {
+                let selected = self.pop_int()?;
+                let full = self.pop_nullable_string()?;
+                let standard = self.pop_nullable_string()?;
+                let minimal = self.pop_nullable_string()?;
+                let prompt = self.pop_string_lossy()?;
+                Value::Int(api.choose_wave_master_install_type(
+                    &prompt,
+                    &[minimal, standard, full],
+                    selected,
+                ))
             }
             (0x80, 0xf1) => {
                 let mode2 = self.pop_int()?;
@@ -11923,6 +12017,9 @@ impl Vm {
                     &target,
                 )))
             }
+            (0x80, 0xf8) if self.native_abi_profile == NativeAbiProfile::WaveMaster => {
+                self.read_install_path_file(|name| api.read_wave_master_install_marker(name))?
+            }
             (0x80, 0xf8) => {
                 let product = self.pop_string_lossy()?;
                 let vendor = self.pop_string_lossy()?;
@@ -11934,6 +12031,13 @@ impl Vm {
                     Value::Int(0)
                 }
             }
+            (0x80, 0xf9) if self.native_abi_profile == NativeAbiProfile::WaveMaster => {
+                let output = self.pop_ptr()?;
+                if let Some(path) = api.wave_master_install_state_dir() {
+                    self.write_c_string(output, &path)?;
+                }
+                Value::None
+            }
             (0x80, 0xf9) => {
                 let product = self.pop_string_lossy()?;
                 let vendor = self.pop_string_lossy()?;
@@ -11941,31 +12045,7 @@ impl Vm {
                     api.delete_installed_registry_key(&vendor, &product),
                 ))
             }
-            (0x80, 0xfa) => {
-                let file_name = self.pop_string_lossy()?;
-                let output = self.pop_ptr()?;
-                let Some(windows_directory) = api.special_folder_path(0) else {
-                    return Ok(Some(Value::Int(0)));
-                };
-                // sub_472000: "%s\\%s" of the Windows directory and the name;
-                // the whole file is read into the output, and only a file
-                // ending in "\\" NUL has that backslash cleared and gives 1.
-                let path = format!("{windows_directory}\\{file_name}");
-                let Some(mut bytes) = api.read_user_file_bytes(&path) else {
-                    return Ok(Some(Value::Int(0)));
-                };
-                let terminated = bytes.len() >= 2
-                    && bytes[bytes.len() - 2] == b'\\'
-                    && bytes[bytes.len() - 1] == 0;
-                if terminated {
-                    let trailing_slash = bytes.len() - 2;
-                    bytes[trailing_slash] = 0;
-                }
-                let range = self.resolve_write_range(output, bytes.len())?;
-                self.memory[range].copy_from_slice(&bytes);
-                self.clear_shadow_values(output, bytes.len());
-                Value::Int(i32::from(terminated))
-            }
+            (0x80, 0xfa) => self.read_windows_install_path(api)?,
             (0x80, 0xfb) => {
                 let output = self.pop_ptr()?;
                 if let Some(path) = api.special_folder_path(0) {
@@ -18459,6 +18539,154 @@ mod tests {
         assert_eq!(report.stop_reason, VmStopReason::Completed);
         assert_eq!(vm.stack, [Value::Int(0)]);
         assert_eq!(vm.read_int(destination, 2).unwrap(), 9);
+    }
+
+    #[test]
+    fn wave_master_trigonometry_uses_fixed_point_degrees() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::WaveMaster);
+        let mut api = SchedulingApi::default();
+        let program = ethornell_script::parse_bp_program_profile(
+            None,
+            &[0x40, 0x41],
+            NativeAbiProfile::WaveMaster,
+        );
+        assert!(matches!(program.instructions[0].opcode, BpOpcode::Known { name: "sin_fixed", .. }));
+        assert!(matches!(program.instructions[1].opcode, BpOpcode::Known { name: "cos_fixed", .. }));
+        for (instruction, angle, expected) in [
+            (&program.instructions[0], -90, -65_536),
+            (&program.instructions[0], 45, 46_340),
+            (&program.instructions[0], 150, 32_768),
+            (&program.instructions[0], 390, 32_767),
+            (&program.instructions[1], 0, 65_536),
+            (&program.instructions[1], 90, 0),
+        ] {
+            vm.stack = vec![Value::Int(angle * 65_536)];
+            vm.dispatch(instruction, &mut api).unwrap();
+            assert_eq!(vm.stack, [Value::Int(expected)]);
+        }
+    }
+
+    #[test]
+    fn wave_master_thread_handle_and_callback_follow_original_stack_contracts() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::WaveMaster);
+        let mut api = SchedulingApi::default();
+        let handle = test_instruction(0, 0x80, "sys1", vec![0x80, 0x4c], Vec::new());
+        vm.dispatch(&handle, &mut api).unwrap();
+        assert_eq!(vm.stack, [Value::Int(vm.thread.thread_id())]);
+
+        let invoke = test_instruction(0, 0x80, "sys1", vec![0x80, 0x4d], Vec::new());
+        install_wait_timing_ex(&mut vm, 1_000, 0, 0);
+        assert!(vm.thread.current_procedure().is_some());
+        let payload = [Value::Int(7), Value::Int(8), Value::Int(9)];
+        vm.stack = vec![Value::Int(vm.thread.thread_id())];
+        vm.stack.extend(payload.clone());
+        vm.dispatch(&invoke, &mut api).unwrap();
+        assert_eq!(vm.stack, [Value::Int(1)]);
+        assert_eq!(vm.thread.pop_procedure_callback(), Some(payload));
+
+        vm.stack = [999, 7, 8, 9].map(Value::Int).to_vec();
+        assert!(vm.dispatch(&invoke, &mut api).is_err());
+    }
+
+    #[test]
+    fn wave_master_265_5_preserves_system_stack_contracts() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::WaveMaster);
+        let mut api = SchedulingApi::default();
+        let mut call = |vm: &mut Vm, id| {
+            let op = test_instruction(0, 0x80, "sys1", vec![0x80, id], Vec::new());
+            vm.dispatch(&op, &mut api).unwrap();
+        };
+
+        vm.stack = vec![Value::Int(77), Value::Int(1)];
+        call(&mut vm, 0x11);
+        assert_eq!(vm.stack, [Value::Int(77)]);
+
+        vm.stack.push(Value::Int(1));
+        call(&mut vm, 0x00);
+        vm.stack.push(Value::Int(0x8000 + 100));
+        call(&mut vm, 0x02);
+        call(&mut vm, 0x01);
+        assert_eq!(vm.stack, [Value::Int(77), Value::Int(41), Value::Int(18467)]);
+
+        vm.stack = vec![Value::Int(77), Value::Int(20)];
+        call(&mut vm, 0x59);
+        assert_eq!(vm.stack, [Value::Int(77)]);
+        assert_eq!(vm.thread.deadline_tick(), 20);
+
+        call(&mut vm, 0x80);
+        assert_eq!(vm.stack, [Value::Int(77), Value::Int(1)]);
+        call(&mut vm, 0x45);
+        assert!(vm.halted);
+        assert_eq!(api.input_latched_state, Some(1));
+    }
+
+    #[test]
+    fn wave_master_265_5_returns_only_the_input_descriptor_sum() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::WaveMaster);
+        let mut api = SchedulingApi::default();
+        api.input_descriptor_states.extend([(11, 3), (17, 7)]);
+        let descriptors = 0x2a00;
+        vm.write_int(descriptors, 2, 11).unwrap();
+        vm.write_int(descriptors + 4, 2, 17).unwrap();
+        vm.write_int(descriptors + 8, 2, 0).unwrap();
+        let op = test_instruction(0, 0x80, "sys1", vec![0x80, 0x14], Vec::new());
+        vm.stack = vec![Value::Int(77), Value::Ptr(descriptors)];
+        vm.dispatch(&op, &mut api).unwrap();
+        assert_eq!(vm.stack, [Value::Int(77), Value::Int(10)]);
+        assert_eq!(api.input_master_gate, None);
+    }
+
+    #[test]
+    fn wave_master_265_5_routes_file_selectors_to_write_and_delete() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::WaveMaster);
+        let mut writer = WriteFileApi { success: true, ..Default::default() };
+        let write = test_instruction(0, 0x80, "sys1", vec![0x80, 0x31], Vec::new());
+        let bytes = vm.alloc_heap(4);
+        let range = vm.resolve_write_range(bytes, 4).unwrap();
+        vm.memory[range].copy_from_slice(b"test");
+        vm.stack = vec![Value::Int(77), Value::Str("slot.dat".into()), Value::Ptr(bytes), Value::Int(4)];
+        vm.dispatch(&write, &mut writer).unwrap();
+        assert_eq!(vm.stack, [Value::Int(77), Value::Int(1)]);
+        assert_eq!(writer.writes[0].1, b"test");
+
+        let mut files = ResourceSearchApi::default();
+        let delete = test_instruction(0, 0x80, "sys1", vec![0x80, 0x32], Vec::new());
+        vm.stack = vec![Value::Int(77), Value::Str("save".into()), Value::Str("slot.dat".into())];
+        vm.dispatch(&delete, &mut files).unwrap();
+        assert_eq!(vm.stack, [Value::Int(77), Value::Int(1)]);
+        assert_eq!(files.deleted, [(String::new(), "save\\slot.dat".into())]);
+    }
+
+    #[test]
+    fn wave_master_265_5_writes_its_original_history_layout() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::WaveMaster);
+        let mut api = SchedulingApi::default();
+        let mut call = |vm: &mut Vm, id| {
+            let op = test_instruction(0, 0x80, "sys1", vec![0x80, id], Vec::new());
+            vm.dispatch(&op, &mut api).unwrap();
+        };
+        vm.stack = vec![Value::Int(2)];
+        call(&mut vm, 0x90);
+        vm.stack = (11..=18).map(Value::Int).collect();
+        vm.stack.extend(["arc", "file", "name", "line"].map(|s| Value::Str(s.into())));
+        call(&mut vm, 0x94);
+        assert!(vm.stack.is_empty());
+
+        let dest = 0x2a00;
+        vm.stack = vec![Value::Ptr(dest), Value::Int(0)];
+        call(&mut vm, 0x95);
+        assert_eq!(vm.stack, [Value::Int(1)]);
+        for (offset, value) in (0..32).step_by(4).zip(11..=18) {
+            assert_eq!(vm.read_int(dest + offset, 2).unwrap(), value);
+        }
+        assert_eq!(vm.read_int(dest + 64, 2).unwrap(), 0);
+        assert_eq!(vm.read_c_string(dest + 256).unwrap(), "line");
     }
 
     #[test]

@@ -80,7 +80,12 @@ impl Vm {
                         "Sys80_59_SetAndQueryThreadTimer"
                     );
                 }
-                Ok(Some(Value::Int(i32::from(active))))
+                let result = if self.native_abi_profile == crate::NativeAbiProfile::WaveMaster {
+                    Value::None
+                } else {
+                    Value::Int(i32::from(active))
+                };
+                Ok(Some(result))
             }
             opcodes::SYS_WAIT_THREAD_TIMER => {
                 let call = self.scheduler_call_frame(opcode)?;

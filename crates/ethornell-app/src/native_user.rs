@@ -1017,6 +1017,22 @@ impl RuntimeTraceApi {
         Ok(dialog.events.pop_front())
     }
 
+    pub(super) fn present_native_information(&mut self, title: String, message: String) {
+        if self.native_dialog_presentation {
+            let _ = host_dialog::show_message(
+                host_dialog::MessageDialogKind::Information,
+                &title,
+                &message,
+                true,
+            );
+            self.clear_native_input_records();
+        } else {
+            tracing::warn!(%title, %message, "Native message awaiting confirmation");
+            self.native_user.begin_blocking_message(title, message);
+            self.frame_yield_requested = true;
+        }
+    }
+
     pub(super) fn dispatch_native_user(
         &mut self,
         call: &mut ethornell_vm::NativeCallFrame,
@@ -1524,24 +1540,7 @@ impl RuntimeTraceApi {
                 tracing::info!(title = %title, message = %message, "UserMessage");
                 self.native_user
                     .record_dialog(0x80, &[ethornell_vm::Value::Str(message.clone())]);
-                if self.native_dialog_presentation {
-                    let _ = host_dialog::show_message(
-                        host_dialog::MessageDialogKind::Information,
-                        &title,
-                        &message,
-                        true,
-                    );
-                    // sub_46BC80 clears the input records after MessageBoxA.
-                    self.clear_native_input_records();
-                } else {
-                    tracing::warn!(
-                        title = %title,
-                        message = %message,
-                        "native message awaiting confirmation; send Enter or a mouse release to continue"
-                    );
-                    self.native_user.begin_blocking_message(title, message);
-                    self.frame_yield_requested = true;
-                }
+                self.present_native_information(title, message);
                 ethornell_vm::Value::None
             }
             0x81 => {

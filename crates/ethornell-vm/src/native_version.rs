@@ -2,6 +2,26 @@
 //! Their buffers belong to checked BP memory; no host pointer escapes.
 use crate::*;
 
+pub(super) fn wave_master_trig(angle: i32, cosine: bool) -> i32 {
+    const FIXED_ONE: i32 = 65_536;
+    // 417890/4178D0 multiply the 16.16 angle by a constant slightly below
+    // the exact radians conversion. Preserve that bias at half-height
+    // crossings where f64 rounds away the x87 difference before truncation.
+    if angle % FIXED_ONE == 0 {
+        let phase = (angle / FIXED_ONE + if cosine { 90 } else { 0 }).rem_euclid(360);
+        match phase {
+            30 => return 32_768 - i32::from(angle > 0),
+            150 => return 32_768 - i32::from(angle < 0),
+            210 => return -32_768 + i32::from(angle > 0),
+            330 => return -32_768 + i32::from(angle < 0),
+            _ => {}
+        }
+    }
+    let radians = f64::from(angle) * 2.663161090079238e-7;
+    let value = if cosine { radians.cos() } else { radians.sin() };
+    (value * f64::from(FIXED_ONE)) as i32
+}
+
 impl Vm {
     /// FE1B0/BCA40 recognize self-describing compressed inputs before
     /// consulting the caller's byte count. In particular count=0 is valid
@@ -39,6 +59,33 @@ impl Vm {
         trace_events: bool,
     ) -> VmResult<Option<Value>> {
         if self.native_abi_profile == NativeAbiProfile::WaveMaster {
+            if (code, id) == (0x90, 0x76) {
+                // 4192F0 -> 411080 takes a BM map with a 16-byte header.
+                let pointer = self.pop_ptr()?;
+                let object = self.pop_int()?;
+                self.resolve_range(pointer, 16)?;
+                let width = self.read_int(pointer, 1)?;
+                let height = self.read_int(pointer + 2, 1)?;
+                let element_size = self.read_int(pointer + 4, 1)?;
+                let count = width
+                    .checked_mul(height)
+                    .filter(|&n| n != 0 && element_size == 2)
+                    .ok_or_else(|| VmError::Runtime("Invalid BM map dimensions or element size".into()))?;
+                let size = (count as usize)
+                    .checked_mul(2)
+                    .ok_or_else(|| VmError::Runtime("BM map size overflow".into()))?;
+                let range = self.resolve_range(pointer + 16, size)?;
+                let tiles = self.memory[range]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|bytes| u16::from_le_bytes(*bytes))
+                    .collect::<Vec<_>>();
+                if !api.upload_map_tile_data(object, width, height, &tiles) {
+                    return Err(VmError::Runtime("BM map does not fit the map view".into()));
+                }
+                return Ok(Some(Value::None));
+            }
             // These WaveMaster calls have equivalents under later selectors.
             let equivalent = match (code, id) {
                 (0x90, 0x19) => Some((0x92, 0x1c)),
@@ -48,6 +95,7 @@ impl Vm {
                 (0x90, 0x87) => Some((0x91, 0x88)),
                 (0x90, 0x8a) => Some((0x91, 0x89)),
                 (0x90, 0x8c) => Some((0x92, 0x8e)),
+                (0x90, 0x8e) => Some((0x91, 0x8d)),
                 _ => None,
             };
             if let Some((group, target)) = equivalent {
@@ -58,7 +106,8 @@ impl Vm {
                     args[3] = Value::Str(self.value_as_string_lossy(args[3].clone())?);
                 }
                 let mut call = NativeCallFrame::new(NativeOpcode { group, id: target }, args);
-                return api.call_graph(&mut call).map(Some);
+                let result = api.call_graph(&mut call)?;
+                return Ok(Some(self.settle_native_call_outputs(code, id, &mut call.into_args(), result)));
             }
         }
         Ok(match (code, id) {

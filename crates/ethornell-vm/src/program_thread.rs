@@ -107,8 +107,18 @@ impl Vm {
                 self.sys80_4a_enqueue_message_array(trace_events)?
             }
             opcodes::SYS_DEQUEUE_MESSAGE_ARRAY => self.sys80_4b_dequeue_message_array()?,
+            opcodes::SYS_INVOKE_THREAD_CALLBACK
+                if self.native_abi_profile == crate::NativeAbiProfile::WaveMaster =>
+            {
+                Value::Int(self.thread.thread_id())
+            }
             opcodes::SYS_INVOKE_THREAD_CALLBACK => {
-                self.sys80_4c_invoke_thread_callback(trace_events)?
+                self.invoke_thread_callback(trace_events)?
+            }
+            NativeOpcode { group: 0x80, id: 0x4d }
+                if self.native_abi_profile == crate::NativeAbiProfile::WaveMaster =>
+            {
+                self.invoke_thread_callback(trace_events)?
             }
             _ => return Ok(None),
         };

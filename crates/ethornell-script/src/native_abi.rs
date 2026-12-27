@@ -24,7 +24,7 @@ pub struct NativeCallAbi {
 pub enum NativeAbiProfile {
     #[default]
     Tayutama,
-    /// Early BGI 1.00 runtime with the WaveMaster sound engine.
+    /// BGI 1.00 build 265.5 with the WaveMaster sound engine.
     WaveMaster,
     Amachoco,
     Anipani,
@@ -89,26 +89,7 @@ impl NativeAbiProfile {
 
 pub fn lookup_profile(profile: NativeAbiProfile, group:u8, id:u16)->Option<NativeCallAbi> {
     if profile == NativeAbiProfile::WaveMaster {
-        let (argc, stack_outputs) = match (group, id) {
-            (0x80, 0x1a) => (2, 1),
-            (0x80, 0x1b | 0x1c) => (1, 1),
-            (0x80, 0x62 | 0x64) => (1, 0),
-            (0x80, 0x70) => (0, 0),
-            (0x80, 0xfc) => (0, 1),
-            (0x90, 0x19) => (10, 1),
-            (0x90, 0x43) => (8, 0),
-            (0x90, 0x44 | 0x56 | 0x8a) | (0xa0, 0x11) => (2, 0),
-            (0x90, 0x8c) => (1, 0),
-            (0x90, 0xb1) => (3, 0),
-            (0x90, 0x55 | 0x87) => (7, 0),
-            _ => return lookup_profile(NativeAbiProfile::Tayutama, group, id),
-        };
-        return Some(NativeCallAbi {
-            argc,
-            stack_outputs,
-            installs_procedure: false,
-            raw_descriptor_bit8: stack_outputs != 0,
-        });
+        return lookup_wave_master_265_5(group, id);
     }
     if matches!(profile, NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused) {
         let extension = match (group,id) {
@@ -238,6 +219,97 @@ pub fn lookup_profile(profile: NativeAbiProfile, group:u8, id:u16)->Option<Nativ
         return Some(NativeCallAbi {argc,stack_outputs,installs_procedure:false,raw_descriptor_bit8:stack_outputs!=0});
     }
     lookup(group,id)
+}
+
+// The dispatch tables at 436968, 434F94 and 43634C in BGI 1.00 build 265.5.
+// These are the normal immediate stack effects. A native procedure can
+// write additional results after its handler returns.
+fn lookup_wave_master_265_5(group: u8, id: u16) -> Option<NativeCallAbi> {
+    let (argc, stack_outputs, installs_procedure) = match group {
+        0x80 => match id {
+            0x00 | 0x0c | 0x10 | 0x11 | 0x12 | 0x18 | 0x19 | 0x50 | 0x58 | 0x59
+            | 0x62 | 0x64 | 0x68 | 0x6c | 0x74 | 0x90 | 0xf9 | 0xff => (1, 0, false),
+            0x01 | 0x04 | 0x17 | 0x38 | 0x39 | 0x41 | 0x4c | 0x61 | 0x80 | 0x81
+            | 0x91 | 0xf7 | 0xfc => (0, 1, false),
+            0x02 | 0x14 | 0x1b | 0x1c | 0x20 | 0x21 | 0x3e | 0x49 | 0x79 | 0x7b
+            | 0x84 | 0x85 | 0x99 | 0xa0 | 0xb1 | 0xb5 => (1, 1, false),
+            0x08 => (0, 2, false),
+            0x13 | 0x16 | 0x45 | 0x5f | 0x69 | 0x6a | 0x70 | 0x98 => (0, 0, false),
+            0x1a | 0x32 | 0x34 | 0x35 | 0x40 | 0x7a | 0x88 | 0x95 | 0xb0 | 0xb6
+            | 0xf4 | 0xf8 => (2, 1, false),
+            0x30 | 0x31 | 0x3c | 0x3f | 0x89 | 0x8b | 0x9d => (3, 1, false),
+            0x44 | 0xf1 => (5, 1, false),
+            0x48 | 0x6b | 0x78 | 0x9c | 0xa1 => (2, 0, false),
+            0x4d | 0x8a | 0xe0 => (4, 1, false),
+            0x54 => (1, 0, true),
+            0x5a => (0, 1, true),
+            0x5c => (3, 0, true),
+            0x60 | 0x82 | 0x83 | 0xe1 => (3, 0, false),
+            0x94 => (12, 0, false),
+            0xb4 => (2, 0, true),
+            0xf0 => (7, 1, false),
+            0xf2 => (11, 1, false),
+            0xf3 => (8, 1, false),
+            _ => return None,
+        },
+        0x90 => match id {
+            0x00 | 0x01 | 0x02 | 0x04 | 0x08 | 0x09 | 0x0d | 0x1f | 0x40 | 0x51
+            | 0x61 | 0x71 | 0x81 | 0x8c | 0x94 | 0x99 | 0x9a | 0x9c | 0xa5 | 0xd1
+            | 0xde | 0xdf | 0xe1 | 0xfa | 0xfb => (1, 0, false),
+            0x0a | 0x0c | 0x13 | 0x1c | 0x30 | 0x31 | 0x32 | 0x44 | 0x54 | 0x56
+            | 0x64 | 0x74 | 0x76 | 0x84 | 0x8a | 0x95 | 0x96 | 0x98 | 0xa4 | 0xd4
+            | 0xdc | 0xe4 | 0xe9 => (2, 0, false),
+            0x10 | 0x41 | 0x9d | 0xb1 | 0xd5 | 0xd6 | 0xd8 | 0xd9 => (3, 0, false),
+            0x11 | 0x65 | 0x86 | 0xe5 | 0xe8 => (4, 0, false),
+            0x12 | 0xd0 | 0xfd => (1, 1, false),
+            0x17 | 0x80 => (2, 1, false),
+            0x18 | 0x42 | 0x8d | 0xa1 => (6, 0, false),
+            0x19 => (10, 1, false),
+            0x20 | 0x90 => (6, 0, true),
+            0x21 => (9, 0, true),
+            0x43 => (8, 0, false),
+            0x50 | 0x60 | 0xdb | 0xe0 | 0xf2 | 0xfc => (0, 1, false),
+            0x55 | 0x75 | 0x85 | 0x87 => (7, 0, false),
+            0x70 => (3, 1, false),
+            0x77 | 0x88 => (5, 0, false),
+            0x8e => (1, 3, false),
+            0xa0 => (8, 0, true),
+            0xa2 | 0xa3 => (14, 0, true),
+            0xb0 => (7, 0, true),
+            0xd7 => (1, 2, false),
+            0xf0 => (5, 1, false),
+            0xf1 | 0xf8 => (0, 0, false),
+            _ => return None,
+        },
+        0xa0 => match id {
+            0x00 => (0, 1, false),
+            0x08 | 0x09 | 0x11 | 0x18 | 0x19 => (2, 0, false),
+            0x10 | 0x14 | 0x20 => (3, 0, false),
+            0x24 => (3, 1, false),
+            0x25 => (1, 0, false),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(NativeCallAbi {
+        argc,
+        stack_outputs,
+        installs_procedure,
+        raw_descriptor_bit8: stack_outputs != 0 || installs_procedure,
+    })
+}
+
+pub(crate) fn wave_master_call_name(group: u8, id: u16) -> Option<&'static str> {
+    match (group, id) {
+        (0x80, 0x4c) => Some("CurrentThreadId"),
+        (0x80, 0x4d) => Some("ProgramInvokeCallback"),
+        (0x80, 0xff) => Some("ShowNotice"),
+        (0x90, 0x76) => Some("GraphLoadMapData"),
+        (0x90, 0x77) => Some("GraphSetMapViewport"),
+        (0x90, 0x8d) => Some("GraphBlitWindowToBitmap"),
+        (0x90, 0x8e) => Some("GraphQueryWindowTextCursor"),
+        _ => None,
+    }
 }
 
 impl NativeCallAbi {

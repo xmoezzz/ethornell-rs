@@ -267,6 +267,55 @@ pub(super) fn replace_native_string(
 }
 
 impl Vm {
+    fn wave_master_install<A: SysApi>(&mut self, api: &mut A) -> VmResult<Value> {
+        // 41C8C0 -> 416380: one ordered file list and three parallel arrays
+        // describing how many files, which marker and which prompt belong to
+        // each volume. The final strings include Windows shell information.
+        let _initial_prompt = self.pop_nullable_string()?;
+        let path_file = self.pop_string_lossy()?;
+        let _windows_uninstaller = self.pop_nullable_string()?;
+        let product = self.pop_string_lossy()?;
+        let save_slots = self.pop_int()?.max(0) as u32;
+        let prompts = self.pop_ptr()?;
+        let markers = self.pop_ptr()?;
+        let counts = self.pop_ptr()?;
+        let volume_count = self.pop_int()?;
+        let files = self.pop_ptr()?;
+        let destination = self.pop_string_lossy()?;
+
+        if volume_count <= 0 || [files, counts, markers, prompts].contains(&0) {
+            return Ok(Value::Int(0));
+        }
+        let volume_count = volume_count as usize;
+        let Some(array_size) = volume_count.checked_mul(4) else {
+            return Ok(Value::Int(0));
+        };
+        for pointer in [counts, markers, prompts] {
+            self.resolve_range(pointer, array_size)?;
+        }
+        let allowed = (0..volume_count)
+            .map(|index| self.read_int(counts + index as u32 * 4, 2))
+            .collect::<VmResult<Vec<_>>>()?;
+        let Some(file_slots) = allowed.iter().try_fold(1usize, |sum, &count| {
+            sum.checked_add(usize::try_from(count as i32).ok()?)
+        }) else {
+            return Ok(Value::Int(0));
+        };
+        let files = self.read_zero_terminated_string_pointer_list(files, file_slots)?;
+        let markers = self.read_counted_string_pointer_list(markers, volume_count)?;
+        let prompts = self.read_counted_string_pointer_list(prompts, volume_count)?;
+        let mut files = files.into_iter();
+        let volumes = markers.into_iter().zip(prompts).zip(allowed)
+            .map(|((marker, prompt), count)| WaveMasterInstallVolume {
+                marker,
+                prompt,
+                files: files.by_ref().take(count as usize).collect(),
+            })
+            .collect();
+        let request = WaveMasterInstallRequest { destination, volumes, save_slots, product, path_file };
+        Ok(Value::Int(i32::from(api.run_wave_master_installer(&request))))
+    }
+
     pub(super) fn try_version_system<A: SysApi>(
         &mut self,
         api: &mut A,
@@ -275,6 +324,73 @@ impl Vm {
     ) -> VmResult<Option<Value>> {
         if self.native_abi_profile == NativeAbiProfile::WaveMaster && group == 0x80 {
             let result = match id {
+                // 41AFC0 uses one CRT draw and a 15-bit divisor.
+                0x02 => {
+                    let divisor = self.pop_int()? & 0x7fff;
+                    let random = self.rand_msvc_with_api(api);
+                    if divisor == 0 {
+                        return Err(VmError::Runtime("WaveMaster random divisor is zero".into()));
+                    }
+                    Some(Value::Int(random % divisor))
+                }
+                // 41B480 and 41B4D0 use the first 256 bytes of the
+                // engine's global script-data region.
+                0x38 | 0x39 => {
+                    let path = format!("{}Bgi.dat", self.resource_primary_root(api));
+                    let status = if id == 0x38 {
+                        if let Some(bytes) = api.read_user_file_bytes(&path)
+                            && let Some(settings) = bytes.get(..0x100)
+                        {
+                            self.memory[..0x100].copy_from_slice(settings);
+                            self.clear_shadow_values(0, settings.len());
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        api.write_file_bytes(&path, &self.global_bytes()[..0x100])
+                    };
+                    Some(Value::Int(i32::from(status)))
+                }
+                0xf2 => Some(self.wave_master_install(api)?),
+                0xf7 => Some(Value::Int(i32::from(api.shortcut_creation_available()))),
+                // 41E980, 41E9E0, 41EA00 and 41EAC0 share a keyed
+                // collection of insertion-ordered strings.
+                0x98 => {
+                    self.system80_shared.lock().expect("system80 state poisoned")
+                        .wave_master_text_lists.clear();
+                    Some(Value::None)
+                }
+                0x99 => {
+                    let key = self.pop_int()?;
+                    let shared = self.system80_shared.lock().expect("system80 state poisoned");
+                    let count = shared.wave_master_text_lists.get(&key).map_or(0, Vec::len);
+                    Some(Value::Int(count as i32))
+                }
+                0x9c => {
+                    let text = self.pop_guest_string()?;
+                    let key = self.pop_int()?;
+                    self.system80_shared.lock().expect("system80 state poisoned")
+                        .wave_master_text_lists.entry(key).or_default().push(text);
+                    Some(Value::None)
+                }
+                0x9d => {
+                    let index = self.pop_int()? as usize;
+                    let key = self.pop_int()?;
+                    let output = self.pop_ptr()?;
+                    let text = {
+                        let shared = self.system80_shared.lock().expect("system80 state poisoned");
+                        shared.wave_master_text_lists.get(&key).map(|list| list.get(index).cloned())
+                    };
+                    Some(match text {
+                        None => Value::Int(system80_state::NATIVE_NOT_FOUND),
+                        Some(None) => Value::Int(i32::MIN + 2),
+                        Some(Some(text)) => {
+                            self.write_guest_string(output, &text)?;
+                            Value::Int(0)
+                        }
+                    })
+                }
                 // 41BA70 accepts the five cursors supplied by the engine.
                 0x62 => {
                     let cursor = self.pop_int()?;
@@ -303,6 +419,15 @@ impl Vm {
                 }
                 // 41CBA0 pushes the constant zero returned by 421E80.
                 0xfc => Some(Value::Int(0)),
+                // 41CBC0 resolves one string and opens an information dialog.
+                0xff => {
+                    let message = self.pop_string_lossy()?;
+                    let mut call = NativeCallFrame::new(
+                        NativeOpcode { group, id },
+                        vec![Value::Str(message)],
+                    );
+                    Some(api.call_sys(&mut call)?)
+                }
                 _ => None,
             };
             if result.is_some() {

@@ -1830,7 +1830,21 @@ impl RuntimeTraceApi {
             _ => 0,
         };
         let defaults = &self.graph_defaults;
-        let (x, y) = if defaults.caret_mode == 1 {
+        let (x, y) = if self.bp_profile == ethornell_vm::NativeAbiProfile::WaveMaster {
+            if self.wave_master_caret_at_text_end {
+                (end.x, end.y)
+            } else if let (Some(surface), Some(&(width, height))) = (
+                self.graph_surfaces.get(&end.window),
+                frames[index].and_then(|frame| self.bitmap_dimensions.get(&frame)),
+            ) {
+                (
+                    surface.valid_right as f32 + 1.0 - width as f32,
+                    surface.valid_bottom as f32 + 1.0 - height as f32,
+                )
+            } else {
+                (end.x, end.y)
+            }
+        } else if defaults.caret_mode == 1 {
             (defaults.caret_x as f32, defaults.caret_y as f32)
         } else {
             // sub_42C680: the widest frame must fit before the valid

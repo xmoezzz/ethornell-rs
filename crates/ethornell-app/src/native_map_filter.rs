@@ -50,6 +50,20 @@ pub(super) fn blank(w: u32, h: u32) -> DecodedImage {
 }
 
 impl RuntimeTraceApi {
+    pub(super) fn initialize_native_map(&mut self, object: i32, grid: [u32; 4]) {
+        let [cols, rows, _, _] = grid;
+        let len = (cols as usize + 1) * (rows as usize + 1);
+        let map = self.native_maps.entry(object).or_default();
+        map.grid = Some(grid);
+        map.atlas = None;
+        map.viewport = None;
+        map.current = vec![u16::MAX; len];
+        map.desired = vec![0; len];
+        map.cache = None;
+        map.dirty = false;
+        self.graph_layers.remove(&object);
+    }
+
     pub(super) fn configure_native_map(
         &mut self,
         id: u16,
@@ -60,9 +74,9 @@ impl RuntimeTraceApi {
         // sub_47E210: priority, transparency, blend mode, bitmap checks
         // come before the map lookup.
         if id == 0x75 {
-            target_checks::priority(a[6])?;
+            target_checks::graph_priority(self.bp_profile, a[6])?;
             target_checks::effect_level(a[5])?;
-            target_checks::effect_mode(a[4])?;
+            target_checks::graph_effect_mode(self.bp_profile, a[4])?;
             target_checks::bitmap(a[3])?;
         }
         if self.display_tree.kind(object) != Some(NativeDisplayKind::Map) {
@@ -106,17 +120,11 @@ impl RuntimeTraceApi {
                 if cols == 0 || rows == 0 || cols > 1024 / cw || rows > 768 / ch {
                     return Err(err(format!("無効なビューサイズ [ {} , {} ] が指定されました", a[1], a[2])));
                 }
-                let map = self.native_maps.entry(object).or_default();
-                map.grid = Some([cols, rows, cw, ch]);
-                map.atlas = None;
-                map.viewport = None;
-                map.current = vec![u16::MAX; ((cols + 1) * (rows + 1)) as usize];
-                map.desired = vec![0; map.current.len()];
-                map.cache = None;
-                map.dirty = false;
-                self.graph_layers.remove(&object);
+                self.initialize_native_map(object, [cols, rows, cw, ch]);
             }
-            0x79 => {
+            0x77 | 0x79 => {
+                let wave_master = id == 0x77;
+                let wrap = !wave_master && a[5] != 0;
                 let map = self.native_maps.entry(object).or_default();
                 let invalid = || {
                     err(format!(
@@ -131,19 +139,29 @@ impl RuntimeTraceApi {
                     return Err(invalid());
                 };
                 let [sx, sy, ox, oy] = [a[1] as u32, a[2] as u32, a[3] as u32, a[4] as u32];
-                if sx >= *sw || sy >= *sh || ox >= cw || oy >= ch {
+                let map_size_valid = if wave_master {
+                    // 406EE0 requires a complete source grid including the
+                    // trailing row and column used by the intra-tile offsets.
+                    sx.checked_add(cols + 1).is_some_and(|end| end <= *sw)
+                        && sy.checked_add(rows + 1).is_some_and(|end| end <= *sh)
+                        && ox <= cw
+                        && oy <= ch
+                } else {
+                    sx < *sw && sy < *sh && ox < cw && oy < ch
+                };
+                if !map_size_valid {
                     return Err(invalid());
                 }
                 // Wrap is consulted only when the source cell changes. Changing
                 // it alone preserves the old cached secondary grid (4240A0).
                 if map.viewport.is_none_or(|v| v[0] != sx || v[1] != sy) {
-                    if a[5] == 0 {
+                    if !wrap {
                         map.desired.fill(u16::MAX);
                     }
                     for y in 0..=rows {
                         let mut yy = sy + y;
                         if yy >= *sh {
-                            if a[5] == 0 {
+                            if !wrap {
                                 break;
                             }
                             yy %= *sh;
@@ -151,7 +169,7 @@ impl RuntimeTraceApi {
                         for x in 0..=cols {
                             let mut xx = sx + x;
                             if xx >= *sw {
-                                if a[5] == 0 {
+                                if !wrap {
                                     break;
                                 }
                                 xx %= *sw;
@@ -203,6 +221,11 @@ impl RuntimeTraceApi {
             return false;
         }
         let map = self.native_maps.entry(object).or_default();
+        if self.bp_profile == ethornell_vm::NativeAbiProfile::WaveMaster
+            && map.grid.is_none_or(|[cols, rows, _, _]| width <= cols || height <= rows)
+        {
+            return false;
+        }
         map.source = Some(([width, height], tiles.to_vec()));
         map.viewport = None;
         for (current, desired) in map.current.iter_mut().zip(&map.desired) {
@@ -343,7 +366,7 @@ impl RuntimeTraceApi {
         } else {
             (a[1], a[2], a[3], a[4], a[5], a[6])
         };
-        target_checks::priority(priority)?;
+        target_checks::graph_priority(self.bp_profile, priority)?;
         target_checks::effect_level(alpha)?;
         if self.display_tree.kind(object) != Some(NativeDisplayKind::Filter) {
             return Err(err("無効なフィルターハンドルが指定されました".into()));

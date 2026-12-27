@@ -50,6 +50,11 @@ impl RuntimeTraceApi {
         }
 
         let value = match id {
+            0xff if self.bp_profile == ethornell_vm::NativeAbiProfile::WaveMaster => {
+                let message = pop_string_value(stack).unwrap_or_default();
+                self.present_native_information("通知".into(), message);
+                ethornell_vm::Value::None
+            }
             // sub_49A240 is the WM_ACTIVATE/minimize latch.
             0x0E => ethornell_vm::Value::Int(i32::from(self.window_minimize_latch)),
             0x1D => {

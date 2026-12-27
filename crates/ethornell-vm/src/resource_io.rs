@@ -208,16 +208,21 @@ impl Vm {
                 "指定されたファイル名 [ {file} ] は95文字を超えています"
             )));
         }
-        // Only the primary root holds indexed archives on portable hosts; a
-        // media root found by Sys80:3F has none. An empty (non-null) name
-        // names the root directory itself, which is no archive.
-        if archive.is_empty() || from_media {
+        // An empty (non-null) name denotes the root directory. Only the
+        // WaveMaster local-media service supplies a secondary archive index.
+        if archive.is_empty() || from_media && self.native_abi_profile != NativeAbiProfile::WaveMaster {
             return Ok(Err(ARCHIVE_NOT_FOUND));
         }
         let Some(bytes) = self
             .archive_members(archive)
             .iter()
-            .find_map(|member| api.read_archive_entry_raw(member, file))
+            .find_map(|member| {
+                if from_media {
+                    api.read_wave_master_media_archive_entry(member, file)
+                } else {
+                    api.read_archive_entry_raw(member, file)
+                }
+            })
         else {
             return Ok(Err(ARCHIVE_NO_ENTRY));
         };
@@ -383,6 +388,34 @@ impl Vm {
         Ok(Value::Int(i32::from(api.delete_file("", &path))))
     }
 
+    pub(crate) fn read_windows_install_path<A: SysApi>(&mut self, api: &mut A) -> VmResult<Value> {
+        self.read_install_path_file(|name| {
+            let windows_directory = api.special_folder_path(0)?;
+            api.read_user_file_bytes(&format!("{windows_directory}\\{name}"))
+        })
+    }
+
+    /// Read the installation path marker and strip its trailing backslash.
+    pub(crate) fn read_install_path_file(
+        &mut self,
+        read: impl FnOnce(&str) -> Option<Vec<u8>>,
+    ) -> VmResult<Value> {
+        let file_name = self.pop_string_lossy()?;
+        let output = self.pop_ptr()?;
+        let Some(mut bytes) = read(&file_name) else {
+            return Ok(Value::Int(0));
+        };
+        let terminated = bytes.ends_with(&[b'\\', 0]);
+        if terminated {
+            let trailing_slash = bytes.len() - 2;
+            bytes[trailing_slash] = 0;
+        }
+        let range = self.resolve_write_range(output, bytes.len())?;
+        self.memory[range].copy_from_slice(&bytes);
+        self.clear_shadow_values(output, bytes.len());
+        Ok(Value::Int(i32::from(terminated)))
+    }
+
     /// Sys80:3C (sub_4895E0 -> sub_466D00) pops text, caption, then file and
     /// checks primary root + file (sprintf "%s%s", no absolute test). The
     /// host owns the prompt loop, so the file operand is replaced by that
@@ -405,6 +438,9 @@ impl Vm {
     /// 0 returns 0; otherwise the OK|CANCEL prompt runs and only a confirmed
     /// quit returns 0.
     pub(crate) fn sys80_3f_find_media<A: SysApi>(&mut self, api: &mut A) -> VmResult<Value> {
+        if self.native_abi_profile == crate::NativeAbiProfile::WaveMaster {
+            return self.wave_master_find_media(api);
+        }
         let flags = self.pop_int()?;
         let text = self.pop_string_lossy()?;
         let caption = self.pop_string_lossy()?;
@@ -429,6 +465,32 @@ impl Vm {
                 }
             }
             if flags == 0 || !api.retry_or_quit_prompt(&caption, &text) {
+                return Ok(Value::Int(0));
+            }
+        }
+    }
+
+    /// 4123E0/412290 always offer the retry prompt. A hit installs the
+    /// drive root itself, even if the marker is in a subdirectory.
+    fn wave_master_find_media<A: SysApi>(&mut self, api: &mut A) -> VmResult<Value> {
+        let text = self.pop_string_lossy()?;
+        let caption = self.pop_string_lossy()?;
+        let marker = self.pop_string_lossy()?;
+        self.media_prompt_title.clone_from(&caption);
+        self.media_prompt_text.clone_from(&text);
+        if let Some(root) = api.wave_master_local_media_root(&marker) {
+            self.secondary_resource_root = Some(root);
+            return Ok(Value::Int(1));
+        }
+        let drives = api.removable_drive_roots();
+        loop {
+            if let Some(drive) = drives.iter().find(|drive| {
+                api.path_exists(&format!("{drive}{marker}"))
+            }) {
+                self.secondary_resource_root = Some(drive.clone());
+                return Ok(Value::Int(1));
+            }
+            if !api.retry_or_quit_prompt(&caption, &text) {
                 return Ok(Value::Int(0));
             }
         }
