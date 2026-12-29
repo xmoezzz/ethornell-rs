@@ -34,7 +34,7 @@ enum Profile {
     LegacyStatus { font_exists: bool },
     AmachocoByteCount,
     HoukagoFirst,
-    Lovepical,
+    ModernZeroStatus { disable_icon_item: bool },
 }
 
 impl Profile {
@@ -63,11 +63,13 @@ impl Profile {
                 main_data_bytes: 0x400000,
                 ..runtime_profile(Tayutama)
             },
-            Self::Lovepical => NativeRuntimeProfile {
-                archive_enumeration_success_status: Some(0),
-                extended_icon_item_draw_disable: Some(true),
-                ..runtime_profile(Modern)
-            },
+            Self::ModernZeroStatus { disable_icon_item } => {
+                let mut profile = runtime_profile(Modern);
+                profile.archive_enumeration_success_status = Some(0);
+                profile.abi.variants.caret_with_status = true;
+                profile.extended_icon_item_draw_disable = disable_icon_item.then_some(true);
+                profile
+            }
         }
     }
 }
@@ -147,7 +149,7 @@ const GAMES: &[Game] = &[
     },
     Game {
         names: &["lovepical-poppy", "ラブピカルポッピー！"],
-        profile: Profile::Lovepical,
+        profile: Profile::ModernZeroStatus { disable_icon_item: true },
         scripts: Some(((14320, 0xce17f41f47bd9ebd), (13200, 0xe03d3384de352602))),
     },
     Game {
@@ -155,7 +157,7 @@ const GAMES: &[Game] = &[
             "dokai-lovepical-poppy",
             "ドカイチャ！！ラブピカルポッピー！",
         ],
-        profile: Profile::Base(Modern),
+        profile: Profile::ModernZeroStatus { disable_icon_item: false },
         scripts: Some(((14320, 0xc2ea2dbd2a040102), (13200, 0x23b31f6761fd962c))),
     },
 ];

@@ -6,6 +6,7 @@ const EXECUTABLE_INSPECTION_BUDGET: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Capabilities {
+    archive_enumeration_success_status: Option<i32>,
     raster_wait: RasterWaitVariant,
     variants: InstructionVariants,
     version: NativeVersion,
@@ -414,6 +415,58 @@ impl<'a> Executable<'a> {
         let disp = i32::from_le_bytes(code[24..28].try_into().ok()?);
         let table = dispatcher.checked_add(28)?.checked_add_signed(i64::from(disp))?;
         self.data_pointer(table.checked_add(u64::from(id) * 8)?, 8)
+    }
+
+    // Sys81:39 pops three pointers, passes them to the directory helper,
+    // then pushes its return register. The wrapper itself always returns zero.
+    fn archive_enumeration_status(&self, dispatcher: u64) -> Option<i32> {
+        let handler = self.system_handler(dispatcher, 0x39)?;
+        let wrapper = self.code(handler)?;
+        let offset = match self.width {
+            4 if same_x86_calls(wrapper, &[11, 20, 29])
+                && wrapper.get(34..39)? == [0x57, 0x8b, 0xd6, 0x8b, 0xc8]
+                && wrapper.get(44..51)? == [0x83, 0xc4, 4, 0x8b, 0xcb, 0x50, 0xe8] => 39,
+            8 if same_x86_calls(wrapper, &[18, 29, 40])
+                && wrapper.get(45..54)? == [0x4c, 0x8b, 0xc7, 0x48, 0x8b, 0xd3, 0x48, 0x8b, 0xc8]
+                && wrapper.get(59..65)? == [0x8b, 0xd0, 0x48, 0x8b, 0xce, 0xe8] => 54,
+            _ => return None,
+        };
+        let body = self.code(self.x86_call_target(handler, offset)?)?;
+        // Both the copy and size paths write through size_out, release the
+        // same directory buffer and clear EAX after the release call.
+        let zero = match self.width {
+            // 1.678 / 1.680 x86
+            4 => body.get(206..208)? == [0x89, 0x01]
+                && body.get(293..295)? == [0x89, 0x31]
+                && same_x86_calls(body, &[208, 295])
+                && [213, 300].into_iter().all(|i| {
+                    body.get(i..i + 5) == Some(&[0x83, 0xc4, 4, 0x33, 0xc0])
+                }),
+            // 1.683.6 x64 (1400E8CB0 -> 1400B8020), also 1.686.4 and 1.687.
+            8 => body.get(208..211)? == [0x44, 0x89, 0x17]
+                && body.get(301..304)? == [0x44, 0x89, 0x0f]
+                && same_x86_calls(body, &[211, 304])
+                && body.get(216..218)? == [0x33, 0xc0]
+                && body.get(309..311)? == [0x33, 0xc0],
+            _ => false,
+        };
+        zero.then_some(0)
+    }
+
+    // Graph90:9A translates 0x80000008 to 1 and pushes it even on
+    // interpreters without fused BP instructions.
+    fn caret_with_status(&self, dispatcher: u64) -> Option<bool> {
+        let body = self.code(self.system_handler(dispatcher, 0x9a)?)?;
+        Some(match self.width {
+            4 => same_x86_calls(body, &[9, 16, 23])
+                && body.get(48..53)? == [0x3d, 8, 0, 0, 0x80]
+                && body.get(58..65)? == [0xbb, 1, 0, 0, 0, 0x53, 0xe8],
+            8 => same_x86_calls(body, &[7, 18, 29])
+                && body.get(54..59)? == [0x3d, 8, 0, 0, 0x80]
+                && body.get(61..67)? == [0x41, 0xba, 1, 0, 0, 0]
+                && body.get(70..74)? == [0x41, 0x8b, 0xd2, 0xe8],
+            _ => false,
+        })
     }
 
     fn raster_wait_variant(&self, dispatcher: u64) -> Option<RasterWaitVariant> {
@@ -915,6 +968,7 @@ fn inspect_pre_169(exe: &Executable<'_>) -> Option<Capabilities> {
     let mut variants = version.legacy_handlers();
     variants.merge(exe.instruction_variants(table));
     Some(Capabilities {
+        archive_enumeration_success_status: None,
         raster_wait: RasterWaitVariant::Unknown,
         variants,
         version,
@@ -972,6 +1026,7 @@ fn inspect_wave_master(exe: &Executable<'_>) -> Option<Capabilities> {
         return None;
     }
     Some(Capabilities {
+        archive_enumeration_success_status: None,
         raster_wait: RasterWaitVariant::Unknown,
         variants: InstructionVariants::default(),
         version: NativeVersion {
@@ -1117,7 +1172,7 @@ fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Insp
     if fused_bp && !modern_tags {
         return Err(unsupported("fused dispatch conflicts with BP pointer layout"));
     }
-    let variants = match tables.as_slice() {
+    let mut variants = match tables.as_slice() {
         [table] if width == 4 => {
             let mut flags = exe.instruction_variants(table);
             flags.merge(version.legacy_handlers());
@@ -1129,7 +1184,16 @@ fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Insp
         [table] => exe.raster_wait_variant(table[0x80]).unwrap_or_default(),
         _ => RasterWaitVariant::Unknown,
     };
+    let archive_enumeration_success_status = if let [table] = tables.as_slice() {
+        if modern_tags && !fused_bp {
+            variants.caret_with_status = exe.caret_with_status(table[0x90]).unwrap_or(false);
+        }
+        exe.archive_enumeration_status(table[0x81])
+    } else {
+        None
+    };
     Ok(InspectOutcome::Detected(Capabilities {
+        archive_enumeration_success_status,
         raster_wait,
         variants,
         version,
@@ -1441,7 +1505,10 @@ pub(super) fn apply(
         profile.known_getchar_layout = Some(layout);
     }
     if version.engine.is_some() {
-        profile.archive_enumeration_success_status = version.archive_enumeration_success_status();
+        // An unknown version supplies no evidence against a verified resource pair.
+        if let Some(status) = version.archive_enumeration_success_status() {
+            profile.archive_enumeration_success_status = Some(status);
+        }
         profile.extended_icon_item_draw_disable = version.extended_icon_item_draw_disable();
     }
     let caps = match detected {
@@ -1459,6 +1526,9 @@ pub(super) fn apply(
     }
     profile.display_modes = caps.display_modes;
     profile.raster_wait = caps.raster_wait;
+    if let Some(status) = caps.archive_enumeration_success_status {
+        profile.archive_enumeration_success_status = Some(status);
+    }
     tracing::info!(?caps, "read native runtime configuration");
     if caps.legacy_dispatch_with_bp76 {
         // The extended dispatch retains the old pointer layout. Its opcode
@@ -1588,6 +1658,7 @@ mod tests {
     fn legacy_table_evidence_refines_only_the_matching_resource_contract() {
         use crate::NativeAbiProfile::*;
         let caps = Capabilities {
+            archive_enumeration_success_status: None,
             raster_wait: RasterWaitVariant::Unknown,
             variants: InstructionVariants::default(),
             version: NativeVersion::default(),
@@ -1648,6 +1719,7 @@ mod tests {
             compatibility: Some([1, 72]),
         };
         let caps_169 = Capabilities {
+            archive_enumeration_success_status: None,
             raster_wait: RasterWaitVariant::Unknown,
             variants: InstructionVariants::default(),
             version: v169,

@@ -47,6 +47,7 @@ pub struct InstructionVariants {
     pub byte_string_equality: bool,
     pub getchar_three_results: bool,
     pub caret_without_status: bool,
+    pub caret_with_status: bool,
     pub system_ee_result: bool,
     pub extension_modules: bool,
     pub system_ef_result: bool,
@@ -114,6 +115,7 @@ impl InstructionVariants {
         self.byte_string_equality |= other.byte_string_equality;
         self.getchar_three_results |= other.getchar_three_results;
         self.caret_without_status |= other.caret_without_status;
+        self.caret_with_status |= other.caret_with_status;
         self.system_ee_result |= other.system_ee_result;
         self.extension_modules |= other.extension_modules;
         self.system_ef_result |= other.system_ef_result;
@@ -204,6 +206,7 @@ impl InstructionVariants {
             (0x80, 0xec..=0xee) if self.extension_modules => module_contract(id),
             (0x80, 0xef) if self.system_ef_result => Some(NativeCallAbi::direct(1, 1)),
             (0x90, 0x9a) if self.caret_without_status => Some(NativeCallAbi::direct(3, 0)),
+            (0x90, 0x9a) if self.caret_with_status => Some(NativeCallAbi::direct(3, 1)),
             _ => None,
         }
     }

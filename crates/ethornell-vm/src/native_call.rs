@@ -5534,8 +5534,8 @@ pub mod opcodes {
     ///
     /// Returns: i32: 1 when the archive cannot be opened. On success BGI
     /// 1.610/1.622 return the native address of size_out, Madokino 1.663.3
-    /// (499680 -> 474780) returns 1, and Lovepical 1.680 and the ModernFused
-    /// x64 profile return 0. Each build uses the same return convention for
+    /// (499680 -> 474780) returns 1, and 1.678, 1.680, 1.683.6 and
+    /// the fused x64 builds return 0. Each build uses the same return convention for
     /// the size query and the directory copy.
     ///
     /// Scheduling: continue

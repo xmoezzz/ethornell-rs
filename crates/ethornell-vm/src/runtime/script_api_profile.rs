@@ -15,7 +15,7 @@ use std::{
 };
 
 // Bump when the selection rules or relevant API set contracts change.
-const ANALYSIS_REVISION: &[u8] = b"ethornell-bp-api-set-v7";
+const ANALYSIS_REVISION: &[u8] = b"ethornell-bp-api-set-v8";
 const API_SETS: &[(&str, NativeAbiProfile)] = &[
     ("tayutama", NativeAbiProfile::Tayutama),
     ("wave-master", NativeAbiProfile::WaveMaster),
@@ -341,13 +341,18 @@ pub(super) fn detect(
     }
 
     let mut candidates = candidates_for(dispatch);
-    retain_candidates(&mut candidates, bootstrap_name, bootstrap, true);
+    let mut modern = ModernEvidence::default();
+    if let Some(program) = retain_candidates(&mut candidates, bootstrap_name, bootstrap, true) {
+        modern.observe(&program);
+    }
     for script in scripts {
         if candidates.is_empty() {
             break;
         }
         let bytes = manager.read_by_entry_decoded(&script)?;
-        retain_candidates(&mut candidates, &script.entry_name, &bytes, false);
+        if let Some(program) = retain_candidates(&mut candidates, &script.entry_name, &bytes, false) {
+            modern.observe(&program);
+        }
     }
     // Only use historical registrations to break ties after checking *all*
     // modules. Mixed tables must not discard the only valid BP grammar.
@@ -355,6 +360,12 @@ pub(super) fn detect(
         candidates.retain(|c| c.matches_tables);
     }
     dispatch.narrow(&mut candidates);
+    // If all observed calls share a contract, use the common BP grammar.
+    // A per-call override cannot be represented by the API-set-only cache.
+    if let Some(profile) = shared_modern_profile(&candidates, &modern) {
+        tracing::info!(abi = ?profile.abi, "resolved shared modern BP calls from script evidence");
+        return Ok(Some((profile, None)));
+    }
     let [Candidate { id: api_set, abi, .. }] = candidates.as_slice() else {
         tracing::warn!(?candidates, "BP analysis could not select a unique API set");
         return Ok(None);
@@ -376,6 +387,106 @@ struct Candidate {
     abi: NativeAbiProfile,
     variants: InstructionVariants,
     matches_tables: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ModernEvidence {
+    shared_extension: bool,
+    caret_return: bool,
+    archive_query: bool,
+    zero_status: bool,
+    conflicting_layout: bool,
+}
+
+impl ModernEvidence {
+    fn observe(&mut self, program: &BpProgram) {
+        use NativeAbiProfile::{Modern, ModernFused};
+        if self.conflicting_layout {
+            return;
+        }
+        for (index, ins) in program.instructions.iter().enumerate() {
+            // BP 7F consumes an extra selector in the fused grammar.
+            if ins.opcode.code() == 0x7f {
+                self.conflicting_layout = true;
+                return;
+            }
+            let Some(key) = instruction_call_key(ins) else { continue };
+            let (group, id) = (key.group, key.id);
+            match (group, id) {
+                // Registered on both sides of the fused BP transition.
+                (0x81, 0x06 | 0x8c..=0x8f) | (0x91, 0xf9 | 0xfa) => self.shared_extension = true,
+                (0x81, 0x39) => {
+                    self.archive_query = true;
+                    self.zero_status |= zero_status_query(&program.instructions[index + 1..]);
+                }
+                // Later scripts forward the result through the procedure
+                // epilogue. This pattern alone also occurs in older games.
+                (0x90, 0x9a) if matches!(&program.instructions[index + 1..],
+                    [adjust, ret, ..] if adjust.opcode.code() == 0x12
+                        && matches!(&*adjust.operands, [BpOperand::I32(n)] if *n < 0)
+                        && ret.opcode.code() == 0x17) => self.caret_return = true,
+                _ if lookup_profile(Modern, group, id) != lookup_profile(ModernFused, group, id) => {
+                    self.conflicting_layout = true;
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+// Recognize a two-pass directory read. A nonzero result skips allocation
+// and the second call. The compiler may spill the status to a frame slot.
+fn zero_status_query(tail: &[crate::BpInstruction]) -> bool {
+    use BpOperand::{I32, Offset, U8};
+    let tail = match tail {
+        [slot, store, same, load, rest @ ..]
+            if slot.opcode.code() == 0x04 && same.raw == slot.raw
+                && store.raw.as_ref() == [0x0a, 2] && load.raw.as_ref() == [0x08, 2] => rest,
+        [store, load, rest @ ..]
+            if store.opcode.code() == 0x0f && load.opcode.code() == 0x19
+                && store.operands == load.operands => rest,
+        _ => tail,
+    };
+    let Some((branch, body)) = tail.split_first() else { return false };
+    let [U8(0), Offset(skip), I32(0)] = &*branch.operands else { return false };
+    if branch.opcode.code() != 0x37 {
+        return false;
+    }
+    let mut allocated = false;
+    for ins in body.iter().take_while(|ins| ins.offset < u64::from(*skip)) {
+        match &*ins.raw {
+            [0x80, 0x20] => allocated = true,
+            [0x81, 0x39] => return allocated,
+            [0x17] => break,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn shared_modern_profile(
+    candidates: &[Candidate],
+    evidence: &ModernEvidence,
+) -> Option<NativeRuntimeProfile> {
+    use NativeAbiProfile::{Modern, ModernFused};
+    if candidates.len() != 2 || evidence.conflicting_layout
+        || ![Modern, ModernFused].iter().all(|abi| {
+            candidates.iter().any(|c| c.abi == *abi && c.matches_tables)
+        })
+    {
+        return None;
+    }
+    let mut profile = runtime_profile(Modern);
+    // The 1.680 and 1.683.6 tables combine an unfused decoder with the
+    // zero-status directory query and the status-returning caret wrapper.
+    if evidence.zero_status {
+        profile.archive_enumeration_success_status = Some(0);
+        profile.abi.variants.caret_with_status = evidence.caret_return;
+    } else if evidence.archive_query || evidence.caret_return || !evidence.shared_extension {
+        return None;
+    }
+    Some(profile)
 }
 
 fn candidates_for(dispatch: DispatchEvidence) -> Vec<Candidate> {
@@ -406,12 +517,15 @@ fn matches_registration(abi: NativeAbiProfile, group: u8, id: u16) -> bool {
     }
 }
 
+// Reuse the parsed common grammar only while both modern decoders
+// remain possible. Evidence from one module must not change the candidates
+// before all other modules have passed structural validation.
 fn retain_candidates(
     candidates: &mut Vec<Candidate>,
     script: &str,
     bytes: &[u8],
     bootstrap: bool,
-) {
+) -> Option<BpProgram> {
     let mut legacy = None;
     let mut wave_master = None;
     let mut fused = None;
@@ -438,6 +552,10 @@ fn retain_candidates(
         }
         true
     });
+    legacy.filter(|_| {
+        candidates.iter().any(|c| c.abi == NativeAbiProfile::Modern)
+            && candidates.iter().any(|c| c.abi == NativeAbiProfile::ModernFused)
+    })
 }
 
 fn incompatible_instruction(
