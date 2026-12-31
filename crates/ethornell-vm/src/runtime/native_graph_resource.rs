@@ -13,6 +13,7 @@ impl RuntimeTraceApi {
         if id <= 0x1f || id == 0x31 {
             return self.dispatch_system92_00_1f(call);
         }
+        let utf8 = call.text_encoding() == Some(encoding_rs::UTF_8);
         let stack = call.args_mut();
 
         let value = match id {
@@ -54,13 +55,16 @@ impl RuntimeTraceApi {
             }
             // sub_487150 -> sub_433210 registers a bitmap glyph. The
             // Unicode path in later builds uses private-use character codes.
+            // 1.656.3 has both paths: sub_46D410 marks the code while Sys81:00
+            // selects UTF-8, and sub_49FF90 then checks F001..=F7FF.
             0x98 => {
                 let args = pop_args(stack, 6);
                 let values = args.iter().map(value_to_i32).collect::<Vec<_>>();
                 if let [height, width, y, x, source, code] = values.as_slice() {
                     let fail = |text: String| Some(Err(crate::VmError::Runtime(text)));
                     use crate::NativeAbiProfile::{HaremKingdom, Modern, ModernFused};
-                    let unicode_slot = matches!(self.native_abi.text, HaremKingdom | Modern | ModernFused)
+                    let unicode_slot = (utf8
+                        || matches!(self.native_abi.text, HaremKingdom | Modern | ModernFused))
                         && (0xF001..=0xF7FF).contains(code);
                     if !unicode_slot && !(0xFF01..=0xFFFF).contains(code) {
                         return fail(format!("無効な文字コード [ {code} ] が指定されました"));

@@ -12491,6 +12491,8 @@ impl Vm {
             (0x92, 0x90) => 13,
             (0x92, 0x91) => 9,
             (0x92, 0x9c) => 17,
+            // A glyph slot has no text, but its valid codes depend on the mode.
+            (0x92, 0x98) => return Some(self.native_string_encoding()),
             _ => return None,
         };
         let operand = self.operand_from_top(from_top)?;

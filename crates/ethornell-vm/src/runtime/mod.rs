@@ -14174,6 +14174,12 @@ mod input_tests {
         };
         assert!(glyph(&mut api, 0xF001, 3791).is_err());
         assert_eq!(glyph(&mut api, 0xFF01, 3791).unwrap(), Value::None);
+        // The same handler accepts both ranges while the program is in UTF-8 mode.
+        let args = [0xF001, 3791, 0, 0, 40, 40].map(Value::Int).to_vec();
+        let mut call = crate::NativeCallFrame::new(crate::NativeOpcode { group: 0x92, id: 0x98 }, args);
+        call.set_text_encoding(Some(encoding_rs::UTF_8));
+        assert_eq!(crate::GraphApi::call_graph(&mut api, &mut call).unwrap(), Value::None);
+        assert_eq!(api.graphic_resource_keys[&(0xF001, 0)], "runtime:bitmap:3791");
         for profile in [HaremKingdom, Modern, ModernFused] {
             api.native_abi = profile.into();
             // LipTrip's ipl._bp registers 0xF001, 0xF002 and 0xF003.
