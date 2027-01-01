@@ -8615,11 +8615,12 @@ impl Vm {
                 return Ok(Value::Int(0));
             }
         }
-        let text = self.guest_string_value(source)?.bytes;
+        let source = self.guest_string_value(source)?;
+        let text = source.bytes;
         let cell = font_size * width_percent / 100;
         let spacing = api.text_character_spacing();
         let mut width = 0i32;
-        if self.native_utf8_enabled() {
+        if source.encoding == Some(encoding_rs::UTF_8) || self.native_utf8_enabled() {
             // BP code literals still contain CP932 bytes in the Japanese release.
             let text = std::str::from_utf8(&text)
                 .map(Cow::Borrowed)
@@ -8993,6 +8994,14 @@ impl Vm {
         Ok(self.decode_c_string(ptr, bytes, encoding).0.into_owned())
     }
 
+    // Some UTF-8 byte sequences also decode as valid legacy strings. Only
+    // trust a shadow when it still describes the exact bytes in guest memory.
+    fn matches_utf8_shadow(&self, ptr: u32, bytes: &[u8]) -> bool {
+        !bytes.is_ascii()
+            && matches!(self.mem_values.get(&self.value_key(ptr)),
+                Some(Value::Str(text)) if text.as_bytes() == bytes)
+    }
+
     fn decode_c_string<'a>(
         &self,
         ptr: u32,
@@ -9004,7 +9013,9 @@ impl Vm {
         if let Some(tagged) = self.guest_string_encoding(ptr) {
             return text_codec::decode_game_text(bytes, tagged);
         }
-        if self.native_utf8_enabled() && let Ok(text) = std::str::from_utf8(bytes) {
+        if (self.native_utf8_enabled() || self.matches_utf8_shadow(ptr, bytes))
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
             return (Cow::Borrowed(text), UTF_8);
         }
         // Engine glyph codes are valid in BGI even when CP932 rejects them.
@@ -13046,10 +13057,22 @@ impl Vm {
     fn guest_string_value(&self, value: Value) -> VmResult<version_system::GuestStringBytes> {
         use version_system::GuestStringBytes;
         match value {
-            Value::Str(text) => Ok(GuestStringBytes {
-                bytes: self.encode_native_string(&text).into_owned(),
-                encoding: None,
-            }),
+            Value::Str(text) => {
+                let native = self.native_string_encoding();
+                let (encoded, _, errors) = native.encode(&text);
+                if errors {
+                    // Keep the original bytes when the native code page is lossy.
+                    Ok(GuestStringBytes {
+                        bytes: text.as_bytes().to_vec(),
+                        encoding: Some(encoding_rs::UTF_8),
+                    })
+                } else {
+                    Ok(GuestStringBytes {
+                        bytes: encoded.into_owned(),
+                        encoding: None,
+                    })
+                }
+            }
             Value::Ptr(ptr) => self.read_guest_string(ptr),
             Value::Int(value) => self.read_guest_string(value as u32),
             Value::Func { offset, .. } => self.read_guest_string(offset),
@@ -13058,10 +13081,12 @@ impl Vm {
     }
 
     fn read_guest_string(&self, ptr: u32) -> VmResult<version_system::GuestStringBytes> {
-        Ok(version_system::GuestStringBytes {
-            bytes: self.read_shadowed_c_string_bytes(ptr)?,
-            encoding: self.guest_string_encoding(ptr),
-        })
+        let bytes = self.read_shadowed_c_string_bytes(ptr)?;
+        let mut encoding = self.guest_string_encoding(ptr);
+        if encoding.is_none() && self.matches_utf8_shadow(ptr, &bytes) {
+            encoding = Some(encoding_rs::UTF_8);
+        }
+        Ok(version_system::GuestStringBytes { bytes, encoding })
     }
 
     /// Read guest bytes, allowing synthetic string shadows to supply a value
@@ -13095,8 +13120,16 @@ impl Vm {
         let native = self.native_string_encoding();
         let target = if native == UTF_8 { UTF_8 } else { source_encoding.unwrap_or(native) };
         if source_encoding.is_none() {
+            let (encoded, _, errors) = target.encode(text);
+            if errors {
+                // Preserve text that cannot be represented in the target encoding.
+                return version_system::GuestStringBytes {
+                    bytes: text.as_bytes().to_vec(),
+                    encoding: Some(UTF_8),
+                };
+            }
             return version_system::GuestStringBytes {
-                bytes: version_system::encode_text(text, target).into_owned(),
+                bytes: encoded.into_owned(),
                 encoding: None,
             };
         }
@@ -21623,6 +21656,42 @@ mod tests {
         vm.dispatch(&replace, &mut TraceApi).unwrap();
         assert_eq!(vm.stack, [Value::Int(1)]);
         assert_eq!(vm.read_c_string(converted).unwrap(), "[A]");
+    }
+
+    #[test]
+    fn utf8_scenario_shadow_survives_sjis_guest_string_conversion() {
+        use encoding_rs::{SHIFT_JIS, UTF_8};
+        let mut vm = Vm::new();
+        vm.set_game_encodings(SHIFT_JIS, UTF_8);
+        let text = "UTF-8 测试文本";
+        let converted = vm.guest_string_value(Value::Str(text.into())).unwrap();
+        assert_eq!(converted.encoding, Some(UTF_8));
+        assert_eq!(converted.bytes, text.as_bytes());
+        // Representable text still uses the native code page.
+        let native = "テスト ABC";
+        let converted = vm.guest_string_value(Value::Str(native.into())).unwrap();
+        assert_eq!(converted.encoding, None);
+        assert_eq!(converted.bytes, SHIFT_JIS.encode(native).0.as_ref());
+
+        // These bytes are also valid Shift-JIS. A stale shadow must not
+        // change the interpretation of an untagged string.
+        let ptr = 0x1800;
+        vm.write_raw_c_string_bytes(ptr, text.as_bytes()).unwrap();
+        let legacy = vm.read_c_string(ptr).unwrap();
+        assert_ne!(legacy, text);
+        vm.mem_values.insert(vm.value_key(ptr), Value::Str("other".into()));
+        assert_eq!(vm.read_c_string(ptr).unwrap(), legacy);
+        vm.mem_values.insert(vm.value_key(ptr), Value::Str(text.into()));
+        let read = vm.read_guest_string(ptr).unwrap();
+        assert_eq!(read.bytes, text.as_bytes());
+        assert_eq!(read.encoding, Some(UTF_8));
+        assert_eq!(vm.read_c_string(ptr).unwrap(), text);
+        vm.write_guest_string(0x1900, &read).unwrap();
+        assert_eq!(vm.read_c_string(0x1900).unwrap(), text);
+
+        vm.remember_guest_string(ptr, text.len() + 1, SHIFT_JIS);
+        assert_eq!(vm.read_guest_string(ptr).unwrap().encoding, Some(SHIFT_JIS));
+        assert_eq!(vm.read_c_string(ptr).unwrap(), legacy);
     }
 
     #[test]
