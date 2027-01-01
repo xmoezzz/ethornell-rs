@@ -63,6 +63,7 @@ mod native_diagnostics;
 mod native_extension;
 mod native_inspector;
 mod native_memory_guard;
+mod simple_path;
 mod parallel_call;
 pub use native_inspector::{NativeInspectorView,NativeInspectorRow,NativeInspectorTab,NativeInspectorEvent,NativeObjectInspector,NativeObjectInspectorProperty};
 pub use native_extension::{NativeExtension,NativeExtensionArgument};
@@ -2567,6 +2568,8 @@ fn placeholder_loaded_program(
 
 #[derive(Debug, Default)]
 pub struct Vm {
+    /// Compact copies of the programs for `run_simple`.
+    simple_code: Vec<Option<simple_path::SimpleCode>>,
     parallel_worker_index:Option<i32>,
     native_abi: NativeAbi,
     archive_enumeration_success_status: Option<i32>,
@@ -2863,6 +2866,7 @@ impl Vm {
     fn with_buffers(memory: Vec<u8>, global_user_data: Vec<u8>) -> Self {
         let mut vm = Self {
             trace_id: NEXT_VM_TRACE_ID.fetch_add(1, Ordering::Relaxed),
+            simple_code: Vec::new(),
             operand_slots: vec![Value::Int(0); OPERAND_STACK_CAPACITY],
             native_abi: NativeAbi::default(),
             memory: VmMemory::from_zeroed(memory),
@@ -3068,6 +3072,16 @@ impl Vm {
         let trace_message_loop = debug::trace_msgwnd_enabled();
         let trace_events =
             std::env::var_os("TRACE_VM_EVENTS").is_some() || std::env::var_os("DEBUG").is_some();
+        let simple = !(options.trace
+            || profile_instructions
+            || trace_stack
+            || trace_motion
+            || trace_message_loop
+            || trace_events
+            || trace_vm_branches_enabled()
+            || trace_scrmain_dispatch_enabled()
+            || !trace_watch_addresses().is_empty()
+            || tracing::enabled!(target: "vm_operands", tracing::Level::TRACE));
         if !self.halted && !std::mem::take(&mut self.suppress_async_pump_once) {
             if let Some(report) = self.pump_async_programs(api, trace_events, options) {
                 self.halted = true;
@@ -3102,6 +3116,12 @@ impl Vm {
                 .and_then(|program| program.instructions.get(self.pc))
                 .is_some()
         {
+            if simple {
+                steps += self.run_simple(step_limit - steps, options.fail_on_stub);
+                if steps >= step_limit || self.pc >= self.programs[self.current_program].instructions.len() {
+                    continue;
+                }
+            }
             let program_index = self.current_program;
             let inst_ptr =
                 &self.programs[program_index].instructions[self.pc] as *const BpInstruction;
@@ -3620,7 +3640,7 @@ impl Vm {
                     value = %value_summary(&value),
                     "VM move_arg"
                 );
-                if std::env::var_os("TRACE_SCRMAIN_DISPATCH").is_some()
+                if trace_scrmain_dispatch_enabled()
                     && instruction.offset == 0x3f4
                     && self.program_name(program_index).contains("scrmain._bp")
                 {
@@ -3736,7 +3756,7 @@ impl Vm {
                     let packed = read_op_u32(instruction);
                     self.read_value(packed & 0x3fff_ffff, compact_bp::width(packed >> 30))?
                 } else { self.pop_value()? };
-                if std::env::var_os("TRACE_SCRMAIN_DISPATCH").is_some()
+                if trace_scrmain_dispatch_enabled()
                     && instruction.offset == 0x3f0
                     && self.program_name(program_index).contains("scrmain._bp")
                 {
@@ -3888,6 +3908,10 @@ impl Vm {
                 } else {
                     self.halted = true;
                 }
+            }
+            BpOpcode::Known { code: code @ (0x20..=0x27 | 0x29..=0x2b | 0x30..=0x35 | 0x38 | 0x39), .. } => {
+                let value = self.binary_operator(code)?;
+                self.push_value(Value::Int(value));
             }
             BpOpcode::Known { name, .. } if matches!(name, "eq" | "neq") => {
                 let right = self.pop_value()?;
@@ -12737,6 +12761,18 @@ impl Vm {
             .join(" | ")
     }
 
+    /// The two-operand operators 0x20..=0x39: the right operand is on top.
+    fn binary_operator(&mut self, code: u8) -> VmResult<i32> {
+        let right = self.pop_value()?;
+        let left = self.pop_value()?;
+        if matches!(code, 0x30 | 0x31) {
+            return Ok((self.values_equal(&left, &right)? == (code == 0x30)) as i32);
+        }
+        let right = self.value_as_numeric_operand(right)?;
+        let left = self.value_as_numeric_operand(left)?;
+        Ok(operator(code, left, right))
+    }
+
     fn values_equal(&self, left: &Value, right: &Value) -> VmResult<bool> {
         match (left, right) {
             (Value::Str(left), Value::Str(right)) => Ok(left == right),
@@ -13460,6 +13496,11 @@ fn trace_call_frames_enabled(trace_id: u64) -> bool {
     *enabled && filter.is_none_or(|filter| filter == trace_id)
 }
 
+fn trace_scrmain_dispatch_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("TRACE_SCRMAIN_DISPATCH").is_some())
+}
+
 fn trace_vm_branches_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("TRACE_VM_BRANCHES").is_some())
@@ -13696,6 +13737,33 @@ fn is_sjis_delimiter(c: u16) -> bool {
             | 0x8165
             | 0x8167
     )
+}
+
+/// The operators 0x20..=0x39 on two numbers.
+fn operator(code: u8, left: i32, right: i32) -> i32 {
+    match code {
+        0x20 => left.wrapping_add(right),
+        0x21 => left.wrapping_sub(right),
+        0x22 => left.wrapping_mul(right),
+        // x86 idiv traps on MIN / -1; never panic the host.
+        0x23 | 0x24 if right == 0 => -1,
+        0x23 => left.wrapping_div(right),
+        0x24 => left.wrapping_rem(right),
+        0x25 => left & right,
+        0x26 => left | right,
+        0x27 => left ^ right,
+        0x29 => left.wrapping_shl((right & 0x1f) as u32),
+        0x2a => ((left as u32) >> (right & 0x1f)) as i32,
+        0x2b => left >> (right & 0x1f),
+        0x30 => (left == right) as i32,
+        0x31 => (left != right) as i32,
+        0x32 => (left <= right) as i32,
+        0x33 => (left >= right) as i32,
+        0x34 => (left < right) as i32,
+        0x35 => (left > right) as i32,
+        0x38 => ((left != 0) && (right != 0)) as i32,
+        _ => ((left != 0) || (right != 0)) as i32,
+    }
 }
 
 fn read_op_u8(instruction: &BpInstruction) -> u8 {

@@ -43,6 +43,9 @@ impl Vm {
         });
         Ok(1)
     }
+    pub(super) fn native_memory_guard_enabled(&self) -> bool {
+        self.system81_shared.lock().expect("system81 state poisoned").memory_guard.enabled
+    }
     pub(super) fn check_native_guarded_write<A: SysApi>(
         &self,
         api: &mut A,
