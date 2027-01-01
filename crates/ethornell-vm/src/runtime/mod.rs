@@ -18057,6 +18057,33 @@ mod input_tests {
     }
 
     #[test]
+    fn graph92_9c_empty_text_returns_a_line_height_token_when_capturing() {
+        let manager =
+            crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let font = super::snapshot::load_default_font().unwrap();
+        let _session = super::snapshot::enter_font_session(&font);
+        api.recreate_native_bitmap(1700, 256, 64, 2).unwrap();
+        api.graph_config.text_global_properties.insert(0x8000_0009, 1);
+        for _ in 0..20 {
+            api.store_line_height_record(vec![1]);
+        }
+        let mut args = vec![
+            1700, 0, 0, 0, 0xffffff, 0, 0, 0, 0, 16, 100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+        .into_iter()
+        .map(Value::Int)
+        .collect::<Vec<_>>();
+        args[3] = Value::Str(String::new());
+        let token = call_graph(&mut api, 0x92, 0x9c, &mut args).unwrap();
+        let Value::Int(token) = token else {
+            panic!("expected token");
+        };
+        assert_ne!(token, 1, "empty text must not return the line-count fallback");
+        assert_eq!(api.get_line_height_record(token, false).len(), 1);
+    }
+
+    #[test]
     fn graph92_9c_rasterizes_config_help_text_into_bitmap_pixels() {
         let manager =
             crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
@@ -32328,7 +32355,7 @@ impl crate::GraphApi for RuntimeTraceApi {
                 let pitch_percent = int(6);
                 let kinsoku = int(7) != 0;
                 self.system92_text_fragment_records.clear();
-                let (lines, end) = match text.as_deref().filter(|text| !text.is_empty()) {
+                let (lines, end) = match text.as_deref() {
                     Some(text) => self
                         .draw_wrapped_bitmap_text(
                             target,
