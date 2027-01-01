@@ -2604,9 +2604,6 @@ pub struct Vm {
     /// An idle thread's local region (`LOCAL_MEMORY_BASE..HEAP_MEMORY_BASE`)
     /// while another thread holds the process memory (`memory` is then empty).
     parked_local: Option<local_window::LocalWindow>,
-    /// One reusable restore buffer follows the active process memory so idle
-    /// local windows can stay compact without allocating at each handover.
-    local_window_scratch: Vec<u8>,
     // Native writes and thread transfers operate on address ranges. Keep the
     // shadow values ordered so a small write does not scan every scene record.
     pub mem_values: BTreeMap<u32, Value>,
