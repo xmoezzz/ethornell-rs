@@ -1767,6 +1767,7 @@ struct RuntimeTraceApi {
     native_abi: NativeAbi,
     getchar_layout: GetcharLayout,
     native_user: native_user::NativeUserState,
+    system_fonts: std::sync::Arc<crate::render::SystemFonts>,
     native_effect: native_effect::NativeEffectState,
     /// Portable backend for Windows-only registry/installer metadata. Native
     /// selectors remain unbound until their target parameter contracts close.
@@ -2187,6 +2188,7 @@ impl RuntimeTraceApi {
             native_abi: NativeAbi::default(),
             getchar_layout: Default::default(),
             native_user: native_user::NativeUserState::default(),
+            system_fonts: snapshot::session_system_fonts(),
             native_effect: native_effect::NativeEffectState::default(),
             platform_store: platform::PortablePlatformStore::from_environment(),
             call_coverage_enabled: std::env::var_os("ETHORNELL_CALL_COVERAGE").is_some(),
@@ -12204,6 +12206,8 @@ mod input_tests {
         vm.write_c_string(dest, "destination").unwrap();
         assert_eq!(invoke(&mut vm, &mut api, 0xc9, vec![Value::Ptr(dest), Value::Int(id)]), 1);
         assert_eq!(vm.read_c_string_bytes(dest).unwrap(), name.as_bytes());
+        assert_eq!(vm.guest_string_encoding(dest), Some(encoding_rs::UTF_8));
+        assert_eq!(vm.read_c_string(dest).unwrap(), name);
         assert_eq!(vm.read_int(dest + name.len() as u32 + 1, 0).unwrap(), u32::from(b't'));
         call_user(&mut api, 0xb0, 0xcf, &mut Vec::new()).unwrap();
         assert_eq!(invoke(&mut vm, &mut api, 0xc9, vec![Value::Ptr(dest), Value::Int(id)]), 0);
@@ -12275,16 +12279,100 @@ mod input_tests {
             crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         let families = crate::SoundApi::user_font_families(&api);
-        assert_eq!(families, ["ＭＳ ゴシック", "ＭＳ 明朝"]);
+        assert_eq!(&families[..2], super::native_user::STOCK_FONT_FACES);
+        assert_eq!(
+            families
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            families.len()
+        );
 
         let mut args = vec![Value::Str("another face".into()), Value::Int(0)];
         call_user(&mut api, 0xb0, 0xc1, &mut args).unwrap();
         assert!(args.is_empty());
         assert_eq!(crate::SoundApi::user_font_families(&api), families);
-        assert_eq!(crate::SoundApi::user_font_families_for_charset(&api, 0), families);
-        assert_eq!(crate::SoundApi::user_font_families_for_charset(&api, 134), ["SimSun"]);
-        assert_eq!(crate::SoundApi::user_font_families_for_charset(&api, 136), ["MingLiU"]);
+        assert_eq!(
+            crate::SoundApi::user_font_families_for_charset(&api, 0),
+            families
+        );
+        assert_eq!(
+            crate::SoundApi::user_font_families_for_charset(&api, 134)[0],
+            "SimSun"
+        );
+        assert_eq!(
+            crate::SoundApi::user_font_families_for_charset(&api, 136)[0],
+            "MingLiU"
+        );
         assert!(crate::SoundApi::user_font_families_for_charset(&api, 255).is_empty());
+    }
+
+    #[test]
+    fn window_font_overrides_persistent_family_only_after_initialization() {
+        let manager =
+            crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let mut register = vec![Value::Str("测试字体 常规".into())];
+        let id = call_user(&mut api, 0xb0, 0xc0, &mut register)
+            .unwrap()
+            .unwrap()
+            .as_i32();
+        let window = api.alloc_window_surface(320, 100).unwrap();
+        api.surface_text_states.entry(window).or_default().cursor_x = 12;
+        for (group, arity) in [(0x91, 5), (0x92, 7)] {
+            let mut args = vec![Value::Int(0); arity];
+            args[0] = Value::Int(id);
+            call_graph(&mut api, group, 0x97, &mut args).unwrap();
+            assert_eq!(api.text_family(Some(window)), Some("测试字体 常规"));
+        }
+        let mut args = [window, 1, 24, 100, 0, 0, 0].map(Value::Int).to_vec();
+        call_graph(&mut api, 0x91, 0x88, &mut args).unwrap();
+        assert_eq!(api.text_family(Some(window)), Some("ＭＳ 明朝"));
+        assert_eq!(api.text_family(None), Some("测试字体 常规"));
+    }
+
+    #[test]
+    fn installed_font_selection_changes_bitmap_pixels_and_restores_the_session() {
+        use crate::render::{FontFallback, FontProvider};
+        let session = FontProvider::load_system_cjk_font().unwrap();
+        let fallback = FontFallback::system(&session);
+        let _session = super::snapshot::enter_font_session_with_fallback(&session, Some(fallback));
+        let manager =
+            crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let Some(family) = api.system_fonts.families().into_iter().find(|name| {
+            api.system_fonts.load(name).is_some_and(|font| {
+                FontProvider::can_draw(&font, 'A') && !FontProvider::can_draw(&font, '中')
+            })
+        }) else {
+            // Some hosts ship only CJK fonts.
+            return;
+        };
+        let mut register = vec![Value::Str(family)];
+        let id = call_user(&mut api, 0xb0, 0xc0, &mut register)
+            .unwrap()
+            .unwrap()
+            .as_i32();
+        let mut draw = |font| {
+            api.recreate_native_bitmap(41, 320, 96, 2).unwrap();
+            let mut args = vec![
+                Value::Int(41),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Str("ABC中".into()),
+                Value::Int(font),
+                Value::Int(32),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0xffffff),
+            ];
+            call_graph(&mut api, 0x92, 0x1e, &mut args).unwrap();
+            api.graph_images["runtime:bitmap:41"].rgba.clone()
+        };
+        let stock = draw(0);
+        assert_ne!(draw(id), stock);
+        assert_eq!(draw(0), stock);
+        assert!(!super::snapshot::take_missing_glyphs());
     }
 
     #[test]
@@ -29097,6 +29185,7 @@ impl crate::GraphApi for RuntimeTraceApi {
         size: i32,
         width_percent: i32,
     ) -> Option<i32> {
+        let _face = self.select_font_id(font);
         let transform = self.named_font_transform_for_id(font);
         let spacing = self.graph_defaults.text_layout.character_spacing as f32;
         let mut width = 0.0;
@@ -33299,27 +33388,54 @@ impl crate::SoundApi for RuntimeTraceApi {
     }
 
     fn stored_font_name(&self, id: i32) -> Option<&[u8]> {
-        self.native_user.stored_font_name(id)
+        self.native_user
+            .stored_font_name(id)
+            .map(|name| name.bytes.as_slice())
+    }
+
+    fn stored_font_name_encoding(&self, id: i32) -> Option<&'static encoding_rs::Encoding> {
+        self.native_user.stored_font_name(id)?.encoding
+    }
+
+    fn user_font_exists(&self, name: &str) -> bool {
+        native_user::STOCK_FONT_FACES
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(name))
+            || (file_policy::system_fonts_allowed() && self.system_fonts.contains(name))
     }
 
     fn user_font_families(&self) -> Vec<String> {
-        // The portable renderer substitutes its CJK font for these two
-        // stock faces. Interned names do not imply installed host fonts.
-        // Enumerate only the stock faces, independently of registry changes.
-        (0..2)
-            .filter_map(|id| self.native_user.font_face(id).map(str::to_owned))
-            .collect()
+        // Registry aliases and B0:CF must not change the two stock slots.
+        let mut families = Vec::from(native_user::STOCK_FONT_FACES.map(str::to_owned));
+        if file_policy::system_fonts_allowed() {
+            families.extend(self.system_fonts.families().into_iter().filter(|name| {
+                !native_user::STOCK_FONT_FACES
+                    .iter()
+                    .any(|stock| stock.eq_ignore_ascii_case(name))
+            }));
+        }
+        families
     }
 
     fn user_font_families_for_charset(&self, charset: u8) -> Vec<String> {
-        // The renderer resolves these guest family names through its session
-        // CJK font and glyph fallbacks. Keep the names ASCII for the guest.
-        match charset {
-            0 | 1 | 128 => self.user_font_families(),
-            134 => vec!["SimSun".into()],
-            136 => vec!["MingLiU".into()],
-            _ => Vec::new(),
+        // Retain the legacy Chinese substitutions for games requesting
+        // those charsets, then offer the same selectable desktop families.
+        let substitute = match charset {
+            0 | 1 | 128 => return self.user_font_families(),
+            134 => "SimSun",
+            136 => "MingLiU",
+            _ => return Vec::new(),
+        };
+        let mut families = vec![substitute.to_owned()];
+        if file_policy::system_fonts_allowed() {
+            families.extend(
+                self.system_fonts
+                    .families()
+                    .into_iter()
+                    .filter(|name| !name.eq_ignore_ascii_case(substitute)),
+            );
         }
+        families
     }
 
     fn show_user_dialog(

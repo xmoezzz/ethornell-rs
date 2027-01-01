@@ -931,6 +931,7 @@ impl ApplicationHandler for WindowApp {
                     }
                     if let Some(text) = text.as_ref() {
                         commands.push(RenderCommand::DrawText {
+                            font_family: None,
                             text: text.clone(),
                             x: 38.0,
                             y: 38.0,
@@ -943,6 +944,7 @@ impl ApplicationHandler for WindowApp {
                             z: 9,
                         });
                         commands.push(RenderCommand::DrawText {
+                            font_family: None,
                             text: text.clone(),
                             x: 36.0,
                             y: 36.0,

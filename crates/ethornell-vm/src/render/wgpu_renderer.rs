@@ -113,6 +113,7 @@ struct TextureRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct TextCacheKey {
+    font_family: Option<String>,
     text: String,
     size_bits: u32,
     line_height_bits: Option<u32>,
@@ -123,6 +124,7 @@ struct TextCacheKey {
 
 impl TextCacheKey {
     fn new(
+        font_family: Option<String>,
         text: &str,
         size: f32,
         line_height: Option<f32>,
@@ -131,6 +133,7 @@ impl TextCacheKey {
         glow: Option<TextGlow>,
     ) -> Self {
         Self {
+            font_family,
             text: text.to_string(),
             size_bits: size.to_bits(),
             line_height_bits: line_height.map(f32::to_bits),
@@ -1123,13 +1126,14 @@ impl<'w> Renderer<'w> {
                     )
                 }
                 RenderCommand::DrawText {
-                    text,
+                    ref font_family,
+                    ref text,
                     x,
                     y,
                     color,
                     size,
                     line_height,
-                    styles,
+                    ref styles,
                     glow,
                     clip,
                     ..
@@ -1138,26 +1142,30 @@ impl<'w> Renderer<'w> {
                     let raster_pitch = line_height.map(|pitch| pitch * raster_scale);
                     let raster_glow = glow.map(|glow| glow.at_raster_scale(raster_scale));
                     let key = TextCacheKey::new(
-                        &text,
+                        font_family.clone(),
+                        text,
                         raster_size,
                         raster_pitch,
                         color,
-                        &styles,
+                        styles,
                         raster_glow,
                     );
                     active_text_keys.insert(key.clone());
                     let handle = if let Some(handle) = self.text_cache.get(&key).cloned() {
                         handle
                     } else {
-                        self.font_fallback.require_coverage(&self.font, &text)?;
+                        let selected = key.font_family.as_deref()
+                            .and_then(|name| self.font_fallback.system_fonts()?.load(name));
+                        let font = selected.as_ref().unwrap_or(&self.font);
+                        self.font_fallback.require_coverage(font, text)?;
                         let mut image = rasterize_text_with_cache(
-                            &self.font,
+                            font,
                             &self.font_fallback,
-                            &text,
+                            text,
                             raster_size,
                             raster_pitch,
                             color,
-                            &styles,
+                            styles,
                             None,
                         );
                         if let Some(glow) = raster_glow {
@@ -1493,6 +1501,13 @@ mod viewport_tests {
 #[cfg(test)]
 mod font_tests {
     use super::*;
+
+    #[test]
+    fn text_cache_distinguishes_families_for_the_same_run() {
+        let key = |family| TextCacheKey::new(family, "同文", 24.0, None, [1.0; 4], &[], None);
+        assert_ne!(key(None), key(Some("测试字体".into())));
+        assert_ne!(key(Some("A".into())), key(Some("B".into())));
+    }
 
     #[test]
     fn requested_font_file_is_used_and_an_unusable_one_falls_back() {

@@ -2132,7 +2132,16 @@ pub trait SoundApi {
     /// B0:C9 returns the original spelling, independent of rendering aliases.
     fn stored_font_name(&self, _id: i32) -> Option<&[u8]> { None }
 
-    /// B0:C4 enumerates these Shift-JIS font families in this order.
+    fn stored_font_name_encoding(&self, _id: i32) -> Option<&'static encoding_rs::Encoding> {
+        None
+    }
+
+    /// The older B0:C4 variant accepts localized names and aliases.
+    fn user_font_exists(&self, name: &str) -> bool {
+        self.user_font_families().iter().any(|f| f.eq_ignore_ascii_case(name))
+    }
+
+    /// B0:C4 enumerates these font families in this order.
     /// Keep the list stable between the size query and the buffer write.
     fn user_font_families(&self) -> Vec<String> {
         Vec::new()
@@ -6177,7 +6186,6 @@ impl Vm {
                 let font_name_bytes = if code == 0xb0 && matches!(id, 0xc0 | 0xc1) {
                     self.operand_from_top(usize::from(id == 0xc1))
                         .and_then(|slot| self.guest_string_value(self.operand_value(slot)).ok())
-                        .map(|name| name.bytes.into_boxed_slice())
                 } else {
                     None
                 };
@@ -6194,6 +6202,9 @@ impl Vm {
                     let destination = self.pop_ptr()?;
                     Some(if let Some(name) = api.stored_font_name(font) {
                         self.write_raw_c_string_bytes(destination, name)?;
+                        if let Some(encoding) = api.stored_font_name_encoding(font) {
+                            self.remember_guest_string(destination, name.len() + 1, encoding);
+                        }
                         Value::Int(1)
                     } else {
                         Value::Int(0)
@@ -6205,7 +6216,7 @@ impl Vm {
                         true
                     } else {
                         let name = self.value_as_native_string_lossy(face)?;
-                        api.user_font_families().iter().any(|f| f.eq_ignore_ascii_case(&name))
+                        api.user_font_exists(&name)
                     };
                     Some(Value::Int(i32::from(found)))
                 } else if code == 0xb0 && matches!(id,0xc4|0xc5) {
@@ -6213,23 +6224,13 @@ impl Vm {
                     // null queries the byte count, including each terminator.
                     // A buffer receives consecutive C strings and returns
                     // the family count, without an extra list terminator.
-                    let charset=if id==0xc5 {Some(self.pop_int()? as u8)} else {None};
-                    let destination = self.pop_ptr()?;
-                    let families=charset.map(|c|api.user_font_families_for_charset(c)).unwrap_or_else(||api.user_font_families());
-                    let mut bytes = Vec::new();
-                    for family in &families {
-                        bytes.extend_from_slice(&encoding_rs::SHIFT_JIS.encode(family).0);
-                        bytes.push(0);
-                    }
-                    let result = if destination == 0 {
-                        bytes.len()
+                    let families = if id == 0xc5 {
+                        api.user_font_families_for_charset(self.pop_int()? as u8)
                     } else {
-                        let range = self.resolve_write_range(destination, bytes.len())?;
-                        self.memory[range].copy_from_slice(&bytes);
-                        self.clear_shadow_values(destination, bytes.len());
-                        families.len()
+                        api.user_font_families()
                     };
-                    Some(Value::Int(result as i32))
+                    let destination = self.pop_ptr()?;
+                    Some(Value::Int(self.write_font_families(destination, &families)?))
                 } else if (code, id) == (0xb0, 0x27) {
                     let destination = self.pop_ptr()?;
                     let text = api.current_user_text();
@@ -9075,6 +9076,26 @@ impl Vm {
             .iter()
             .position(|byte| *byte == 0)
             .unwrap_or(self.memory.len() - start))
+    }
+
+    fn write_font_families(&mut self, destination: u32, families: &[String]) -> VmResult<i32> {
+        // A list can mix legacy and Unicode names. Tag each string separately
+        // and validate the entire destination before touching guest memory.
+        let names: Vec<_> = families
+            .iter()
+            .map(|family| version_system::GuestStringBytes::font_name(family))
+            .collect();
+        let size = names.iter().map(|name| name.bytes.len() + 1).sum();
+        if destination == 0 {
+            return Ok(size as i32);
+        }
+        self.resolve_write_range(destination, size)?;
+        let mut ptr = destination;
+        for name in names {
+            self.write_guest_string(ptr, &name)?;
+            ptr = ptr.wrapping_add(name.bytes.len() as u32 + 1);
+        }
+        Ok(families.len() as i32)
     }
 
     fn write_c_string(&mut self, ptr: u32, text: &str) -> VmResult<()> {
@@ -16575,6 +16596,50 @@ mod tests {
         vm.dispatch(&allocate, &mut api).unwrap();
         assert_ne!(vm.stack.pop().unwrap().as_i32(), 0);
         assert_eq!(vm.stack, [Value::Int(12345)]);
+    }
+
+    #[test]
+    fn localized_font_families_keep_byte_counts_and_encodings_across_copies() {
+        use encoding_rs::{SHIFT_JIS, UTF_8};
+        let chinese = "测试字体 常规";
+        let mut api = SchedulingApi {
+            font_families: vec!["ＭＳ 明朝".into(), chinese.into(), "Last".into()],
+            ..SchedulingApi::default()
+        };
+        let mut vm = Vm::new();
+        vm.set_game_encodings(SHIFT_JIS, UTF_8);
+        let legacy = SHIFT_JIS.encode("ＭＳ 明朝").0;
+        let expected = [legacy.as_ref(), b"\0", chinese.as_bytes(), b"\0Last\0"].concat();
+        let offset = legacy.len() as u32 + 1;
+        for id in [0xc4, 0xc5] {
+            let enumerate = test_instruction(0x10, 0xb0, "usr1", vec![0xb0, id], Vec::new());
+            let mut invoke = |vm: &mut Vm, dst| {
+                vm.stack.push(Value::Ptr(dst));
+                if id == 0xc5 {
+                    vm.stack.push(Value::Int(128));
+                }
+                vm.dispatch(&enumerate, &mut api).unwrap();
+                vm.stack.pop().unwrap().as_i32()
+            };
+            assert_eq!(invoke(&mut vm, 0), expected.len() as i32);
+            let ptr = vm.alloc_heap(expected.len() as u32);
+            assert_eq!(invoke(&mut vm, ptr), 3);
+            assert_eq!(
+                &vm.memory[vm.resolve_range(ptr, expected.len()).unwrap()],
+                &expected
+            );
+            assert_eq!(vm.read_c_string(ptr).unwrap(), "ＭＳ 明朝");
+            assert_eq!(vm.read_c_string(ptr + offset).unwrap(), chinese);
+            assert_eq!(vm.guest_string_encoding(ptr + offset), Some(UTF_8));
+            let copy = vm.alloc_heap(chinese.len() as u32 + 1);
+            vm.copy_c_string_pointer(copy, ptr + offset).unwrap();
+            assert_eq!(vm.read_c_string(copy).unwrap(), chinese);
+            assert_eq!(
+                vm.read_c_string(ptr + offset + chinese.len() as u32 + 1)
+                    .unwrap(),
+                "Last"
+            );
+        }
     }
 
     #[test]

@@ -35,14 +35,21 @@ impl RuntimeTraceApi {
             .copied()
     }
 
+    /// Cursor operations can create a window state before a font is set.
+    /// Only an initialized window font takes precedence over the text style.
+    pub(super) fn text_family(&self, surface: Option<i32>) -> Option<&str> {
+        surface
+            .and_then(|handle| self.surface_text_states.get(&handle))
+            .filter(|state| state.font_size != 0)
+            .and_then(|state| self.native_user.font_face(state.font))
+            .or(self.graph_defaults.text_style.font_name.as_deref())
+    }
+
     pub(crate) fn named_font_transform(
         &self,
         surface: Option<i32>,
     ) -> Option<Graph91FontTransform> {
-        let face = surface
-            .and_then(|handle| self.surface_text_states.get(&handle))
-            .and_then(|state| self.native_user.font_face(state.font))
-            .or(self.graph_defaults.text_style.font_name.as_deref())?;
+        let face = self.text_family(surface)?;
         self.graph91_font_transforms
             .get(&face.to_ascii_lowercase())
             .copied()

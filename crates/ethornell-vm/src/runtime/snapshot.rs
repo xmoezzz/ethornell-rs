@@ -18,6 +18,67 @@ thread_local! {
     static RASTER_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
+pub(super) fn session_system_fonts() -> std::sync::Arc<crate::render::SystemFonts> {
+    SESSION_FONT_FALLBACK.with_borrow(|fallback| {
+        fallback
+            .as_ref()
+            .and_then(FontFallback::system_fonts)
+            .cloned()
+            .unwrap_or_default()
+    })
+}
+
+/// Scope measurement and rasterization to one face without resetting the
+/// session's missing-glyph flag, raster errors or per-character fallback.
+#[must_use]
+pub(super) struct SelectedFont {
+    previous: FontArc,
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl Drop for SelectedFont {
+    fn drop(&mut self) {
+        SESSION_FONT.set(Some(self.previous.clone()));
+    }
+}
+
+impl RuntimeTraceApi {
+    // The bootstrap face already represents stock Gothic, including any
+    // explicit host override. Embedded hosts must opt in to installed faces.
+    fn system_family(family: Option<&str>) -> Option<&str> {
+        family.filter(|name| {
+            !name.is_empty()
+                && *name != super::native_user::STOCK_FONT_FACES[0]
+                && super::file_policy::system_fonts_allowed()
+        })
+    }
+
+    pub(super) fn render_family(&self, surface: Option<i32>) -> Option<&str> {
+        Self::system_family(self.text_family(surface))
+    }
+
+    pub(super) fn select_surface_font(&self, surface: Option<i32>) -> Option<SelectedFont> {
+        self.select_font(self.render_family(surface))
+    }
+
+    fn select_font(&self, family: Option<&str>) -> Option<SelectedFont> {
+        let family = family?;
+        if SESSION_FONT.with_borrow(Option::is_none) {
+            return None;
+        }
+        let face = self.system_fonts.load(family)?;
+        let previous = SESSION_FONT.replace(Some(face))?;
+        Some(SelectedFont {
+            previous,
+            _not_send: std::marker::PhantomData,
+        })
+    }
+
+    pub(super) fn select_font_id(&self, id: i32) -> Option<SelectedFont> {
+        self.select_font(Self::system_family(self.native_user.font_face(id)))
+    }
+}
+
 pub(crate) fn take_missing_glyphs() -> bool {
     MISSING_GLYPHS.with(|m| m.replace(false))
 }
@@ -485,6 +546,7 @@ pub(super) fn draw_window_text_node(
     for positioned in api.presentation_text_nodes(node_id, node) {
         let mut positioned = positioned.into_owned();
         positioned.style_spans = api.text_node_style_spans(&positioned);
+        let _face = api.select_surface_font(node.target_surface);
         draw_transformed_text_node(
             dest,
             &positioned,
@@ -787,6 +849,7 @@ fn draw_runtime_region(
                     .target_surface
                     .and_then(|surface| api.surface_chain_clip(surface))
                     .map(|mut clip| { clip.x -= origin[0] as f32; clip.y -= origin[1] as f32; clip });
+                let _face = api.select_surface_font(node.target_surface);
                 draw_transformed_text_node(
                     out,
                     &positioned,
@@ -824,6 +887,7 @@ pub(crate) fn compose_window_bitmap(api: &RuntimeTraceApi, window: i32) -> Optio
     {
         let mut positioned = (*node).clone();
         positioned.style_spans = api.text_node_style_spans(&node);
+        let _face = api.select_surface_font(node.target_surface);
         draw_transformed_text_node(
             &mut image,
             &positioned,
@@ -1009,6 +1073,7 @@ pub(crate) fn compose_graph_object(
                 width: clip.width,
                 height: clip.height,
             });
+        let _face = api.select_surface_font(node.target_surface);
         draw_transformed_text_node(
             &mut out,
             &positioned,
