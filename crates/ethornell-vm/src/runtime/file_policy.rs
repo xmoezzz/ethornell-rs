@@ -81,6 +81,22 @@ macro_rules! route {
 }
 
 impl SessionPolicy {
+    pub(crate) fn patch_name(&self, name: &str) -> Option<String> {
+        match self {
+            Self::Injected(p) => p.patch_name(name),
+            Self::Platform(_) => None,
+        }
+    }
+
+    pub(crate) fn patch_bytes(&self, name: &str) -> Option<Vec<u8>> {
+        self.read_loose(&self.patch_name(name)?).ok()
+    }
+
+    pub(crate) fn patch_size(&self, name: &str) -> Option<u64> {
+        let meta = self.metadata(&self.patch_name(name)?)?;
+        meta.is_file().then(|| meta.len())
+    }
+
     pub(crate) fn user_path(&self, name: &str) -> String {
         match self {
             #[cfg(not(hosted_files))]
@@ -135,6 +151,14 @@ thread_local! { static ACTIVE: RefCell<Option<SessionPolicy>> = const { RefCell:
 pub(crate) fn active() -> Option<SessionPolicy> {
     ACTIVE.with(|p| p.borrow().clone())
 }
+pub(crate) fn system_fonts_allowed() -> bool {
+    ACTIVE.with_borrow(|policy| match policy {
+        None => true,
+        Some(SessionPolicy::Injected(p)) => p.allow_system_fonts(),
+        Some(SessionPolicy::Platform(_)) => false,
+    })
+}
+
 pub(crate) fn restricted() -> bool {
     ACTIVE.with(|p| p.borrow().is_some())
 }

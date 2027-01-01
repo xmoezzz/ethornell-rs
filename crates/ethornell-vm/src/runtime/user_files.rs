@@ -204,6 +204,12 @@ pub(crate) fn find_runtime_file_from_root(
             .get(1)
             .is_some_and(|separator| *separator == b':');
     if path.is_absolute() || windows_absolute {
+        if let Ok(relative) = path.strip_prefix(native_root)
+            && !relative.as_os_str().is_empty()
+            && let Some(found) = resolve_existing_path_case_insensitive(native_root, relative)
+        {
+            return Some(found);
+        }
         return Some(path.to_path_buf());
     }
 
@@ -358,7 +364,8 @@ pub(crate) fn runtime_file_exists_from_root(
             return false;
         }
         if named_archive(archive) {
-            return find_runtime_resource(manager, archive, file).is_some();
+            return policy.patch_size(file).is_some()
+                || find_runtime_resource(manager, archive, file).is_some();
         }
         let Some(name) = scoped_name(archive, file) else {
             return false;
@@ -438,6 +445,9 @@ pub(crate) fn read_runtime_bytes(
             return None;
         }
         if named_archive(archive) {
+            if let Some(bytes) = policy.patch_bytes(file) {
+                return Some(bytes);
+            }
             let entry = find_runtime_resource(manager, archive, file)?;
             return manager.read_by_entry_decoded(&entry).ok();
         }
@@ -469,6 +479,15 @@ pub(crate) fn read_runtime_bytes(
             .read_by_entry_decoded(&entry)
             .ok()
             .filter(|b| b.len() <= 256 * 1024 * 1024);
+    }
+    // Standalone sessions can use loose patches with a different filename case.
+    if !is_empty_archive_arg(archive)
+        && !file.trim().is_empty()
+        && let Some(path) = find_runtime_file(manager, "", file)
+        && path.is_file()
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        return Some(bytes);
     }
     if let Some(path) = find_runtime_file(manager, archive, file)
         && let Ok(bytes) = std::fs::read(path)

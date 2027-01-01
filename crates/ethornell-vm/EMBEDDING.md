@@ -50,6 +50,13 @@ under the install root, return true from `UserStore::overlay_install_root`.
 This redirects native user-file operations to private storage. It leaves
 the resource provider read-only.
 
+Hosts can opt into installed font selection with
+`ResourceFiles::allow_system_fonts`. To apply indexed loose translation files
+before matching archive entries, enable `ResourceFiles::prefer_loose_resources`.
+These settings default to false and are scoped to the session. The resource
+provider stays read-only. Save routing and backups belong to the host's
+`UserStore`.
+
 ## Drive the game
 
 1. Call `step(now_ns)` with an absolute monotonic timestamp in nanoseconds.

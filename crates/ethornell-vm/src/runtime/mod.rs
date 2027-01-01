@@ -3271,6 +3271,9 @@ impl RuntimeTraceApi {
                 return -1;
             }
             if user_files::named_archive(archive) {
+                if let Some(size) = policy.patch_size(file) {
+                    return size.min(i32::MAX as u64) as i32;
+                }
                 return find_runtime_resource(&self.manager, archive, file)
                     .and_then(|e| self.manager.decoded_size_by_entry(&e).ok())
                     .map(|size| size.min(i32::MAX as u64) as i32)
@@ -3505,13 +3508,29 @@ impl RuntimeTraceApi {
                 return true;
             }
         }
-        let Some(entry) = find_runtime_resource(&self.manager, archive_name, resource_name) else {
-            return false;
+        let loose_bytes = if let Some(policy) = file_policy::active() {
+            policy.patch_bytes(resource_name)
+        } else {
+            let root = game_root_path(&self.manager);
+            find_runtime_file_from_root(&self.manager, &root, "", resource_name)
+                .filter(|path| path.is_file())
+                .and_then(|path| std::fs::read(path).ok())
+        };
+        let entry = if loose_bytes.is_none() {
+            let Some(entry) = find_runtime_resource(&self.manager, archive_name, resource_name)
+            else {
+                return false;
+            };
+            Some(entry)
+        } else {
+            None
         };
         if cfg!(target_os = "vita")
             && let Some(target_id) = target_id.filter(|_| self.graph_bitmap_unblend_color == 0)
         {
-            if let Ok((prefix, total_len)) = self.manager.read_by_entry_decoded_prefix(&entry, 32) {
+            if let Some(entry) = entry.as_ref()
+                && let Ok((prefix, total_len)) = self.manager.read_by_entry_decoded_prefix(entry, 32)
+            {
                 if let Some(header) = crate::image::probe_raw_bgi_header(&prefix, total_len) {
                     self.graph_image_formats
                         .insert(key.clone(), header.native_bitmap_format);
@@ -3526,7 +3545,7 @@ impl RuntimeTraceApi {
                     self.lazy_graph_images.insert(
                         key.clone(),
                         LazyGraphImage::Archive {
-                            entry,
+                            entry: entry.clone(),
                             width: header.width,
                             height: header.height,
                         },
@@ -3570,16 +3589,22 @@ impl RuntimeTraceApi {
         }
         #[cfg(target_os = "vita")]
         let read_start = Instant::now();
-        if self
-            .manager
-            .read_by_entry_decoded_into(&entry, &mut bytes)
-            .is_err()
-        {
-            self.image_decode_buffer = if bytes.capacity() <= IMAGE_DECODE_BUFFER_MAX_CAPACITY {
-                bytes
-            } else {
-                Vec::new()
-            };
+        if let Some(loose) = loose_bytes {
+            bytes = loose;
+        } else if let Some(entry) = entry.as_ref() {
+            if self
+                .manager
+                .read_by_entry_decoded_into(entry, &mut bytes)
+                .is_err()
+            {
+                self.image_decode_buffer = if bytes.capacity() <= IMAGE_DECODE_BUFFER_MAX_CAPACITY {
+                    bytes
+                } else {
+                    Vec::new()
+                };
+                return false;
+            }
+        } else {
             return false;
         }
 
