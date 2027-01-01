@@ -45,9 +45,17 @@ fn surface_configuration(
     limit: u32,
 ) -> Result<wgpu::SurfaceConfiguration> {
     validate_surface_size(width, height, limit)?;
-    let format = (!caps.formats.is_empty())
-        .then(|| gamma_space_surface_format(&caps.formats))
+    let format = gamma_space_surface_format(&caps.formats)
         .ok_or_else(|| EthornellError::Other("surface has no supported formats".into()))?;
+    // These pixels already contain SDR display values. In particular, Auto
+    // prefers linear scRGB on an FP16 surface, which lifts the midtones.
+    let color_space = if caps.format_capabilities.iter().any(|entry| {
+        entry.format == format && entry.color_spaces.contains(wgpu::SurfaceColorSpaces::SRGB)
+    }) {
+        wgpu::SurfaceColorSpace::Srgb
+    } else {
+        wgpu::SurfaceColorSpace::Auto
+    };
     let present_mode = caps
         .present_modes
         .iter()
@@ -68,14 +76,18 @@ fn surface_configuration(
         ));
     }
     Ok(wgpu::SurfaceConfiguration {
-        color_space: wgpu::SurfaceColorSpace::Auto,
+        color_space,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format,
         width,
         height,
         present_mode,
         alpha_mode,
-        view_formats: vec![],
+        view_formats: if format.is_srgb() {
+            vec![format.remove_srgb_suffix()]
+        } else {
+            Vec::new()
+        },
         desired_maximum_frame_latency: 2,
     })
 }
@@ -327,6 +339,12 @@ impl<'w> Renderer<'w> {
             device.limits().max_texture_dimension_2d,
         )?;
         configure_surface(&surface, &device, &config);
+        tracing::info!(
+            adapter = %adapter_name,
+            format = ?config.format,
+            color_space = ?config.color_space,
+            "configured game window surface"
+        );
         Self::with_device(Some(surface), device, queue, adapter_name, config, font, gpu_fault)
     }
 
@@ -369,7 +387,9 @@ impl<'w> Renderer<'w> {
         font: FontArc,
         gpu_fault: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     ) -> Result<Self> {
-        let format = config.format;
+        // A window can offer a non-sRGB view of an sRGB surface. For a
+        // host-owned attachment the pipeline must use the exact supplied format.
+        let format = config.view_formats.first().copied().unwrap_or(config.format);
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ethornell-texture-layout"),
@@ -1014,9 +1034,11 @@ impl<'w> Renderer<'w> {
         };
         #[cfg(not(target_arch = "wasm32"))]
         let acquired = acquire.elapsed();
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let target_format = self.config.view_formats.first().copied().unwrap_or(self.config.format);
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(target_format),
+            ..Default::default()
+        });
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1368,19 +1390,17 @@ impl<'w> Renderer<'w> {
     }
 }
 
-/// The target composites in gamma space: its blends act on the stored 8-bit
-/// values, as the CPU compositor here does. With an sRGB surface and sRGB
-/// textures the GPU blended in linear light instead, which brightens every
-/// partial blend: half-transparent windows over dark scenes, fades and
-/// layered images came out lighter than in the target and than the CPU
-/// captures of the same frames. So the surface and the textures are not
-/// sRGB.
-fn gamma_space_surface_format(formats: &[wgpu::TextureFormat]) -> wgpu::TextureFormat {
-    formats
-        .iter()
-        .copied()
-        .find(|format| !format.is_srgb())
-        .unwrap_or(formats[0])
+/// Match the CPU compositor's 8-bit gamma-space blends. An sRGB surface
+/// with an unorm view also preserves the stored bytes. Keep the driver's
+/// order within each preference level.
+fn gamma_space_surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
+    use wgpu::TextureFormat::*;
+    formats.iter().copied().min_by_key(|format| match format {
+        Bgra8Unorm | Rgba8Unorm => 0,
+        Bgra8UnormSrgb | Rgba8UnormSrgb => 1,
+        Rgb10a2Unorm => 2,
+        _ => 3,
+    })
 }
 #[cfg(test)]
 mod native_blend_tests {
@@ -1442,7 +1462,7 @@ mod viewport_tests {
         ];
         assert_eq!(
             gamma_space_surface_format(&formats),
-            wgpu::TextureFormat::Bgra8Unorm
+            Some(wgpu::TextureFormat::Bgra8Unorm)
         );
     }
 
@@ -1610,6 +1630,47 @@ mod surface_tests {
         assert_eq!(config.format, wgpu::TextureFormat::Rgba8Unorm);
         assert_eq!(config.present_mode, wgpu::PresentMode::Fifo);
         assert_eq!(config.alpha_mode, wgpu::CompositeAlphaMode::Opaque);
+    }
+
+    #[test]
+    fn surface_prefers_sdr_even_when_float_precedes_unorm() {
+        use wgpu::TextureFormat::*;
+        let mut caps = capabilities();
+        caps.formats = vec![
+            Bgra8UnormSrgb, Rgba8UnormSrgb, Rgba16Float, Rgb10a2Unorm, Bgra8Unorm, Rgba8Unorm,
+        ];
+        caps.format_capabilities = vec![
+            wgpu::SurfaceFormatCapabilities {
+                format: Rgba16Float,
+                color_spaces: wgpu::SurfaceColorSpaces::SRGB
+                    | wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
+            },
+            wgpu::SurfaceFormatCapabilities {
+                format: Bgra8Unorm,
+                color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+            },
+        ];
+        let config = surface_configuration(&caps, 800, 600, 2048).unwrap();
+        assert_eq!(config.format, Bgra8Unorm);
+        assert_eq!(config.color_space, wgpu::SurfaceColorSpace::Srgb);
+        assert!(config.view_formats.is_empty());
+
+        caps.formats = vec![Rgba16Float];
+        let config = surface_configuration(&caps, 800, 600, 2048).unwrap();
+        assert_eq!(config.color_space, wgpu::SurfaceColorSpace::Srgb);
+        caps.format_capabilities[0].color_spaces = wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR;
+        let config = surface_configuration(&caps, 800, 600, 2048).unwrap();
+        assert_eq!(config.color_space, wgpu::SurfaceColorSpace::Auto);
+    }
+
+    #[test]
+    fn srgb_surface_retains_an_unorm_view_for_gamma_space_blending() {
+        use wgpu::TextureFormat::*;
+        let mut caps = capabilities();
+        caps.formats = vec![Rgba16Float, Rgba8UnormSrgb];
+        let config = surface_configuration(&caps, 800, 600, 2048).unwrap();
+        assert_eq!(config.format, Rgba8UnormSrgb);
+        assert_eq!(config.view_formats, [Rgba8Unorm]);
     }
 
     #[test]

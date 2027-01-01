@@ -125,9 +125,15 @@ fn host_owns_device_encoder_and_submission() {
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
-    let format = wgpu::TextureFormat::Rgba8Unorm;
+    for format in [wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Rgba8UnormSrgb] {
+        render_host_target(&device, &queue, format);
+    }
+}
+
+#[cfg(not(console_backend))]
+fn render_host_target(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) {
     let mut game = session(&Arc::new(Saves::default()), 0x80);
-    game.attach_graphics(&device, &queue, format, 320, 240)
+    game.attach_graphics(device, queue, format, 320, 240)
         .unwrap();
     game.step(0).unwrap();
     game.step(16_000_000).unwrap();
