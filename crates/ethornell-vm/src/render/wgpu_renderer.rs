@@ -157,12 +157,68 @@ impl TextCacheKey {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct Vertex {
     position: [f32; 2],
     texcoord: [f32; 2],
     opacity: f32,
     ignore_source_alpha: f32,
+}
+
+/// Movie frames and bitmap updates often change only the bound texture.
+/// Keep the previous vertices and replace the immutable GPU buffer only
+/// when geometry changes. Earlier encoders may still refer to the old one.
+#[derive(Default)]
+struct FrameGeometry {
+    vertices: Vec<Vertex>,
+    buffer: Option<wgpu::Buffer>,
+    used: usize,
+}
+
+impl FrameGeometry {
+    fn begin(&mut self) {
+        self.used = 0;
+    }
+
+    fn push(&mut self, vertices: &[Vertex]) -> std::ops::Range<u32> {
+        let start = self.used;
+        self.used += vertices.len();
+        if self.vertices.get(start..self.used) != Some(vertices) {
+            self.buffer = None;
+            self.vertices.truncate(start);
+            self.vertices.extend_from_slice(vertices);
+        }
+        start as u32..self.used as u32
+    }
+
+    fn finish(&mut self, device: &wgpu::Device) -> Option<&wgpu::Buffer> {
+        if self.used == 0 {
+            self.buffer = None;
+            self.vertices.clear();
+            return None;
+        }
+        // A shorter draw list may reuse a prefix of the existing buffer.
+        if self.buffer.is_none() {
+            self.vertices.truncate(self.used);
+            self.buffer = Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("ethornell-frame-vertices"),
+                contents: bytemuck::cast_slice(&self.vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            }));
+        }
+        self.buffer.as_ref()
+    }
+}
+
+fn update_draw_order(order: &mut Vec<(i32, usize)>, commands: &[RenderCommand]) {
+    order.clear();
+    for (index, command) in commands.iter().enumerate() {
+        if let RenderCommand::DrawTexture { z, .. } | RenderCommand::DrawText { z, .. } = command {
+            order.push((*z, index));
+        }
+    }
+    // The original index preserves painter order for equal depths.
+    order.sort_unstable();
 }
 
 impl Vertex {
@@ -242,6 +298,8 @@ pub struct Renderer<'w> {
     text_cache: BTreeMap<TextCacheKey, TextureHandle>,
     next_texture_id: TextureId,
     commands: Vec<RenderCommand>,
+    draw_order: Vec<(i32, usize)>,
+    geometry: FrameGeometry,
     font: FontArc,
     font_fallback: FontFallback,
     virtual_width: f32,
@@ -537,6 +595,8 @@ impl<'w> Renderer<'w> {
             text_cache: BTreeMap::new(),
             next_texture_id: 1,
             commands: Vec::new(),
+            draw_order: Vec::new(),
+            geometry: FrameGeometry::default(),
             font,
             font_fallback: FontFallback::default(),
             virtual_width: 1280.0,
@@ -983,6 +1043,7 @@ impl<'w> Renderer<'w> {
             return;
         }
         self.invalidate_presentation();
+        update_draw_order(&mut self.draw_order, commands);
         self.commands.clear();
         for command in commands {
             if let RenderCommand::Clear { color } = command {
@@ -1072,22 +1133,13 @@ impl<'w> Renderer<'w> {
         hidpi_text: bool,
     ) -> Result<()> {
         self.check_gpu()?;
-        let mut draw_items = Vec::new();
-        let mut frame_vertices = Vec::<Vertex>::new();
+        let mut draw_items = Vec::with_capacity(self.draw_order.len());
+        self.geometry.begin();
         let mut active_text_keys = BTreeSet::new();
-        let mut draw_commands: Vec<_> = self
-            .commands
-            .iter()
-            .filter_map(|command| match command {
-                RenderCommand::DrawTexture { z, .. } => Some((*z, command.clone())),
-                RenderCommand::DrawText { z, .. } => Some((*z, command.clone())),
-                RenderCommand::Clear { .. } => None,
-            })
-            .collect();
-        draw_commands.sort_by_key(|(z, _)| *z);
         let (scale_x, scale_y, _, _) = self.viewport();
         let raster_scale = text_raster_scale(hidpi_text, scale_x, scale_y);
-        for (_, command) in draw_commands {
+        for draw in 0..self.draw_order.len() {
+            let index = self.draw_order[draw].1;
             let (
                 texture,
                 x,
@@ -1105,7 +1157,7 @@ impl<'w> Renderer<'w> {
                 destination_quad,
                 linear_sampling,
                 clip,
-            ) = match command {
+            ) = match self.commands[index] {
                 RenderCommand::DrawTexture {
                     texture,
                     x,
@@ -1277,9 +1329,7 @@ impl<'w> Renderer<'w> {
                     self.config.height as f32,
                 )
             };
-            let vertex_start = frame_vertices.len() as u32;
-            frame_vertices.extend_from_slice(&vertices);
-            let vertex_range = vertex_start..vertex_start + vertices.len() as u32;
+            let vertex_range = self.geometry.push(&vertices);
             draw_items.push((
                 texture,
                 vertex_range,
@@ -1302,18 +1352,7 @@ impl<'w> Renderer<'w> {
             }
         }
 
-        // The target renderer preserves the submitted composition order, but it
-        // does not require one host GPU allocation per sprite.  Keep all quads
-        // in one frame-local vertex buffer so a scene with many display objects
-        // does not create hundreds of tiny Metal/D3D/Vulkan buffers every frame.
-        let frame_vertex_buffer = (!frame_vertices.is_empty()).then(|| {
-            self.device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("ethornell-frame-vertices"),
-                    contents: bytemuck::cast_slice(&frame_vertices),
-                    usage: wgpu::BufferUsages::VERTEX,
-                })
-        });
+        let frame_vertex_buffer = self.geometry.finish(&self.device);
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1332,7 +1371,7 @@ impl<'w> Renderer<'w> {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if let Some(vertex_buffer) = frame_vertex_buffer.as_ref() {
+            if let Some(vertex_buffer) = frame_vertex_buffer {
                 pass.set_vertex_buffer(0, vertex_buffer.slice(..));
             }
             for (texture, vertex_range, scissor, pipeline_kind, opacity, linear_sampling) in
@@ -1444,6 +1483,76 @@ mod native_blend_tests {
             native_pipeline_kind(0xf0, 0.5, false),
             NativePipelineKind::ConstantInterpolation
         );
+    }
+}
+
+#[cfg(test)]
+mod retained_draw_tests {
+    use super::*;
+
+    #[test]
+    fn draw_order_is_stable_for_same_depth_and_drops_old_indices() {
+        let text = |z| RenderCommand::DrawText {
+            font_family: None,
+            text: "test".into(),
+            x: 0.,
+            y: 0.,
+            color: [1.; 4],
+            size: 16.,
+            line_height: None,
+            styles: vec![],
+            glow: None,
+            clip: None,
+            z,
+        };
+        let commands = [
+            text(7),
+            RenderCommand::Clear { color: [0.; 4] },
+            text(-2),
+            text(7),
+            text(-2),
+        ];
+        let mut order = Vec::new();
+        update_draw_order(&mut order, &commands);
+        assert_eq!(order, [(-2, 2), (-2, 4), (7, 0), (7, 3)]);
+        update_draw_order(&mut order, &commands[1..2]);
+        assert!(order.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter"]
+    fn vertex_upload_reuses_unchanged_geometry_and_protects_queued_draws() {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, _) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let mut geometry = FrameGeometry::default();
+        let a = Vertex {
+            position: [0., 1.],
+            texcoord: [0., 0.],
+            opacity: 1.,
+            ignore_source_alpha: 0.,
+        };
+        let b = Vertex { opacity: 0.5, ..a };
+        geometry.begin();
+        assert_eq!(geometry.push(&[a; 6]), 0..6);
+        assert_eq!(geometry.push(&[b; 6]), 6..12);
+        let first = geometry.finish(&device).unwrap().clone();
+        for count in [12, 6, 12] {
+            geometry.begin();
+            geometry.push(&[a; 6]);
+            if count == 12 {
+                geometry.push(&[b; 6]);
+            }
+            assert_eq!(geometry.finish(&device), Some(&first));
+        }
+        geometry.begin();
+        geometry.push(&[a; 12]);
+        assert_ne!(geometry.finish(&device), Some(&first));
+        geometry.begin();
+        assert!(geometry.finish(&device).is_none());
+        geometry.begin();
+        geometry.push(&[a, b]);
+        assert!(geometry.finish(&device).is_some());
     }
 }
 

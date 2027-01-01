@@ -1,6 +1,7 @@
 use super::*;
 use crate::runtime::snapshot::TextNodeShadow;
 use crate::render::TextGlow;
+use std::borrow::Cow;
 
 const MAX_FRAME_ITEMS: usize = 65_536;
 const MAX_FRAME_TEXTURE_BYTES: usize = 256 * 1024 * 1024;
@@ -21,12 +22,12 @@ fn clear_frame() -> Vec<RenderCommand> {
 
 /// Keep the last submitted scene while global DirectShow samples own the
 /// presentation surface. Bitmap-backed samples remain ordinary scene inputs.
-pub(crate) fn prepare_frame(
+pub(crate) fn prepare_frame<'a>(
     renderer: &mut Renderer<'_>,
     api: &mut RuntimeTraceApi,
     textures: &mut BTreeMap<String, CachedGraphTexture>,
-    presenter: &mut GpuPresenter,
-) -> Result<Option<Vec<RenderCommand>>> {
+    presenter: &'a mut GpuPresenter,
+) -> Result<Option<Cow<'a, [RenderCommand]>>> {
     #[cfg(not(console_backend))]
     if api.native_system.raster_wait == RasterWaitVariant::Reconfigure {
         renderer.set_raster_wait(api.native_system.raster_wait_enabled != 0);
@@ -75,12 +76,16 @@ pub(crate) fn prepare_frame(
             let (_, cached) = presenter.movie_texture.as_ref().expect("movie texture");
             commands.push(texture_command(&item, &cached.handle, graph_render_z(item.z)));
         }
-        commands
+        Cow::Owned(commands)
     } else {
         if let Some((_, old)) = presenter.movie_texture.take() {
             renderer.remove_texture(old.handle.id);
         }
-        if presenter.scene.is_empty() { clear_frame() } else { presenter.scene.clone() }
+        if presenter.scene.is_empty() {
+            Cow::Owned(clear_frame())
+        } else {
+            Cow::Borrowed(presenter.scene.as_slice())
+        }
     };
     presenter.schedule.commit(plan);
     Ok(Some(commands))

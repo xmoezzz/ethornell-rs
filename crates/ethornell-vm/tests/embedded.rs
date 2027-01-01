@@ -133,8 +133,10 @@ fn host_owns_device_encoder_and_submission() {
 #[cfg(not(console_backend))]
 fn render_host_target(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) {
     let mut game = session(&Arc::new(Saves::default()), 0x80);
+    assert!(!game.needs_render());
     game.attach_graphics(device, queue, format, 320, 240)
         .unwrap();
+    assert!(game.needs_render());
     game.step(0).unwrap();
     game.step(16_000_000).unwrap();
     assert!(game.take_frame().is_none());
@@ -156,8 +158,14 @@ fn render_host_target(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::
     let mut encoder = device.create_command_encoder(&Default::default());
     game.render_to(&view, &mut encoder).unwrap();
     queue.submit([encoder.finish()]);
+    assert!(!game.needs_render());
+    game.step(16_000_000).unwrap();
+    assert!(!game.needs_render());
+    game.resize_surface(640, 480).unwrap();
+    assert!(game.needs_render());
     assert_eq!(game.take_pcm().len(), 768);
     game.detach_graphics().unwrap();
+    assert!(!game.needs_render());
     game.step(32_000_000).unwrap();
     game.step(48_000_000).unwrap();
     assert!(game.take_frame().is_some());

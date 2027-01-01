@@ -89,6 +89,9 @@ The default CPU path returns the latest changed RGBA frame from
 For direct rendering with wgpu 30.0.1, call
 `attach_graphics(&device, &queue, format, width, height)`. After stepping,
 call `render_to(&view, &mut encoder)` with a matching single-sample render
-attachment. Append any host overlays, submit the encoder and present in
-the host. Call `resize_surface` when the target size changes. Use
+attachment. Hosts retaining a complete game texture can skip encoding when
+`needs_render()` is false. Keep stepping, handling events and mixing audio.
+Always encode when a fresh destination needs contents. Append any host
+overlays, submit the encoder and present in the host. Call
+`resize_surface` when the target size changes. Use
 `detach_graphics()` to resume CPU output.

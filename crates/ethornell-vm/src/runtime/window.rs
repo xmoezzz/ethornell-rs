@@ -957,7 +957,7 @@ impl ApplicationHandler for WindowApp {
                             z: 10,
                         });
                     }
-                    Some(commands)
+                    Some(commands.into())
                 };
                 let changed = commands.is_some();
                 if let Some(commands) = commands {

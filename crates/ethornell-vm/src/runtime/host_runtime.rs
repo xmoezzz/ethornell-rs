@@ -620,6 +620,16 @@ impl HostRuntime {
         self.attach_renderer(renderer, width, height, generation)
     }
 
+    /// True when a retained external target needs its first draw or has
+    /// changed since the last successful encode. Keep stepping and draining
+    /// events/audio even when the previous picture can be reused.
+    #[cfg(not(console_backend))]
+    pub fn needs_render(&self) -> bool {
+        self.renderer.as_ref().is_some_and(|renderer| {
+            renderer.external_target() && renderer.needs_present()
+        })
+    }
+
     /// Encode the retained game scene into the supplied target. The caller
     /// can append overlays before submitting the encoder and presenting.
     #[cfg(not(console_backend))]
