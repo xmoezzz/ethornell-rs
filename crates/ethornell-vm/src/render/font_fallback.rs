@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use crate::render::FontProvider;
+use crate::render::{FontProvider, SystemFonts};
 
 pub const ZERO_WIDTH_SPACE: char = '\u{200b}';
 
@@ -14,6 +14,7 @@ pub const ZERO_WIDTH_SPACE: char = '\u{200b}';
 pub struct FontFallback(Option<Arc<FallbackState>>);
 
 struct FallbackState {
+    system_fonts: Arc<SystemFonts>,
     strict: bool,
     find_face: Box<dyn Fn(char) -> Option<FontArc> + Send + Sync>,
     resolved: Mutex<HashMap<char, Option<FontArc>>>,
@@ -62,6 +63,7 @@ impl FontFallback {
         find_face: impl Fn(char) -> Option<FontArc> + Send + Sync + 'static,
     ) -> Self {
         Self(Some(Arc::new(FallbackState {
+            system_fonts: Arc::default(),
             strict,
             find_face: Box::new(find_face),
             resolved: Mutex::new(HashMap::new()),
@@ -70,6 +72,10 @@ impl FontFallback {
                 glyphs: Mutex::new(HashMap::new()),
             }),
         })))
+    }
+
+    pub(crate) fn system_fonts(&self) -> Option<&Arc<SystemFonts>> {
+        self.0.as_ref().map(|state| &state.system_fonts)
     }
 
     /// Reuse installed faces across missing characters for the lifetime of this game.
@@ -132,6 +138,20 @@ impl FontFallback {
                 missing: true,
             };
         };
+        // A selected Latin face can miss a whole line of CJK. Prefer the
+        // game's original face before consulting the system glyph cache.
+        if let Some(session) = outlines
+            && !std::ptr::eq(session.font.font_data(), primary.font_data())
+        {
+            let id = session.font.glyph_id(ch);
+            if id.0 != 0 && (ch.is_whitespace() || session.contains(&session.font, id)) {
+                return ResolvedGlyph {
+                    font: Cow::Owned(session.font.clone()),
+                    id: Some(id),
+                    missing: false,
+                };
+            }
+        }
         let face = state.resolved.lock().ok().and_then(|mut resolved| {
             resolved
                 .entry(ch)
@@ -209,6 +229,17 @@ mod tests {
         let offset = u32::from_be_bytes(table[8..12].try_into().unwrap()) as usize;
         bytes[offset + 2..offset + 4].fill(0);
         FontProvider::load_bytes(bytes, 0).unwrap()
+    }
+
+    #[test]
+    fn selected_font_falls_back_to_the_session_before_system_search() {
+        let session = FontProvider::load_system_cjk_font().unwrap();
+        let selected = without_cmap(&session);
+        let fallback = FontFallback::new(true, Some(&session), |_| panic!("unexpected lookup"));
+        let resolved = fallback.resolve(&selected, '中');
+        assert!(!resolved.missing);
+        assert!(std::ptr::eq(resolved.font.font_data(), session.font_data()));
+        assert_eq!(resolved.id, Some(session.glyph_id('中')));
     }
 
     #[test]
