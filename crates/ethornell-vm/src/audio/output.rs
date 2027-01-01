@@ -30,6 +30,27 @@ pub enum PlatformBackend {
     Pcm(Option<Box<Renderer>>),
 }
 
+/// Sole consumer of one embedded session's 48 kHz stereo mixer.
+pub struct PcmRenderer(pub(super) Box<Renderer>);
+
+impl PcmRenderer {
+    /// Fill one host interval, processing queued sound commands at its start.
+    pub fn render(&mut self, out: &mut [[f32; 2]]) {
+        render(&mut self.0, out);
+    }
+}
+
+fn render(renderer: &mut Renderer, out: &mut [[f32; 2]]) {
+    if out.is_empty() {
+        return;
+    }
+    renderer.on_start_processing();
+    for frame in out {
+        let f = renderer.process();
+        *frame = [f.left, f.right];
+    }
+}
+
 impl Backend for PlatformBackend {
     type Settings = Output;
     type Error = String;
@@ -71,11 +92,9 @@ impl PlatformBackend {
             return Ok(());
         };
         out.try_reserve(count).map_err(|e| e.to_string())?;
-        renderer.on_start_processing();
-        out.extend((0..count).map(|_| {
-            let f = renderer.process();
-            [f.left, f.right]
-        }));
+        let start = out.len();
+        out.resize(start + count, [0.; 2]);
+        render(renderer, &mut out[start..]);
         Ok(())
     }
 }

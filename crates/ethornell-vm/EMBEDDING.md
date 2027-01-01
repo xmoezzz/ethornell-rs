@@ -69,6 +69,10 @@ provider stays read-only. Save routing and backups belong to the host's
 3. Drain `take_pcm()` after every step, even when the image is unchanged.
    It returns accumulated stereo pairs of f32 samples at 48 kHz. Set
    `silent = true` to run without mixing.
+   A host with an independent audio clock can call `take_pcm_renderer()`
+   once at startup and pull stereo samples through `PcmRenderer::render`
+   while the VM is busy. After a successful transfer, stepping the VM
+   no longer produces PCM for `take_pcm()`.
 4. Drain `poll_event()`. Kind 1 reports status, 3 signals closure and 4
    updates the window title. Answer confirmation requests (2) with
    `complete_request`. Read a dialog (5) with `request_payload` and return
