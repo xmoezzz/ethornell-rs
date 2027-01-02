@@ -394,7 +394,9 @@ impl CThread {
 
     pub(crate) fn sync_operand_index(&mut self, stack_len: usize) {
         let capacity = self.native.operand_capacity.max(1) as usize;
-        self.native.operand_index = (stack_len % capacity) as u32;
+        // A division for every push and pop is expensive on the consoles.
+        let index = if stack_len < capacity { stack_len } else { stack_len % capacity };
+        self.native.operand_index = index as u32;
         // Non-zero audit handle: the actual values remain in Vm's portable
         // operand storage until the full ring allocator is moved here.
         self.native.operand_ring = if capacity != 0 { 1 } else { 0 };
