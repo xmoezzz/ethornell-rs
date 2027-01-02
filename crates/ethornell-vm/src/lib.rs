@@ -12491,6 +12491,8 @@ impl Vm {
             (0x92, 0x90) => 13,
             (0x92, 0x91) => 9,
             (0x92, 0x9c) => 17,
+            // Glyph slots follow Sys81:00 even when the system encoding is UTF-8.
+            (0x92, 0x98) => return self.native_utf8_enabled().then_some(encoding_rs::UTF_8),
             _ => return None,
         };
         let operand = self.operand_from_top(from_top)?;
