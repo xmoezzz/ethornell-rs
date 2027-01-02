@@ -45,9 +45,17 @@ fn surface_configuration(
     limit: u32,
 ) -> Result<wgpu::SurfaceConfiguration> {
     validate_surface_size(width, height, limit)?;
-    let format = (!caps.formats.is_empty())
-        .then(|| gamma_space_surface_format(&caps.formats))
+    let format = gamma_space_surface_format(&caps.formats)
         .ok_or_else(|| EthornellError::Other("surface has no supported formats".into()))?;
+    // These pixels already contain SDR display values. In particular, Auto
+    // prefers linear scRGB on an FP16 surface, which lifts the midtones.
+    let color_space = if caps.format_capabilities.iter().any(|entry| {
+        entry.format == format && entry.color_spaces.contains(wgpu::SurfaceColorSpaces::SRGB)
+    }) {
+        wgpu::SurfaceColorSpace::Srgb
+    } else {
+        wgpu::SurfaceColorSpace::Auto
+    };
     let present_mode = caps
         .present_modes
         .iter()
@@ -68,14 +76,18 @@ fn surface_configuration(
         ));
     }
     Ok(wgpu::SurfaceConfiguration {
-        color_space: wgpu::SurfaceColorSpace::Auto,
+        color_space,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format,
         width,
         height,
         present_mode,
         alpha_mode,
-        view_formats: vec![],
+        view_formats: if format.is_srgb() {
+            vec![format.remove_srgb_suffix()]
+        } else {
+            Vec::new()
+        },
         desired_maximum_frame_latency: 2,
     })
 }
@@ -113,6 +125,7 @@ struct TextureRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct TextCacheKey {
+    font_family: Option<String>,
     text: String,
     size_bits: u32,
     line_height_bits: Option<u32>,
@@ -123,6 +136,7 @@ struct TextCacheKey {
 
 impl TextCacheKey {
     fn new(
+        font_family: Option<String>,
         text: &str,
         size: f32,
         line_height: Option<f32>,
@@ -131,6 +145,7 @@ impl TextCacheKey {
         glow: Option<TextGlow>,
     ) -> Self {
         Self {
+            font_family,
             text: text.to_string(),
             size_bits: size.to_bits(),
             line_height_bits: line_height.map(f32::to_bits),
@@ -142,12 +157,68 @@ impl TextCacheKey {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct Vertex {
     position: [f32; 2],
     texcoord: [f32; 2],
     opacity: f32,
     ignore_source_alpha: f32,
+}
+
+/// Movie frames and bitmap updates often change only the bound texture.
+/// Keep the previous vertices and replace the immutable GPU buffer only
+/// when geometry changes. Earlier encoders may still refer to the old one.
+#[derive(Default)]
+struct FrameGeometry {
+    vertices: Vec<Vertex>,
+    buffer: Option<wgpu::Buffer>,
+    used: usize,
+}
+
+impl FrameGeometry {
+    fn begin(&mut self) {
+        self.used = 0;
+    }
+
+    fn push(&mut self, vertices: &[Vertex]) -> std::ops::Range<u32> {
+        let start = self.used;
+        self.used += vertices.len();
+        if self.vertices.get(start..self.used) != Some(vertices) {
+            self.buffer = None;
+            self.vertices.truncate(start);
+            self.vertices.extend_from_slice(vertices);
+        }
+        start as u32..self.used as u32
+    }
+
+    fn finish(&mut self, device: &wgpu::Device) -> Option<&wgpu::Buffer> {
+        if self.used == 0 {
+            self.buffer = None;
+            self.vertices.clear();
+            return None;
+        }
+        // A shorter draw list may reuse a prefix of the existing buffer.
+        if self.buffer.is_none() {
+            self.vertices.truncate(self.used);
+            self.buffer = Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("ethornell-frame-vertices"),
+                contents: bytemuck::cast_slice(&self.vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            }));
+        }
+        self.buffer.as_ref()
+    }
+}
+
+fn update_draw_order(order: &mut Vec<(i32, usize)>, commands: &[RenderCommand]) {
+    order.clear();
+    for (index, command) in commands.iter().enumerate() {
+        if let RenderCommand::DrawTexture { z, .. } | RenderCommand::DrawText { z, .. } = command {
+            order.push((*z, index));
+        }
+    }
+    // The original index preserves painter order for equal depths.
+    order.sort_unstable();
 }
 
 impl Vertex {
@@ -227,6 +298,8 @@ pub struct Renderer<'w> {
     text_cache: BTreeMap<TextCacheKey, TextureHandle>,
     next_texture_id: TextureId,
     commands: Vec<RenderCommand>,
+    draw_order: Vec<(i32, usize)>,
+    geometry: FrameGeometry,
     font: FontArc,
     font_fallback: FontFallback,
     virtual_width: f32,
@@ -324,6 +397,12 @@ impl<'w> Renderer<'w> {
             device.limits().max_texture_dimension_2d,
         )?;
         configure_surface(&surface, &device, &config);
+        tracing::info!(
+            adapter = %adapter_name,
+            format = ?config.format,
+            color_space = ?config.color_space,
+            "configured game window surface"
+        );
         Self::with_device(Some(surface), device, queue, adapter_name, config, font, gpu_fault)
     }
 
@@ -366,7 +445,9 @@ impl<'w> Renderer<'w> {
         font: FontArc,
         gpu_fault: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     ) -> Result<Self> {
-        let format = config.format;
+        // A window can offer a non-sRGB view of an sRGB surface. For a
+        // host-owned attachment the pipeline must use the exact supplied format.
+        let format = config.view_formats.first().copied().unwrap_or(config.format);
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ethornell-texture-layout"),
@@ -514,6 +595,8 @@ impl<'w> Renderer<'w> {
             text_cache: BTreeMap::new(),
             next_texture_id: 1,
             commands: Vec::new(),
+            draw_order: Vec::new(),
+            geometry: FrameGeometry::default(),
             font,
             font_fallback: FontFallback::default(),
             virtual_width: 1280.0,
@@ -960,6 +1043,7 @@ impl<'w> Renderer<'w> {
             return;
         }
         self.invalidate_presentation();
+        update_draw_order(&mut self.draw_order, commands);
         self.commands.clear();
         for command in commands {
             if let RenderCommand::Clear { color } = command {
@@ -1011,9 +1095,11 @@ impl<'w> Renderer<'w> {
         };
         #[cfg(not(target_arch = "wasm32"))]
         let acquired = acquire.elapsed();
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let target_format = self.config.view_formats.first().copied().unwrap_or(self.config.format);
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(target_format),
+            ..Default::default()
+        });
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1047,22 +1133,13 @@ impl<'w> Renderer<'w> {
         hidpi_text: bool,
     ) -> Result<()> {
         self.check_gpu()?;
-        let mut draw_items = Vec::new();
-        let mut frame_vertices = Vec::<Vertex>::new();
+        let mut draw_items = Vec::with_capacity(self.draw_order.len());
+        self.geometry.begin();
         let mut active_text_keys = BTreeSet::new();
-        let mut draw_commands: Vec<_> = self
-            .commands
-            .iter()
-            .filter_map(|command| match command {
-                RenderCommand::DrawTexture { z, .. } => Some((*z, command.clone())),
-                RenderCommand::DrawText { z, .. } => Some((*z, command.clone())),
-                RenderCommand::Clear { .. } => None,
-            })
-            .collect();
-        draw_commands.sort_by_key(|(z, _)| *z);
         let (scale_x, scale_y, _, _) = self.viewport();
         let raster_scale = text_raster_scale(hidpi_text, scale_x, scale_y);
-        for (_, command) in draw_commands {
+        for draw in 0..self.draw_order.len() {
+            let index = self.draw_order[draw].1;
             let (
                 texture,
                 x,
@@ -1080,7 +1157,7 @@ impl<'w> Renderer<'w> {
                 destination_quad,
                 linear_sampling,
                 clip,
-            ) = match command {
+            ) = match self.commands[index] {
                 RenderCommand::DrawTexture {
                     texture,
                     x,
@@ -1123,13 +1200,14 @@ impl<'w> Renderer<'w> {
                     )
                 }
                 RenderCommand::DrawText {
-                    text,
+                    ref font_family,
+                    ref text,
                     x,
                     y,
                     color,
                     size,
                     line_height,
-                    styles,
+                    ref styles,
                     glow,
                     clip,
                     ..
@@ -1138,26 +1216,30 @@ impl<'w> Renderer<'w> {
                     let raster_pitch = line_height.map(|pitch| pitch * raster_scale);
                     let raster_glow = glow.map(|glow| glow.at_raster_scale(raster_scale));
                     let key = TextCacheKey::new(
-                        &text,
+                        font_family.clone(),
+                        text,
                         raster_size,
                         raster_pitch,
                         color,
-                        &styles,
+                        styles,
                         raster_glow,
                     );
                     active_text_keys.insert(key.clone());
                     let handle = if let Some(handle) = self.text_cache.get(&key).cloned() {
                         handle
                     } else {
-                        self.font_fallback.require_coverage(&self.font, &text)?;
+                        let selected = key.font_family.as_deref()
+                            .and_then(|name| self.font_fallback.system_fonts()?.load(name));
+                        let font = selected.as_ref().unwrap_or(&self.font);
+                        self.font_fallback.require_coverage(font, text)?;
                         let mut image = rasterize_text_with_cache(
-                            &self.font,
+                            font,
                             &self.font_fallback,
-                            &text,
+                            text,
                             raster_size,
                             raster_pitch,
                             color,
-                            &styles,
+                            styles,
                             None,
                         );
                         if let Some(glow) = raster_glow {
@@ -1247,9 +1329,7 @@ impl<'w> Renderer<'w> {
                     self.config.height as f32,
                 )
             };
-            let vertex_start = frame_vertices.len() as u32;
-            frame_vertices.extend_from_slice(&vertices);
-            let vertex_range = vertex_start..vertex_start + vertices.len() as u32;
+            let vertex_range = self.geometry.push(&vertices);
             draw_items.push((
                 texture,
                 vertex_range,
@@ -1272,18 +1352,7 @@ impl<'w> Renderer<'w> {
             }
         }
 
-        // The target renderer preserves the submitted composition order, but it
-        // does not require one host GPU allocation per sprite.  Keep all quads
-        // in one frame-local vertex buffer so a scene with many display objects
-        // does not create hundreds of tiny Metal/D3D/Vulkan buffers every frame.
-        let frame_vertex_buffer = (!frame_vertices.is_empty()).then(|| {
-            self.device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("ethornell-frame-vertices"),
-                    contents: bytemuck::cast_slice(&frame_vertices),
-                    usage: wgpu::BufferUsages::VERTEX,
-                })
-        });
+        let frame_vertex_buffer = self.geometry.finish(&self.device);
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1302,7 +1371,7 @@ impl<'w> Renderer<'w> {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if let Some(vertex_buffer) = frame_vertex_buffer.as_ref() {
+            if let Some(vertex_buffer) = frame_vertex_buffer {
                 pass.set_vertex_buffer(0, vertex_buffer.slice(..));
             }
             for (texture, vertex_range, scissor, pipeline_kind, opacity, linear_sampling) in
@@ -1360,19 +1429,17 @@ impl<'w> Renderer<'w> {
     }
 }
 
-/// The target composites in gamma space: its blends act on the stored 8-bit
-/// values, as the CPU compositor here does. With an sRGB surface and sRGB
-/// textures the GPU blended in linear light instead, which brightens every
-/// partial blend: half-transparent windows over dark scenes, fades and
-/// layered images came out lighter than in the target and than the CPU
-/// captures of the same frames. So the surface and the textures are not
-/// sRGB.
-fn gamma_space_surface_format(formats: &[wgpu::TextureFormat]) -> wgpu::TextureFormat {
-    formats
-        .iter()
-        .copied()
-        .find(|format| !format.is_srgb())
-        .unwrap_or(formats[0])
+/// Match the CPU compositor's 8-bit gamma-space blends. An sRGB surface
+/// with an unorm view also preserves the stored bytes. Keep the driver's
+/// order within each preference level.
+fn gamma_space_surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
+    use wgpu::TextureFormat::*;
+    formats.iter().copied().min_by_key(|format| match format {
+        Bgra8Unorm | Rgba8Unorm => 0,
+        Bgra8UnormSrgb | Rgba8UnormSrgb => 1,
+        Rgb10a2Unorm => 2,
+        _ => 3,
+    })
 }
 #[cfg(test)]
 mod native_blend_tests {
@@ -1420,6 +1487,76 @@ mod native_blend_tests {
 }
 
 #[cfg(test)]
+mod retained_draw_tests {
+    use super::*;
+
+    #[test]
+    fn draw_order_is_stable_for_same_depth_and_drops_old_indices() {
+        let text = |z| RenderCommand::DrawText {
+            font_family: None,
+            text: "test".into(),
+            x: 0.,
+            y: 0.,
+            color: [1.; 4],
+            size: 16.,
+            line_height: None,
+            styles: vec![],
+            glow: None,
+            clip: None,
+            z,
+        };
+        let commands = [
+            text(7),
+            RenderCommand::Clear { color: [0.; 4] },
+            text(-2),
+            text(7),
+            text(-2),
+        ];
+        let mut order = Vec::new();
+        update_draw_order(&mut order, &commands);
+        assert_eq!(order, [(-2, 2), (-2, 4), (7, 0), (7, 3)]);
+        update_draw_order(&mut order, &commands[1..2]);
+        assert!(order.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter"]
+    fn vertex_upload_reuses_unchanged_geometry_and_protects_queued_draws() {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, _) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let mut geometry = FrameGeometry::default();
+        let a = Vertex {
+            position: [0., 1.],
+            texcoord: [0., 0.],
+            opacity: 1.,
+            ignore_source_alpha: 0.,
+        };
+        let b = Vertex { opacity: 0.5, ..a };
+        geometry.begin();
+        assert_eq!(geometry.push(&[a; 6]), 0..6);
+        assert_eq!(geometry.push(&[b; 6]), 6..12);
+        let first = geometry.finish(&device).unwrap().clone();
+        for count in [12, 6, 12] {
+            geometry.begin();
+            geometry.push(&[a; 6]);
+            if count == 12 {
+                geometry.push(&[b; 6]);
+            }
+            assert_eq!(geometry.finish(&device), Some(&first));
+        }
+        geometry.begin();
+        geometry.push(&[a; 12]);
+        assert_ne!(geometry.finish(&device), Some(&first));
+        geometry.begin();
+        assert!(geometry.finish(&device).is_none());
+        geometry.begin();
+        geometry.push(&[a, b]);
+        assert!(geometry.finish(&device).is_some());
+    }
+}
+
+#[cfg(test)]
 mod viewport_tests {
     use super::{
         game_clip_to_scissor, gamma_space_surface_format, surface_to_virtual_point,
@@ -1434,7 +1571,7 @@ mod viewport_tests {
         ];
         assert_eq!(
             gamma_space_surface_format(&formats),
-            wgpu::TextureFormat::Bgra8Unorm
+            Some(wgpu::TextureFormat::Bgra8Unorm)
         );
     }
 
@@ -1493,6 +1630,13 @@ mod viewport_tests {
 #[cfg(test)]
 mod font_tests {
     use super::*;
+
+    #[test]
+    fn text_cache_distinguishes_families_for_the_same_run() {
+        let key = |family| TextCacheKey::new(family, "同文", 24.0, None, [1.0; 4], &[], None);
+        assert_ne!(key(None), key(Some("测试字体".into())));
+        assert_ne!(key(Some("A".into())), key(Some("B".into())));
+    }
 
     #[test]
     fn requested_font_file_is_used_and_an_unusable_one_falls_back() {
@@ -1595,6 +1739,47 @@ mod surface_tests {
         assert_eq!(config.format, wgpu::TextureFormat::Rgba8Unorm);
         assert_eq!(config.present_mode, wgpu::PresentMode::Fifo);
         assert_eq!(config.alpha_mode, wgpu::CompositeAlphaMode::Opaque);
+    }
+
+    #[test]
+    fn surface_prefers_sdr_even_when_float_precedes_unorm() {
+        use wgpu::TextureFormat::*;
+        let mut caps = capabilities();
+        caps.formats = vec![
+            Bgra8UnormSrgb, Rgba8UnormSrgb, Rgba16Float, Rgb10a2Unorm, Bgra8Unorm, Rgba8Unorm,
+        ];
+        caps.format_capabilities = vec![
+            wgpu::SurfaceFormatCapabilities {
+                format: Rgba16Float,
+                color_spaces: wgpu::SurfaceColorSpaces::SRGB
+                    | wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
+            },
+            wgpu::SurfaceFormatCapabilities {
+                format: Bgra8Unorm,
+                color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+            },
+        ];
+        let config = surface_configuration(&caps, 800, 600, 2048).unwrap();
+        assert_eq!(config.format, Bgra8Unorm);
+        assert_eq!(config.color_space, wgpu::SurfaceColorSpace::Srgb);
+        assert!(config.view_formats.is_empty());
+
+        caps.formats = vec![Rgba16Float];
+        let config = surface_configuration(&caps, 800, 600, 2048).unwrap();
+        assert_eq!(config.color_space, wgpu::SurfaceColorSpace::Srgb);
+        caps.format_capabilities[0].color_spaces = wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR;
+        let config = surface_configuration(&caps, 800, 600, 2048).unwrap();
+        assert_eq!(config.color_space, wgpu::SurfaceColorSpace::Auto);
+    }
+
+    #[test]
+    fn srgb_surface_retains_an_unorm_view_for_gamma_space_blending() {
+        use wgpu::TextureFormat::*;
+        let mut caps = capabilities();
+        caps.formats = vec![Rgba16Float, Rgba8UnormSrgb];
+        let config = surface_configuration(&caps, 800, 600, 2048).unwrap();
+        assert_eq!(config.format, Rgba8UnormSrgb);
+        assert_eq!(config.view_formats, [Rgba8Unorm]);
     }
 
     #[test]

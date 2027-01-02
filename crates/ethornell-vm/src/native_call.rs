@@ -39395,7 +39395,7 @@ pub fn scheduling_effect(opcode: NativeOpcode) -> NativeSchedulingEffect {
 #[derive(Debug, Clone)]
 pub struct NativeCallFrame {
     // B0:C0/C1 intern both the decoded face and its original byte spelling.
-    pub(crate) font_name_bytes: Option<Box<[u8]>>,
+    pub(crate) font_name_bytes: Option<crate::version_system::GuestStringBytes>,
     opcode: NativeOpcode,
     args: Vec<Value>,
     text_encoding: Option<&'static encoding_rs::Encoding>,

@@ -27,6 +27,7 @@ struct SceneStamp {
 #[derive(PartialEq)]
 struct TextStamp {
     node: RuntimeTextNode,
+    family: Option<String>,
     clip: Option<RuntimeClipRect>,
     shadow: snapshot::TextNodeShadow,
     layout: text::RuntimeFormattedTextLayout,
@@ -80,6 +81,7 @@ impl SceneStamp {
                         .and_then(|id| api.surface_chain_clip(id)),
                     shadow: api.text_node_shadow(&node),
                     layout: api.formatted_text_layout(&node),
+                    family: api.render_family(node.target_surface).map(str::to_owned),
                     transform: api.named_font_transform(node.target_surface),
                     node,
                 });

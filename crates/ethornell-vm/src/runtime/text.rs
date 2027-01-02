@@ -331,6 +331,7 @@ impl RuntimeTraceApi {
                     1.0,
                 ];
                 let normalized = normalize_message_text(&text);
+                let _face = self.select_font_id(value_to_i32(&args[7 + shift]));
                 let rasterized = !normalized.is_empty()
                     && self
                         .rasterize_graph_bitmap_text(
@@ -419,6 +420,7 @@ impl RuntimeTraceApi {
             kinsoku,
             indent_brackets: self.graph_defaults.text_layout.mode_flag != 0,
         };
+        let _face = self.select_font_id(font);
         let transform = self.named_font_transform_for_id(font);
         let style_of=|index:usize|parsed.style_spans.iter().find(|span|span.start_char<=index&&index<span.end_char).map(|span|span.style).unwrap_or_default();
         let size_of=|index:usize|style_of(index).font_size.map_or(size,|n|n as f32);
@@ -1409,6 +1411,7 @@ impl RuntimeTraceApi {
             text, &mut self.graph_defaults.ruby_registry, link_color,
             self.native_abi.text == crate::NativeAbiProfile::ModernFused, encoding,
         );
+        let _face = self.select_surface_font(Some(window));
         let mut state = self.window_text_state_for_layout(Some(window), apply_boundary_offset);
         let (page_chars, markup) = match self.message_pages.get(&window) {
             Some(page) => {
@@ -1514,6 +1517,7 @@ impl RuntimeTraceApi {
             return vec![Cow::Borrowed(node)];
         };
         let layout = self.formatted_text_layout(node);
+        let _face = self.select_surface_font(node.target_surface);
         let spacing = self.named_font_transform(node.target_surface)
             .map_or(0.0, |transform| transform.advance_adjustment(node.size));
         let mut start = 0;
@@ -1691,6 +1695,7 @@ impl RuntimeTraceApi {
             } else {
                 let mut state =
                     self.window_text_state_for_layout(Some(target), apply_boundary_offset);
+                let _face = self.select_surface_font(Some(target));
                 let parsed = parse_and_wrap_styled_message(text, &state);
                 self.apply_new_message_style(target, &mut state, style, parsed.text.chars());
                 self.surface_text_buffers
@@ -1789,6 +1794,7 @@ impl RuntimeTraceApi {
             }
             None => {
                 let state = self.window_text_state(None);
+                let _face = self.select_surface_font(None);
                 let parsed = self.parse_message_with_registry(&text, &state);
                 (state, parsed, 0)
             }
@@ -2072,6 +2078,7 @@ impl RuntimeTraceApi {
         let layout = self.formatted_text_layout(node);
         let lines = node.text.split('\n').collect::<Vec<_>>();
         let last = lines.last().copied().unwrap_or_default();
+        let _face = self.select_surface_font(node.target_surface);
         let advance = last
             .chars()
             .map(|ch| crate::runtime::snapshot::glyph_advance(ch, node.size, 100.0))
@@ -2327,6 +2334,7 @@ impl RuntimeTraceApi {
     }
 
     fn apply_text_to_node(&mut self, target: i32, text: String) {
+        let _face = self.select_surface_font(None);
         let state = self.text_state.clone();
         let node = self
             .text_nodes

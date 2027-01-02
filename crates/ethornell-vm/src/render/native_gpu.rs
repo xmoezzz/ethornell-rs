@@ -407,6 +407,7 @@ impl Renderer<'_> {
                 column += 1;
             }
             commands.push(RenderCommand::DrawText {
+                font_family: None,
                 text,
                 x: 16.,
                 y: 16.,
@@ -471,6 +472,7 @@ impl Renderer<'_> {
         let raster_scale = text_raster_scale(hidpi_text, scale_x, scale_y);
         for c in commands {
             let c = if let RenderCommand::DrawText {
+                font_family: _,
                 text,
                 x,
                 y,
@@ -707,6 +709,7 @@ mod tests {
         .unwrap();
         renderer.set_virtual_size(640.0, 480.0);
         renderer.submit(&[RenderCommand::DrawText {
+            font_family: None,
             text: "Text".into(),
             x: 10.0,
             y: 10.0,

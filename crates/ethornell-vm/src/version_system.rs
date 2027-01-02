@@ -17,6 +17,23 @@ pub(super) enum CharacterEncoding {
 }
 
 impl GuestStringBytes {
+    /// BGI enumerates CP932 names. A localized family can contain letters
+    /// outside CP932, or encode to bytes that decode to a different name.
+    pub(super) fn font_name(name: &str) -> Self {
+        let (encoded, _, errors) = SHIFT_JIS.encode(name);
+        if errors || SHIFT_JIS.decode_without_bom_handling(&encoded).0 != name {
+            Self {
+                bytes: name.as_bytes().to_vec(),
+                encoding: Some(UTF_8),
+            }
+        } else {
+            Self {
+                bytes: encoded.into_owned(),
+                encoding: Some(SHIFT_JIS),
+            }
+        }
+    }
+
     pub(super) fn character_encoding(
         &self,
         limit: Option<usize>,

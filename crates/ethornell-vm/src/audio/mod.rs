@@ -13,7 +13,7 @@ mod wave_master;
 mod streamed;
 
 mod output;
-pub use output::PlatformBackend;
+pub use output::{PcmRenderer, PlatformBackend};
 use kira::manager::{AudioManager, AudioManagerSettings};
 #[cfg(not(target_arch = "wasm32"))]
 use kira::sound::streaming::{StreamingSoundData, StreamingSoundHandle, StreamingSoundSettings};
@@ -159,6 +159,13 @@ impl AudioSystem {
             backend_settings: output::Output::Pcm,
             ..Default::default()
         })
+    }
+
+    pub(crate) fn take_pcm_renderer(&mut self) -> Option<PcmRenderer> {
+        match self.manager.backend_mut() {
+            PlatformBackend::Pcm(slot) => slot.take().map(PcmRenderer),
+            PlatformBackend::Platform(_) => None,
+        }
     }
 
     pub(crate) fn mix_pcm(&mut self, count: usize, samples: &mut Vec<[f32; 2]>) -> Result<()> {
@@ -938,6 +945,29 @@ mod tests {
 
     fn start_tone(audio: &mut AudioSystem<MockBackend>, channel: i32) {
         audio.start_static_sound(channel, tone_data()).unwrap();
+    }
+
+    #[test]
+    fn host_can_pull_audio_while_the_vm_is_idle() {
+        let mut audio = AudioSystem::for_host().unwrap();
+        let mut renderer = audio.take_pcm_renderer().unwrap();
+        assert!(audio.take_pcm_renderer().is_none());
+        audio.start_static_sound(1, tone_data()).unwrap();
+        let mut worker = Vec::new();
+        audio.mix_pcm(4800, &mut worker).unwrap();
+        assert!(worker.is_empty());
+
+        let mut block = [[0.; 2]; 768];
+        for _ in 0..8 {
+            renderer.render(&mut block);
+            assert!(block.iter().any(|frame| frame[0] > 0.0));
+        }
+        audio.host_suspend().unwrap();
+        renderer.render(&mut block);
+        assert_eq!(block, [[0.; 2]; 768]);
+        audio.host_resume().unwrap();
+        renderer.render(&mut block);
+        assert!(block.iter().any(|frame| frame[1] > 0.0));
     }
 
     #[test]

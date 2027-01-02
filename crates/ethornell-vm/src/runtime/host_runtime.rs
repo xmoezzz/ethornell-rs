@@ -498,6 +498,13 @@ impl HostRuntime {
         std::mem::take(&mut self.pcm)
     }
 
+    /// Transfer mixing to the host's audio clock. Call once before stepping.
+    /// The VM still owns sound controls, but subsequent steps produce no PCM.
+    /// Silent sessions and platform devices have no renderer to transfer.
+    pub fn take_pcm_renderer(&mut self) -> Option<crate::audio::PcmRenderer> {
+        self.audio.as_mut()?.take_pcm_renderer()
+    }
+
     /// Report the game's logical display regardless of the panel size.
     pub fn use_virtual_display(&mut self) {
         self.runtime.api.virtual_display = true;
@@ -611,6 +618,16 @@ impl HostRuntime {
         let generation = self.generation.checked_add(1)
             .ok_or_else(|| EthornellError::Other("surface generation overflow".into()))?;
         self.attach_renderer(renderer, width, height, generation)
+    }
+
+    /// True when a retained external target needs its first draw or has
+    /// changed since the last successful encode. Keep stepping and draining
+    /// events/audio even when the previous picture can be reused.
+    #[cfg(not(console_backend))]
+    pub fn needs_render(&self) -> bool {
+        self.renderer.as_ref().is_some_and(|renderer| {
+            renderer.external_target() && renderer.needs_present()
+        })
     }
 
     /// Encode the retained game scene into the supplied target. The caller

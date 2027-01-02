@@ -50,6 +50,13 @@ under the install root, return true from `UserStore::overlay_install_root`.
 This redirects native user-file operations to private storage. It leaves
 the resource provider read-only.
 
+Hosts can opt into installed font selection with
+`ResourceFiles::allow_system_fonts`. To apply indexed loose translation files
+before matching archive entries, enable `ResourceFiles::prefer_loose_resources`.
+These settings default to false and are scoped to the session. The resource
+provider stays read-only. Save routing and backups belong to the host's
+`UserStore`.
+
 ## Drive the game
 
 1. Call `step(now_ns)` with an absolute monotonic timestamp in nanoseconds.
@@ -62,6 +69,10 @@ the resource provider read-only.
 3. Drain `take_pcm()` after every step, even when the image is unchanged.
    It returns accumulated stereo pairs of f32 samples at 48 kHz. Set
    `silent = true` to run without mixing.
+   A host with an independent audio clock can call `take_pcm_renderer()`
+   once at startup and pull stereo samples through `PcmRenderer::render`
+   while the VM is busy. After a successful transfer, stepping the VM
+   no longer produces PCM for `take_pcm()`.
 4. Drain `poll_event()`. Kind 1 reports status, 3 signals closure and 4
    updates the window title. Answer confirmation requests (2) with
    `complete_request`. Read a dialog (5) with `request_payload` and return
@@ -78,6 +89,9 @@ The default CPU path returns the latest changed RGBA frame from
 For direct rendering with wgpu 30.0.1, call
 `attach_graphics(&device, &queue, format, width, height)`. After stepping,
 call `render_to(&view, &mut encoder)` with a matching single-sample render
-attachment. Append any host overlays, submit the encoder and present in
-the host. Call `resize_surface` when the target size changes. Use
+attachment. Hosts retaining a complete game texture can skip encoding when
+`needs_render()` is false. Keep stepping, handling events and mixing audio.
+Always encode when a fresh destination needs contents. Append any host
+overlays, submit the encoder and present in the host. Call
+`resize_surface` when the target size changes. Use
 `detach_graphics()` to resume CPU output.

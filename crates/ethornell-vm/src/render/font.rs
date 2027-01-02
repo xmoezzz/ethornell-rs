@@ -1,9 +1,10 @@
 use ab_glyph::{Font, FontArc, FontVec, PxScale, ScaleFont};
 use crate::core::{EthornellError, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 /// How deep to descend into font directories. Distro layouts nest one or two
 /// levels (`truetype/noto`, `opentype/noto`), vendor bundles rarely more.
@@ -340,19 +341,7 @@ fn find_covering_face<T>(
 ) -> Option<T> {
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
-    let header = read_at(&mut file, len, 0, 12)?;
-    let offsets: Vec<u64> = match ttf_parser::fonts_in_collection(&header) {
-        Some(count) => read_at(
-            &mut file,
-            len,
-            12,
-            count.min(MAX_COLLECTION_FACES) as usize * 4,
-        )?
-        .chunks_exact(4)
-        .map(|offset| u64::from(be_u32(offset)))
-        .collect(),
-        None => vec![0],
-    };
+    let offsets = face_offsets(&mut file, len)?;
     // Collection faces often share one cmap; check each table once.
     let mut checked: Option<((u64, u64), bool)> = None;
     for (face, offset) in offsets.into_iter().enumerate() {
@@ -382,6 +371,22 @@ fn find_covering_face<T>(
         checked = Some((cmap, covers));
     }
     None
+}
+
+fn face_offsets(file: &mut File, len: u64) -> Option<Vec<u64>> {
+    let header = read_at(file, len, 0, 12)?;
+    Some(match ttf_parser::fonts_in_collection(&header) {
+        Some(count) => read_at(
+            file,
+            len,
+            12,
+            count.min(MAX_COLLECTION_FACES) as usize * 4,
+        )?
+        .chunks_exact(4)
+        .map(|offset| u64::from(be_u32(offset)))
+        .collect(),
+        None => vec![0],
+    })
 }
 
 /// The table records of the face whose table directory starts at
@@ -449,6 +454,278 @@ fn read_at(file: &mut File, file_len: u64, offset: u64, len: usize) -> Option<Ve
 
 fn be_u32(bytes: &[u8]) -> u32 {
     u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+/// Bounded per-session cache of fully parsed faces.
+const SYSTEM_FONT_CACHE_LIMIT: usize = 8;
+/// Metadata tables are tiny; caps keep a corrupt length from allocating a
+/// large buffer while indexing an untrusted font directory.
+const MAX_NAME_TABLE_BYTES: u64 = 1 << 20;
+const MAX_OS2_TABLE_BYTES: u64 = 64 << 10;
+
+/// Lazily indexed system font families with a bounded per-session face cache.
+#[derive(Default)]
+pub(crate) struct SystemFonts {
+    index: OnceLock<SystemFontIndex>,
+    cache: Mutex<Vec<CachedFace>>,
+}
+
+impl SystemFonts {
+    fn loaded_index(&self) -> &SystemFontIndex {
+        self.index.get_or_init(build_system_font_index)
+    }
+
+    pub(crate) fn families(&self) -> Vec<String> {
+        self.loaded_index().families.clone()
+    }
+
+    pub(crate) fn contains(&self, family: &str) -> bool {
+        let key = normalize_family_name(family);
+        !key.is_empty() && self.loaded_index().aliases.contains_key(&key)
+    }
+
+    pub(crate) fn load(&self, family: &str) -> Option<FontArc> {
+        let key = normalize_family_name(family);
+        if key.is_empty() {
+            return None;
+        }
+        let index = self.loaded_index();
+        let &family_id = index.aliases.get(&key)?;
+        if let Some(font) = cached_face(&self.cache, family_id) {
+            return font;
+        }
+        let locations = index.faces.get(family_id)?;
+        let font = locations
+            .iter()
+            .find_map(|location| FontProvider::load_file(&location.path, location.face_index).ok());
+        cache_face(&self.cache, family_id, font.clone());
+        font
+    }
+}
+
+struct SystemFontIndex {
+    families: Vec<String>,
+    aliases: HashMap<String, usize>,
+    faces: Vec<Vec<FaceLocation>>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct FaceLocation {
+    // Upright faces closest to regular weight sort first.
+    style: (bool, u16, bool),
+    path: PathBuf,
+    face_index: u32,
+}
+
+struct CachedFace {
+    family: usize,
+    font: Option<FontArc>,
+}
+
+fn normalize_family_name(family: &str) -> String {
+    family.trim().to_lowercase()
+}
+
+fn build_system_font_index() -> SystemFontIndex {
+    index_font_files(&discovered_font_files(&system_font_roots()))
+}
+
+fn index_font_files(files: &[PathBuf]) -> SystemFontIndex {
+    index_faces(files.iter().flat_map(|path| scan_font_file(path)).collect())
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct FamilyName {
+    language_rank: u8,
+    name_id_rank: u8,
+    text: String,
+}
+
+struct ParsedFace {
+    location: FaceLocation,
+    names: Vec<FamilyName>,
+}
+
+fn scan_font_file(path: &Path) -> Vec<ParsedFace> {
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(len) = file.metadata().map(|metadata| metadata.len()) else {
+        return Vec::new();
+    };
+    face_offsets(&mut file, len)
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, offset)| {
+            let tables = table_directory(&mut file, len, offset)?;
+            let (at, size) = table_location(&tables, b"name")?;
+            if size > MAX_NAME_TABLE_BYTES {
+                return None;
+            }
+            let data = read_at(&mut file, len, at, size as usize)?;
+            let names = family_names(&data);
+            if names.is_empty() {
+                return None;
+            }
+            let style = table_location(&tables, b"OS/2")
+                .filter(|&(_, size)| size <= MAX_OS2_TABLE_BYTES)
+                .and_then(|(at, size)| {
+                    let data = read_at(&mut file, len, at, size as usize)?;
+                    let table = ttf_parser::os2::Table::parse(&data)?;
+                    Some((
+                        table.style() != ttf_parser::Style::Normal,
+                        table.weight().to_number().abs_diff(400),
+                        table.is_bold(),
+                    ))
+                })
+                .unwrap_or_default();
+            Some(ParsedFace {
+                location: FaceLocation {
+                    style,
+                    path: path.to_owned(),
+                    face_index: index as u32,
+                },
+                names,
+            })
+        })
+        .collect()
+}
+
+fn family_names(data: &[u8]) -> Vec<FamilyName> {
+    use ttf_parser::name_id;
+    let Some(table) = ttf_parser::name::Table::parse(data) else {
+        return Vec::new();
+    };
+    table
+        .names
+        .into_iter()
+        .filter_map(|record| {
+            // Typographic family groups the legacy weight-specific GDI names.
+            let name_id_rank = match record.name_id {
+                name_id::TYPOGRAPHIC_FAMILY => 0,
+                name_id::FAMILY => 1,
+                name_id::WWS_FAMILY => 2,
+                _ => return None,
+            };
+            let text = record.to_string()?;
+            let text = text.trim();
+            if text.is_empty() || text.chars().any(char::is_control) {
+                return None;
+            }
+            Some(FamilyName {
+                text: text.to_owned(),
+                language_rank: name_language_rank(&record),
+                name_id_rank,
+            })
+        })
+        .collect()
+}
+
+fn name_language_rank(record: &ttf_parser::name::Name<'_>) -> u8 {
+    use ttf_parser::{Language, PlatformId};
+    match record.language() {
+        Language::Chinese_PeoplesRepublicOfChina | Language::Chinese_Singapore => 0,
+        Language::Chinese_Taiwan | Language::Chinese_HongKongSAR | Language::Chinese_MacaoSAR => 1,
+        Language::Japanese_Japan => 2,
+        Language::English_UnitedStates => 3,
+        _ => {
+            if (record.platform_id == PlatformId::Windows && record.language_id & 0x03ff == 0x0009)
+                || (record.platform_id == PlatformId::Unicode && record.language_id == 0)
+            {
+                3
+            } else {
+                4
+            }
+        }
+    }
+}
+
+fn index_faces(faces: Vec<ParsedFace>) -> SystemFontIndex {
+    // A localized face can bridge two previously seen names. Merge their
+    // families before choosing display names and the preferred regular face.
+    let mut parent: Vec<usize> = (0..faces.len()).collect();
+    let mut aliases = HashMap::new();
+    for (index, face) in faces.iter().enumerate() {
+        for name in &face.names {
+            if let Some(first) = aliases.insert(normalize_family_name(&name.text), index) {
+                union_root(&mut parent, first, index);
+            }
+        }
+    }
+    #[derive(Default)]
+    struct Family {
+        names: Vec<FamilyName>,
+        locations: Vec<FaceLocation>,
+    }
+    let mut groups = HashMap::<usize, Family>::new();
+    for (index, face) in faces.into_iter().enumerate() {
+        let family = groups.entry(find_root(&mut parent, index)).or_default();
+        family.names.extend(face.names);
+        family.locations.push(face.location);
+    }
+    let mut groups: Vec<_> = groups.into_values().collect();
+    for group in &mut groups {
+        group.names.sort();
+        group.locations.sort();
+    }
+    groups.sort_by(|a, b| a.names[0].text.cmp(&b.names[0].text));
+    let mut index = SystemFontIndex {
+        families: Vec::with_capacity(groups.len()),
+        faces: Vec::with_capacity(groups.len()),
+        aliases,
+    };
+    for (id, group) in groups.into_iter().enumerate() {
+        index.families.push(group.names[0].text.clone());
+        index.faces.push(group.locations);
+        for name in group.names {
+            index.aliases.insert(normalize_family_name(&name.text), id);
+        }
+    }
+    index
+}
+
+fn find_root(parent: &mut [usize], mut index: usize) -> usize {
+    while parent[index] != index {
+        parent[index] = parent[parent[index]];
+        index = parent[index];
+    }
+    index
+}
+
+fn union_root(parent: &mut [usize], left: usize, right: usize) {
+    let left = find_root(parent, left);
+    let right = find_root(parent, right);
+    if left != right {
+        let (root, child) = if left < right {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        parent[child] = root;
+    }
+}
+
+fn cached_face(cache: &Mutex<Vec<CachedFace>>, family: usize) -> Option<Option<FontArc>> {
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let position = cache.iter().position(|entry| entry.family == family)?;
+    let entry = cache.remove(position);
+    let font = entry.font.clone();
+    cache.push(entry);
+    Some(font)
+}
+
+fn cache_face(cache: &Mutex<Vec<CachedFace>>, family: usize, font: Option<FontArc>) {
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.retain(|entry| entry.family != family);
+    while cache.len() >= SYSTEM_FONT_CACHE_LIMIT {
+        cache.remove(0);
+    }
+    cache.push(CachedFace { family, font });
 }
 
 #[cfg(test)]
@@ -669,4 +946,124 @@ mod tests {
         assert!(FontProvider::load_bytes(bytes.clone(), 0).is_ok());
         assert!(FontProvider::load_bytes(bytes, u32::MAX).is_err());
     }
+
+    #[test]
+    fn localized_family_names_prefer_simplified_then_traditional_japanese_english() {
+        let names = [
+            (0x0804, 1, "简体字"),
+            (0x0404, 1, "繁體字"),
+            (0x0411, 1, "日本語"),
+            (0x0409, 16, "English"),
+        ];
+        for i in 0..names.len() {
+            let mut records = names[i..].to_vec();
+            records.reverse();
+            records.extend([(0x0804, 1, ""), (0x0804, 1, "bad\0name")]);
+            let best = family_names(&name_table(&records))
+                .into_iter()
+                .min()
+                .unwrap();
+            assert_eq!(best.text, names[i].2);
+        }
+    }
+
+    #[test]
+    fn families_group_localized_aliases_and_prefer_regular_collection_face() {
+        // Two weights and a separate family in a single TTC. Table offsets
+        // are absolute, including for the second and third faces.
+        let mut collection = b"ttcf\0\x01\0\0\0\0\0\x03".to_vec();
+        collection.resize(24, 0);
+        for (i, (weight, names)) in [
+            (
+                700u16,
+                name_table(&[(0x409, 1, "Shared Bold"), (0x409, 16, "Shared")]),
+            ),
+            (
+                400,
+                name_table(&[(0x409, 1, "SHARED"), (0x804, 1, "共享字体")]),
+            ),
+            (400, name_table(&[(0x409, 1, "Another")])),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let offset = collection.len() as u32;
+            collection[12 + i * 4..16 + i * 4].copy_from_slice(&offset.to_be_bytes());
+            collection.extend([0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0]);
+            let mut os2 = vec![0u8; 96];
+            os2[0..2].copy_from_slice(&4u16.to_be_bytes());
+            os2[4..6].copy_from_slice(&weight.to_be_bytes());
+            for (tag, at, len) in [
+                (b"name", offset + 44, names.len()),
+                (b"OS/2", offset + 44 + names.len() as u32, os2.len()),
+            ] {
+                collection.extend(tag);
+                collection.extend([0; 4]);
+                collection.extend(at.to_be_bytes());
+                collection.extend((len as u32).to_be_bytes());
+            }
+            collection.extend(names);
+            collection.extend(os2);
+        }
+        let path = std::env::temp_dir().join(format!("ethornell-index-{}.ttc", std::process::id()));
+        std::fs::write(&path, collection).unwrap();
+        let index = index_font_files(std::slice::from_ref(&path));
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(index.families, ["Another", "共享字体"]);
+        for alias in ["shared", "shared bold", "共享字体"] {
+            assert_eq!(index.aliases[alias], 1);
+        }
+        assert_eq!(index.faces[1][0].face_index, 1);
+        assert_eq!(index.faces[1][1].face_index, 0);
+        assert_eq!(index.faces[0][0].face_index, 2);
+    }
+
+    #[test]
+    fn default_system_fonts_is_lazy_and_cache_is_bounded() {
+        let fonts = SystemFonts::default();
+        assert!(fonts.index.get().is_none());
+        let _ = fonts.families();
+        assert!(fonts.index.get().is_some());
+
+        let font = FontProvider::load_system_cjk_font().expect("system CJK font");
+        let cache = SystemFonts::default();
+        for family in 0..(SYSTEM_FONT_CACHE_LIMIT + 3) {
+            cache_face(&cache.cache, family, Some(font.clone()));
+        }
+        {
+            let cached = cache.cache.lock().unwrap();
+            assert_eq!(cached.len(), SYSTEM_FONT_CACHE_LIMIT);
+            assert!(cached.iter().all(|entry| entry.family >= 3));
+        }
+        assert!(cached_face(&cache.cache, 3).is_some());
+        cache_face(&cache.cache, 999, Some(font));
+        let cached = cache.cache.lock().unwrap();
+        assert_eq!(cached.len(), SYSTEM_FONT_CACHE_LIMIT);
+        assert!(cached.iter().any(|entry| entry.family == 3));
+        assert!(!cached.iter().any(|entry| entry.family == 4));
+    }
+
+    #[test]
+    fn installed_families_are_sorted_and_reuse_cached_faces() {
+        let fonts = SystemFonts::default();
+        let families = fonts.families();
+        assert!(families.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(!fonts.contains(""));
+        assert!(fonts.load("").is_none());
+        // A system font directory may be empty. The synthetic collection
+        // above exercises alias and weight selection on every platform.
+        if families.is_empty() {
+            return;
+        }
+        let (family, font) = families
+            .iter()
+            .find_map(|family| fonts.load(family).map(|face| (family, face)))
+            .expect("load an indexed system family");
+        let alias = format!("  {}  ", family.to_lowercase());
+        assert!(fonts.contains(family));
+        assert!(fonts.contains(&alias));
+        let same = fonts.load(&alias).unwrap();
+        assert!(std::ptr::eq(same.font_data(), font.font_data()));
+    }
+
 }

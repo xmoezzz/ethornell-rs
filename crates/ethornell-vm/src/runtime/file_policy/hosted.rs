@@ -15,6 +15,16 @@ use std::sync::{Arc, Mutex};
 
 /// The picked game folder.
 pub trait ResourceFiles: Send + Sync {
+    /// Allow the desktop font menu to list and select installed families.
+    fn allow_system_fonts(&self) -> bool {
+        false
+    }
+
+    /// Prefer host-indexed loose patches over archive entries.
+    fn prefer_loose_resources(&self) -> bool {
+        false
+    }
+
     /// Every file below the root: `/`-separated path and byte length.
     fn list(&self) -> Vec<(String, u64)>;
     fn open(&self, path: &str) -> io::Result<Box<dyn ArchiveSource>>;
@@ -434,7 +444,33 @@ impl VirtualPolicy {
             .metadata_in(Root::User, &key)
             .or_else(|| self.hosted.metadata_in(Root::Resource, &key))
     }
+    pub(super) fn allow_system_fonts(&self) -> bool {
+        self.hosted.resources.allow_system_fonts()
+    }
+
+    pub(super) fn patch_name(&self, name: &str) -> Option<String> {
+        if !self.hosted.resources.prefer_loose_resources() {
+            return None;
+        }
+        let key = key_of(name).ok()?;
+        // Save aliases stay private. Do not interpret a nested namespace
+        // as a second root when passing the result to read_loose.
+        if key.is_empty() || key.starts_with("bgi-") || key == "bgi.gdb"
+            || key == "bgi.edb" || key == "userdata" || key.starts_with("userdata/")
+        {
+            return None;
+        }
+        Some(key)
+    }
+
     pub(crate) fn user_path(&self, name: &str) -> String {
+        // Bare resource names read the overlay first, then the installation.
+        // All mutations still go through HostedRoots::user_target.
+        if let Some(rest) = name.replace('\\', "/").strip_prefix("bgi-resource/")
+            && let Some(key) = self.patch_name(rest)
+        {
+            return key;
+        }
         self.hosted.user_path(name)
     }
 
@@ -448,7 +484,14 @@ impl VirtualPolicy {
         max_count: usize,
         directories: bool,
     ) -> io::Result<Vec<String>> {
-        self.enumerate(&self.user_path(pattern), recursive, max_count, directories)
+        // native_enumeration_pattern scopes archive discovery to the install
+        // tree. A bare name here walks only the private tree, unlike read_loose.
+        let scoped = if !directories && pattern.to_ascii_lowercase().ends_with(".arc") {
+            user_data_alias(pattern)
+        } else {
+            self.hosted.user_path(pattern)
+        };
+        self.enumerate(&scoped, recursive, max_count, directories)
     }
     pub fn read_loose(&self, name: &str) -> io::Result<Vec<u8>> {
         let normalized = name.replace('\\', "/");
@@ -621,8 +664,20 @@ mod tests {
 
     struct Files(bool);
     impl ResourceFiles for Files {
+        fn allow_system_fonts(&self) -> bool {
+            self.0
+        }
+
+        fn prefer_loose_resources(&self) -> bool {
+            self.0
+        }
+
         fn list(&self) -> Vec<(String, u64)> {
-            vec![("Custom/slot".to_owned(), 4)]
+            vec![
+                ("Custom/slot".to_owned(), 4),
+                ("Archive/data00001.arc".to_owned(), 128),
+                ("UserData/original.arc".to_owned(), 16),
+            ]
         }
 
         fn open(&self, _: &str) -> io::Result<Box<dyn ArchiveSource>> {
@@ -638,6 +693,58 @@ mod tests {
         fn persist(&self, path: &str, bytes: Option<&[u8]>) {
             assert_eq!(path, "Custom/slot");
             assert_eq!(bytes, Some(&b"private"[..]));
+        }
+    }
+
+    #[test]
+    fn installed_archive_discovery_survives_the_private_overlay() {
+        use crate::runtime::user_files::native_enumeration_pattern;
+        let files = Arc::new(Files(true));
+        let policy = VirtualPolicy::from_storage(
+            Path::new("game"),
+            Path::new("user"),
+            files.clone(),
+            files,
+            vec![("Archive/private.arc".into(), vec![]), ("UserData/save.arc".into(), vec![])],
+        )
+        .unwrap();
+        let list = |pattern| {
+            policy.enumerate_user(&native_enumeration_pattern(pattern), false, 0, false)
+        };
+        assert_eq!(list(r"Archive\data0????.arc").unwrap(), ["data00001.arc"]);
+        assert_eq!(list(r"bgi-resource\ARCHIVE\*.ARC").unwrap(), ["data00001.arc"]);
+        assert_eq!(list(r"bgi-user\Archive\*.arc").unwrap(), ["private.arc"]);
+        assert_eq!(list(r"UserData\*.arc").unwrap(), ["save.arc"]);
+        assert!(list(r"..\*.arc").is_err());
+    }
+
+    #[test]
+    fn embedded_desktop_opt_in_is_scoped_and_keeps_save_aliases_private() {
+        use super::super::{SessionPolicy, scope, system_fonts_allowed};
+        for enabled in [false, true] {
+            let files = Arc::new(Files(enabled));
+            let policy = VirtualPolicy::from_storage(
+                Path::new("game"),
+                Path::new("user"),
+                files.clone(),
+                files,
+                vec![("Custom/other".into(), b"override".to_vec())],
+            )
+            .unwrap();
+            let session = SessionPolicy::Injected(policy);
+            scope(&session, || {
+                assert_eq!(system_fonts_allowed(), enabled);
+                assert_eq!(session.patch_size(r"CUSTOM\Slot"), enabled.then_some(4));
+                assert_eq!(session.patch_bytes("custom/OTHER"), enabled.then(|| b"override".to_vec()));
+                for name in ["../slot", "UserData/slot.sud", "BGI.gdb", "bgi-user/x", "/x"] {
+                    assert!(session.patch_name(name).is_none());
+                }
+                if enabled {
+                    let read = session.user_path(r"bgi-resource\CUSTOM\SLot");
+                    assert_eq!(session.metadata(&read).unwrap().len, 4);
+                    assert_eq!(session.user_path("bgi-resource/UserData/x"), "bgi-user/UserData/x");
+                }
+            });
         }
     }
 

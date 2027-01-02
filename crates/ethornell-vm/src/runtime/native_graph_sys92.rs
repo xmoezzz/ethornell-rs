@@ -195,6 +195,7 @@ impl RuntimeTraceApi {
                 if !(4..=200).contains(&size) {return fail(format!("指定されたフォントサイズ [ {size} ] は無効です"));}
                 if !(25..=200).contains(&width_percent) {return fail(format!("指定されたフォント幅 [ {width_percent} ] は無効です"));}
                 let text=source.get(3).and_then(value_to_string).unwrap_or_default();
+                let _face = self.select_font_id(font);
                 let (glyphs, result) = snapshot::with_bitmap_text(&text, |text| {
                     snapshot::layout_styled_bitmap_text(
                         text, [x, y], size as u32, width_percent, int(7) != 0,
@@ -235,6 +236,7 @@ impl RuntimeTraceApi {
                 if (size - 8) as u32 > 0xC0 {
                     return fail(format!("指定されたフォントサイズ [ {size} ] は無効です"));
                 }
+                let _face = self.select_font_id(font);
                 let (glyphs, advance) = snapshot::with_bitmap_text(&text, |text| {
                     snapshot::layout_direct_bitmap_text(
                         text, x, y, size as u32, bold != 0, spacing, packed_rgb as u32,

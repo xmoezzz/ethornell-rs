@@ -1,4 +1,5 @@
 use super::*;
+use crate::version_system::GuestStringBytes;
 
 const DEBUG_WINDOW_HANDLE_PREFIX: u32 = 0xFF00_0000;
 const MAX_DEBUG_WINDOWS: usize = 8;
@@ -156,7 +157,7 @@ struct NativeModelessDialog {
 
 #[derive(Debug, Clone)]
 struct NativeFontRecord {
-    original_name: Box<[u8]>,
+    original_name: GuestStringBytes,
     id: i32,
     option: i32,
     metadata_charset: Option<i32>,
@@ -466,8 +467,7 @@ impl Default for NativeUserState {
                 (
                     STOCK_FONT_FACES[0].to_string(),
                     NativeFontRecord {
-                        original_name: encoding_rs::SHIFT_JIS.encode(STOCK_FONT_FACES[0]).0
-                            .into_owned().into_boxed_slice(),
+                        original_name: GuestStringBytes::font_name(STOCK_FONT_FACES[0]),
                         id: 0,
                         option: -1,
                         metadata_charset: None,
@@ -476,8 +476,7 @@ impl Default for NativeUserState {
                 (
                     STOCK_FONT_FACES[1].to_string(),
                     NativeFontRecord {
-                        original_name: encoding_rs::SHIFT_JIS.encode(STOCK_FONT_FACES[1]).0
-                            .into_owned().into_boxed_slice(),
+                        original_name: GuestStringBytes::font_name(STOCK_FONT_FACES[1]),
                         id: 1,
                         option: -1,
                         metadata_charset: None,
@@ -555,9 +554,11 @@ impl NativeUserState {
             .map(|(name, _)| self.font_aliases.get(name).map(String::as_str).unwrap_or(name.as_str()))
     }
 
-    pub(super) fn stored_font_name(&self, id: i32) -> Option<&[u8]> {
-        self.fonts.values().find(|record| record.id == id)
-            .map(|record| record.original_name.as_ref())
+    pub(super) fn stored_font_name(&self, id: i32) -> Option<&GuestStringBytes> {
+        self.fonts
+            .values()
+            .find(|record| record.id == id)
+            .map(|record| &record.original_name)
     }
 
     /// sub_469110: whether a face id was interned.
@@ -565,7 +566,7 @@ impl NativeUserState {
         self.fonts.values().any(|record| record.id == id)
     }
 
-    fn intern_font(&mut self, name: String, option: i32, original: Option<Box<[u8]>>) -> i32 {
+    fn intern_font(&mut self, name: String, option: i32, original: Option<GuestStringBytes>) -> i32 {
         // sub_468A70 registers metadata only for option 0 (charset 128)
         // or option 1 (charset/default value 0). Option -1 and all other
         // values still intern the stable font id without metadata.
@@ -583,9 +584,7 @@ impl NativeUserState {
         }
         let id = self.next_font_id;
         self.next_font_id = self.next_font_id.saturating_add(1).max(1);
-        let original_name = original.unwrap_or_else(|| {
-            encoding_rs::SHIFT_JIS.encode(&name).0.into_owned().into_boxed_slice()
-        });
+        let original_name = original.unwrap_or_else(|| GuestStringBytes::font_name(&name));
         self.fonts.insert(
             name,
             NativeFontRecord {
@@ -894,6 +893,7 @@ impl RuntimeTraceApi {
         if self.native_user.last_edit_image.as_ref() == Some(&signature) {
             return;
         }
+        let _face = self.select_font_id(edit.font_id);
         let display = &signature.0;
         let (width, height) = (edit.width, edit.height);
         let (size, scale, color) = (
@@ -1475,6 +1475,7 @@ impl RuntimeTraceApi {
                         "指定されたフォント幅 [ {style} ] は無効です"
                     ))));
                 }
+                let _face = self.select_font_id(font_id);
                 let extent=(snapshot::measure_text_advance(&text,font_size as f32,0.) as f32*style as f32/100.).round() as i32;
                 let Some(window) = self.native_user.debug_window_mut(handle) else {
                     return Some(Err(crate::VmError::Runtime(CHILD_WINDOW_HANDLE.into())));
@@ -1829,6 +1830,7 @@ impl RuntimeTraceApi {
                 let face = pop_string_value(stack).unwrap_or_default();
                 let alias = pop_string_value(stack).unwrap_or_default();
                 if !alias.is_empty() {
+                    self.native_user.last_edit_image = None;
                     self.native_user.font_aliases.insert(alias, face);
                 }
                 crate::Value::None
@@ -1837,12 +1839,14 @@ impl RuntimeTraceApi {
                 // 14006B2A0 updates the first alias entry or creates one.
                 let face=pop_string_value(stack).unwrap_or_default();
                 let alias=pop_string_value(stack).unwrap_or_default();
+                self.native_user.last_edit_image = None;
                 self.native_user.font_aliases.insert(alias,face);
                 crate::Value::None
             }
             0xCF => {
                 // 1400BE0E0(1): discard native glyph/font-resource caches,
                 // then republish the two stock face IDs.
+                self.native_user.last_edit_image = None;
                 self.native_user.font_resources.clear();
                 let stock=NativeUserState::default();
                 self.native_user.fonts=stock.fonts;

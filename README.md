@@ -48,6 +48,18 @@ If a string fails to decode, the VM tries UTF-8, CP932, GBK and Big5 in that
 order, skipping the encoding it already tried. This leaves the original
 script bytes and offsets intact.
 
+### Desktop fonts
+
+Games with a font menu can select installed TrueType and OpenType families,
+including faces in TTC and OTC collections. The two stock entries stay first.
+For families with multiple names, the menu prefers Simplified Chinese, then
+Traditional Chinese, Japanese and English. Other names recorded by the font
+remain valid for lookup. Restart the game to pick up newly installed fonts.
+
+Set `ETHORNELL_FONT` to a font file to choose the default face. If a selected
+family is unavailable or lacks a character, the renderer tries the default
+face and then other installed fonts for missing glyphs.
+
 ## Contributing
 
 <p align="center">

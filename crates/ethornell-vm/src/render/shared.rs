@@ -166,6 +166,8 @@ pub enum RenderCommand {
         z: i32,
     },
     DrawText {
+        /// A system family selected by the game, or the session default.
+        font_family: Option<String>,
         text: String,
         x: f32,
         y: f32,

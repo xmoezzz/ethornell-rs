@@ -1,6 +1,7 @@
 use super::*;
 use crate::runtime::snapshot::TextNodeShadow;
 use crate::render::TextGlow;
+use std::borrow::Cow;
 
 const MAX_FRAME_ITEMS: usize = 65_536;
 const MAX_FRAME_TEXTURE_BYTES: usize = 256 * 1024 * 1024;
@@ -21,12 +22,12 @@ fn clear_frame() -> Vec<RenderCommand> {
 
 /// Keep the last submitted scene while global DirectShow samples own the
 /// presentation surface. Bitmap-backed samples remain ordinary scene inputs.
-pub(crate) fn prepare_frame(
+pub(crate) fn prepare_frame<'a>(
     renderer: &mut Renderer<'_>,
     api: &mut RuntimeTraceApi,
     textures: &mut BTreeMap<String, CachedGraphTexture>,
-    presenter: &mut GpuPresenter,
-) -> Result<Option<Vec<RenderCommand>>> {
+    presenter: &'a mut GpuPresenter,
+) -> Result<Option<Cow<'a, [RenderCommand]>>> {
     #[cfg(not(console_backend))]
     if api.native_system.raster_wait == RasterWaitVariant::Reconfigure {
         renderer.set_raster_wait(api.native_system.raster_wait_enabled != 0);
@@ -75,12 +76,16 @@ pub(crate) fn prepare_frame(
             let (_, cached) = presenter.movie_texture.as_ref().expect("movie texture");
             commands.push(texture_command(&item, &cached.handle, graph_render_z(item.z)));
         }
-        commands
+        Cow::Owned(commands)
     } else {
         if let Some((_, old)) = presenter.movie_texture.take() {
             renderer.remove_texture(old.handle.id);
         }
-        if presenter.scene.is_empty() { clear_frame() } else { presenter.scene.clone() }
+        if presenter.scene.is_empty() {
+            Cow::Owned(clear_frame())
+        } else {
+            Cow::Borrowed(presenter.scene.as_slice())
+        }
     };
     presenter.schedule.commit(plan);
     Ok(Some(commands))
@@ -347,6 +352,7 @@ fn compose_commands(
                 ..*s
             })
             .collect::<Vec<_>>();
+        let font_family = api.render_family(node.target_surface);
         let node_shadow = api.text_node_shadow(&node);
         let mut glow = None;
         match node_shadow {
@@ -364,6 +370,7 @@ fn compose_commands(
             }
             TextNodeShadow::Message(Some(effect)) => {
                 commands.push(RenderCommand::DrawText {
+                    font_family: font_family.map(str::to_owned),
                     text: node.text.clone(),
                     x: x + effect.dx as f32,
                     y: y + effect.dy as f32,
@@ -385,6 +392,7 @@ fn compose_commands(
             TextNodeShadow::Default(_) => {
                 if let Some((dx, dy, alpha)) = api.graph_defaults.shadow_for_height(size) {
                     commands.push(RenderCommand::DrawText {
+                        font_family: font_family.map(str::to_owned),
                         text: node.text.clone(),
                         x: x + dx as f32,
                         y: y + dy as f32,
@@ -400,6 +408,7 @@ fn compose_commands(
             }
         }
         commands.push(RenderCommand::DrawText {
+            font_family: font_family.map(str::to_owned),
             text: node.text.clone(),
             x,
             y,
@@ -420,6 +429,7 @@ fn compose_commands(
                 && let Some((dx, dy, alpha)) = api.graph_defaults.shadow_for_height(size)
             {
                 commands.push(RenderCommand::DrawText {
+                    font_family: font_family.map(str::to_owned),
                     text: ruby.clone(),
                     x: x + dx as f32,
                     y: y + dy as f32,
@@ -433,6 +443,7 @@ fn compose_commands(
                 });
             }
             commands.push(RenderCommand::DrawText {
+                font_family: font_family.map(str::to_owned),
                 text: ruby,
                 x,
                 y,
@@ -450,6 +461,7 @@ fn compose_commands(
         validate_text(&text, size)?;
         check_frame_budget(commands.len().saturating_add(2), 0, 0)?;
         commands.push(RenderCommand::DrawText {
+            font_family: None,
             text: text.clone(),
             x: x + 2.0,
             y: y + 2.0,
@@ -462,6 +474,7 @@ fn compose_commands(
             z: 29_999,
         });
         commands.push(RenderCommand::DrawText {
+            font_family: None,
             text,
             x,
             y,
@@ -754,6 +767,7 @@ mod tests {
         api.graph_defaults.shadow_enabled = true;
         api.graph_defaults.configure_shadow(10, 10, 128);
         api.graph_defaults.text_style.ruby_height = 8;
+        api.graph_defaults.text_style.font_name = Some("测试字体".into());
         let node = crate::runtime::text::RuntimeTextNode {
             text: "日本".into(),
             enabled: true,
@@ -779,6 +793,11 @@ mod tests {
         api.text_nodes.insert(2, node.clone());
         let commands = compose_commands(&api, Vec::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
         assert_eq!(commands.len(), 5);
+        for command in &commands[1..] {
+            assert!(matches!(command,
+                RenderCommand::DrawText { font_family: Some(family), .. } if family == "测试字体"
+            ));
+        }
         let RenderCommand::DrawText {
             text,
             x,
