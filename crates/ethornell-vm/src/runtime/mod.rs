@@ -14174,6 +14174,25 @@ mod input_tests {
         };
         assert!(glyph(&mut api, 0xF001, 3791).is_err());
         assert_eq!(glyph(&mut api, 0xFF01, 3791).unwrap(), Value::None);
+        // Sys81:00 selects the glyph range even when the host defaults to UTF-8.
+        let mut vm = crate::Vm::new();
+        vm.set_native_abi_profile(crate::NativeAbiProfile::Amachoco);
+        vm.set_game_encodings(encoding_rs::UTF_8, encoding_rs::UTF_8);
+        for mode in [0, 1, 0] {
+            vm.stack.push(Value::Int(mode));
+            vm.try_builtin_sys_with_api(&mut crate::TraceApi, 0x81, 0x00).unwrap();
+            let args = [0xF001, 3791, 0, 0, 40, 40].map(Value::Int).to_vec();
+            let opcode = crate::NativeOpcode { group: 0x92, id: 0x98 };
+            let mut call = crate::NativeCallFrame::new(opcode, args);
+            call.set_text_encoding(vm.graph_message_encoding(0x92, 0x98));
+            let result = crate::GraphApi::call_graph(&mut api, &mut call);
+            if mode == 1 {
+                assert_eq!(result.unwrap(), Value::None);
+                assert_eq!(api.graphic_resource_keys[&(0xF001, 0)], "runtime:bitmap:3791");
+            } else {
+                assert!(result.is_err());
+            }
+        }
         for profile in [HaremKingdom, Modern, ModernFused] {
             api.native_abi = profile.into();
             // LipTrip's ipl._bp registers 0xF001, 0xF002 and 0xF003.
