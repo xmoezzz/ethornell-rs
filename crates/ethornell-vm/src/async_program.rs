@@ -637,20 +637,14 @@ fn program_key(program: &BpProgram) -> String {
 /// of stale globals: one process buffer exists, plus one local region per
 /// thread.
 fn hand_over_memory(source: &mut Vm, destination: &mut Vm) {
-    let local = LOCAL_MEMORY_BASE as usize..HEAP_MEMORY_BASE;
     let mut live = std::mem::take(&mut source.memory);
     if live.len() < HEAP_MEMORY_BASE {
         live.resize(HEAP_MEMORY_BASE, 0);
     }
-    let mut scratch = std::mem::take(&mut source.local_window_scratch);
     let mut window = take_local_window(destination);
-    let bounds = live.local_spans();
-    let incoming_bounds = window.spans();
-    window.exchange_spanned(&mut live[local], &mut scratch, bounds);
-    live.set_local_spans(incoming_bounds);
+    live.exchange_local(&mut window);
     source.parked_local = Some(window);
     destination.memory = live;
-    destination.local_window_scratch = scratch;
 
     exchange_memory_shadows(&mut source.mem_values, &mut destination.mem_values);
     exchange_memory_shadows(&mut source.guest_strings, &mut destination.guest_strings);
@@ -710,14 +704,7 @@ pub(crate) fn exchange_saved_local(vm: &mut Vm, window: &mut LocalWindow) {
     if vm.memory.len() < HEAP_MEMORY_BASE {
         vm.memory.resize(HEAP_MEMORY_BASE, 0);
     }
-    let bounds = vm.memory.local_spans();
-    let incoming_bounds = window.spans();
-    window.exchange_spanned(
-        &mut vm.memory[LOCAL_MEMORY_BASE as usize..HEAP_MEMORY_BASE],
-        &mut vm.local_window_scratch,
-        bounds,
-    );
-    vm.memory.set_local_spans(incoming_bounds);
+    vm.memory.exchange_local(window);
 }
 
 /// A thread's local region wherever it is: parked, or in its buffer.
@@ -1067,10 +1054,9 @@ mod tests {
             transfer_async_shared_state(&mut child.vm, &mut root);
             assert!(child.vm.memory.is_empty());
             assert!(child.vm.parked_local.as_ref().unwrap().is_empty());
-            assert!(child.vm.local_window_scratch.is_empty());
-            // The process scratch only stages compact prefixes; it never
+            // The snapshot that follows the process memory is compact; it never
             // needs more storage than the former dense 2 MiB window.
-            assert!(root.local_window_scratch.capacity() <= crate::HEAP_OFFSET_BASE as usize);
+            assert!(root.memory.resumed_capacity() <= crate::HEAP_OFFSET_BASE as usize);
         }
         assert_eq!(root.memory[local + 32], 0x14);
         assert_eq!(root.memory[code_byte], 0x36);
