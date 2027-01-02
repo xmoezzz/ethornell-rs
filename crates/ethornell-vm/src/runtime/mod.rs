@@ -9948,25 +9948,30 @@ impl RuntimeTraceApi {
         if backf_is_active_transition {
             return raw;
         }
+        let is_backml = raw[background_index]
+            .owner_object
+            .is_some_and(|owner| self.display_tree.kind(owner) == Some(NativeDisplayKind::BackMl));
         let background_z = raw[background_index].z;
-        let mut foreground_projected = Vec::new();
+        let mut foreground = Vec::new();
         let mut output = Vec::with_capacity(raw.len());
         let mut output_background_index = None;
-        // Destination-reading effects depend on the layers before them.
-        // Keep those effects in their original priority order.
+        // BackML effectors read the scene drawn so far. Keep them interleaved
+        // with projected sprites after the background so the blur in Lovepical
+        // samples the same scene for live frames and transition captures.
         for (index, item) in raw.into_iter().enumerate() {
-            let projected_sprite_behind_background = index < background_index
+            let move_after_background = index < background_index
                 && item.z < background_z
                 && item.owner_object.is_some_and(|owner| {
-                    self.graph_object_properties
-                        .get(&owner)
-                        .and_then(|properties| {
-                            properties.named_properties.get("target-object-mode")
-                        })
-                        .is_some_and(|mode| matches!(*mode, 3 | 5 | 6))
+                    (is_backml && self.native_effector_rasters.contains_key(&owner))
+                        || self.graph_object_properties
+                            .get(&owner)
+                            .and_then(|properties| {
+                                properties.named_properties.get("target-object-mode")
+                            })
+                            .is_some_and(|mode| matches!(*mode, 3 | 5 | 6))
                 });
-            if projected_sprite_behind_background {
-                foreground_projected.push(item);
+            if move_after_background {
+                foreground.push(item);
                 continue;
             }
             if index == background_index {
@@ -9975,9 +9980,9 @@ impl RuntimeTraceApi {
             output.push(item);
         }
         if let Some(index) = output_background_index {
-            output.splice(index + 1..index + 1, foreground_projected);
+            output.splice(index + 1..index + 1, foreground);
         } else {
-            output.extend(foreground_projected);
+            output.extend(foreground);
         }
         output
     }
