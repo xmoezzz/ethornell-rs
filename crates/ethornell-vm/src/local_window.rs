@@ -106,6 +106,12 @@ pub struct VmMemory {
     bytes: Vec<u8>,
     local_bounds: [usize; 2],
     local_spans: [RegionSpans; 2],
+    /// The snapshot that the active thread resumed from. It follows the
+    /// process memory, so that idle windows stay compact without an allocation
+    /// at each handover. Its code part is still right while `code_written` is
+    /// false.
+    resumed: LocalWindow,
+    code_written: bool,
 }
 
 impl From<Vec<u8>> for VmMemory {
@@ -117,6 +123,8 @@ impl From<Vec<u8>> for VmMemory {
                 RegionSpans::full(REGION_BYTES),
                 RegionSpans::full(CODE_BYTES),
             ],
+            resumed: LocalWindow::default(),
+            code_written: true,
         }
     }
 }
@@ -128,6 +136,8 @@ impl VmMemory {
             bytes,
             local_bounds: [0, 0],
             local_spans: [RegionSpans::default(); 2],
+            resumed: LocalWindow::default(),
+            code_written: true,
         }
     }
 }
@@ -145,6 +155,7 @@ impl std::ops::DerefMut for VmMemory {
             RegionSpans::full(REGION_BYTES),
             RegionSpans::full(CODE_BYTES),
         ];
+        self.code_written = true;
         &mut self.bytes
     }
 }
@@ -169,12 +180,30 @@ impl<I: std::slice::SliceIndex<[u8]>> std::ops::IndexMut<I> for VmMemory {
                 let to = end.saturating_sub(base).min(limit);
                 self.local_bounds[region] = self.local_bounds[region].max(to);
                 self.local_spans[region].insert(from, to, limit);
+                self.code_written |= region == 1;
             }
         }
         output
     }
 }
 impl VmMemory {
+    /// Parks the active thread's window in `window` and resumes the thread
+    /// that `window` holds.
+    pub(crate) fn exchange_local(&mut self, window: &mut LocalWindow) {
+        let outgoing = self.local_spans();
+        let incoming = window.spans();
+        let mut resumed = std::mem::take(&mut self.resumed);
+        let code_written = self.code_written;
+        let local = super::LOCAL_MEMORY_BASE as usize..super::HEAP_MEMORY_BASE;
+        window.exchange_resumed(&mut self.bytes[local], &mut resumed, code_written, outgoing);
+        self.set_local_spans(incoming);
+        self.resumed = resumed;
+        self.code_written = false;
+    }
+    #[cfg(test)]
+    pub(crate) fn resumed_capacity(&self) -> usize {
+        self.resumed.bytes.capacity()
+    }
     pub(crate) fn mark_written_range(&mut self, start: usize, end: usize) {
         if start >= end {
             return;
@@ -188,6 +217,7 @@ impl VmMemory {
                 let to = end.saturating_sub(base).min(limit);
                 self.local_bounds[region] = self.local_bounds[region].max(to);
                 self.local_spans[region].insert(from, to, limit);
+                self.code_written |= region == 1;
             }
         }
     }
@@ -209,6 +239,7 @@ impl VmMemory {
                 RegionSpans::full(REGION_BYTES),
                 RegionSpans::full(CODE_BYTES),
             ];
+            self.code_written = true;
         }
         self.bytes.resize(len, value);
     }
@@ -234,7 +265,7 @@ impl VmMemory {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct LocalWindow {
     bytes: Vec<u8>,
     data_len: usize,
@@ -345,6 +376,24 @@ fn assert_zero_outside_spans(bytes: &[u8], spans: &RegionSpans) {
     debug_assert!(bytes[position..].iter().all(|&byte| byte == 0));
 }
 
+/// Clears the bytes of `old` that `new` does not cover.
+fn clear_outside(region: &mut [u8], old: &RegionSpans, new: &RegionSpans) {
+    for &[mut start, end] in old.as_slice() {
+        for &[from, to] in new.as_slice() {
+            if to <= start || from >= end {
+                continue;
+            }
+            if from > start {
+                region[start..from].fill(0);
+            }
+            start = to;
+        }
+        if start < end {
+            region[start..end].fill(0);
+        }
+    }
+}
+
 fn append_spans(target: &mut Vec<u8>, source: &[u8], spans: &RegionSpans) {
     for &[start, end] in spans.as_slice() {
         target.extend_from_slice(&source[start..end]);
@@ -452,13 +501,31 @@ impl LocalWindow {
         debug_assert_eq!(live.len(), WINDOW_BYTES);
         let data_spans = nonzero_spans(&live[..bounds[0]]);
         let code_spans = nonzero_spans(&live[REGION_BYTES..REGION_BYTES + bounds[1]]);
-        self.exchange_exact(live, scratch, [data_spans, code_spans]);
+        let mut resumed = Self { bytes: std::mem::take(scratch), ..Self::default() };
+        self.exchange_exact(live, &mut resumed, [data_spans, code_spans]);
+        *scratch = resumed.bytes;
     }
 
+    #[cfg(test)]
     pub(crate) fn exchange_spanned(
         &mut self,
         live: &mut [u8],
         scratch: &mut Vec<u8>,
+        outgoing: [RegionSpans; 2],
+    ) {
+        let mut resumed = Self { bytes: std::mem::take(scratch), ..Self::default() };
+        self.exchange_resumed(live, &mut resumed, true, outgoing);
+        *scratch = resumed.bytes;
+    }
+
+    /// `resumed` is the snapshot that the active thread resumed from. It gives
+    /// its buffer, and its code unless `code_written`, to the new snapshot, and
+    /// takes the snapshot of the thread that resumes now.
+    fn exchange_resumed(
+        &mut self,
+        live: &mut [u8],
+        resumed: &mut Self,
+        code_written: bool,
         outgoing: [RegionSpans; 2],
     ) {
         debug_assert_eq!(live.len(), WINDOW_BYTES);
@@ -468,34 +535,54 @@ impl LocalWindow {
         // restore the whole 12 MiB window. Large marks are narrowed to the
         // pages in use, scanning only inside them. Scanned marks remain
         // reusable when the thread resumes, even if they are still large.
-        let outgoing = [
-            narrow_spans(&live[..REGION_BYTES], outgoing[0]),
-            narrow_spans(&live[REGION_BYTES..], outgoing[1]),
-        ];
-        self.exchange_exact(live, scratch, outgoing);
+        let data = narrow_spans(&live[..REGION_BYTES], outgoing[0]);
+        if code_written || resumed.code_spans != outgoing[1] {
+            let code = narrow_spans(&live[REGION_BYTES..], outgoing[1]);
+            self.exchange_exact(live, resumed, [data, code]);
+            return;
+        }
+        debug_assert!(resumed.code_matches(&live[REGION_BYTES..]));
+        let data_len = data.byte_len();
+        if data_len != resumed.data_len {
+            resumed.bytes.splice(..resumed.data_len, std::iter::repeat_n(0, data_len));
+        }
+        let mut cursor = 0;
+        for &[start, end] in data.as_slice() {
+            resumed.bytes[cursor..cursor + end - start].copy_from_slice(&live[start..end]);
+            cursor += end - start;
+        }
+        resumed.data_len = data_len;
+        resumed.data_spans = data;
+        self.resume(live, [data, outgoing[1]]);
+        std::mem::swap(self, resumed);
     }
 
-    /// `exchange_spanned` for spans that are already tight.
-    fn exchange_exact(
-        &mut self,
-        live: &mut [u8],
-        scratch: &mut Vec<u8>,
-        outgoing: [RegionSpans; 2],
-    ) {
+    fn code_matches(&self, code: &[u8]) -> bool {
+        let mut cursor = self.data_len;
+        self.code_spans.as_slice().iter().all(|&[start, end]| {
+            cursor += end - start;
+            self.bytes[cursor + start - end..cursor] == code[start..end]
+        })
+    }
+
+    /// Copies the spans of the active thread into the buffer of `resumed`.
+    fn exchange_exact(&mut self, live: &mut [u8], resumed: &mut Self, outgoing: [RegionSpans; 2]) {
         debug_assert_eq!(live.len(), WINDOW_BYTES);
-        scratch.clear();
-        append_spans(scratch, &live[..REGION_BYTES], &outgoing[0]);
-        let data_len = scratch.len();
-        append_spans(scratch, &live[REGION_BYTES..], &outgoing[1]);
+        resumed.bytes.clear();
+        append_spans(&mut resumed.bytes, &live[..REGION_BYTES], &outgoing[0]);
+        resumed.data_len = resumed.bytes.len();
+        append_spans(&mut resumed.bytes, &live[REGION_BYTES..], &outgoing[1]);
+        [resumed.data_spans, resumed.code_spans] = outgoing;
+        resumed.release_slack();
+        self.resume(live, outgoing);
+        std::mem::swap(self, resumed);
+    }
 
-        for &[start, end] in outgoing[0].as_slice() {
-            live[start..end].fill(0);
-        }
-        for &[start, end] in outgoing[1].as_slice() {
-            live[REGION_BYTES + start..REGION_BYTES + end].fill(0);
-        }
-
-        let incoming_code_len = self.bytes.len() - self.data_len;
+    /// Writes this snapshot over a window whose nonzero bytes are in `outgoing`.
+    fn resume(&self, live: &mut [u8], outgoing: [RegionSpans; 2]) {
+        // The incoming spans overwrite most of the outgoing ones.
+        clear_outside(&mut live[..REGION_BYTES], &outgoing[0], &self.data_spans);
+        clear_outside(&mut live[REGION_BYTES..], &outgoing[1], &self.code_spans);
         let mut cursor = 0;
         for &[start, end] in self.data_spans.as_slice() {
             let len = end - start;
@@ -509,19 +596,12 @@ impl LocalWindow {
                 .copy_from_slice(&self.bytes[cursor..cursor + len]);
             cursor += len;
         }
-        debug_assert_eq!(cursor, self.data_len + incoming_code_len);
+        debug_assert_eq!(cursor, self.bytes.len());
         #[cfg(debug_assertions)]
         {
             assert_zero_outside_spans(&live[..REGION_BYTES], &self.data_spans);
             assert_zero_outside_spans(&live[REGION_BYTES..], &self.code_spans);
         }
-
-        self.bytes.clear();
-        self.bytes.extend_from_slice(scratch);
-        self.data_len = data_len;
-        self.data_spans = outgoing[0];
-        self.code_spans = outgoing[1];
-        self.release_slack();
     }
 
     pub(crate) fn restore(&self, destination: &mut [u8]) {
@@ -928,6 +1008,42 @@ mod tests {
         let remaining = narrow_spans(&live[start..], live.local_spans()[1]);
         assert_eq!(remaining.as_slice(), &[[len, len + 1]]);
         assert!(!remaining.needs_scan);
+    }
+
+    #[test]
+    fn threads_get_their_own_bytes_back_after_many_switches() {
+        let base = crate::LOCAL_MEMORY_BASE as usize;
+        let mut live = VmMemory::from_zeroed(vec![0; crate::HEAP_MEMORY_BASE]);
+        let mut parked: [LocalWindow; 3] = Default::default();
+        // The last one belongs to the active thread, the others to `parked`.
+        let mut expected = vec![vec![0u8; WINDOW_BYTES]; 4];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut roll = |limit: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as usize % limit
+        };
+        for switch in 0..100 {
+            for _ in 0..roll(4) {
+                // Code changes seldom; zeros shrink the spans again.
+                let region = if roll(6) == 0 { REGION_BYTES } else { 0 };
+                let start = region + roll(6) * 70_000 + roll(40);
+                let range = start..start + 1 + roll(9_000);
+                let value = [0, 1 + roll(255) as u8][roll(3).min(1)];
+                expected[3][range.clone()].fill(value);
+                if roll(20) == 0 {
+                    let all: &mut [u8] = &mut live;
+                    all[base + range.start..base + range.end].fill(value);
+                } else {
+                    live[base + range.start..base + range.end].fill(value);
+                }
+            }
+            let next = roll(parked.len());
+            live.exchange_local(&mut parked[next]);
+            expected.swap(3, next);
+            assert!(live[base..base + WINDOW_BYTES] == expected[3][..], "switch {switch}");
+        }
     }
 
     /// Hands the live window between two threads like
